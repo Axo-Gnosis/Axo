@@ -22,6 +22,13 @@ static CEREBRAS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^4(?:00|13)\s*(?:status code)?\s*\(no body\)").expect("valid Cerebras pattern")
 });
 
+/// Whether one provider diagnostic names an input-length overflow under the rules
+/// `is_context_overflow` applies, rate-limit exclusions included. For transports that
+/// classify a diagnostic they must not forward.
+pub fn is_overflow_diagnostic(text: &str) -> bool {
+    !EXCLUDED.is_match(text) && OVERFLOW.is_match(text)
+}
+
 pub fn is_context_overflow(message: &AssistantMessage, context_window: u64) -> bool {
     if message.stop_reason == StopReason::Error {
         let diagnostic = message.error_message.as_deref().unwrap_or_default();

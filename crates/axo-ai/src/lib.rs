@@ -41,7 +41,7 @@ pub use event::{Accumulator, AssistantEvent};
 pub use model::{ApiKind, Compat, Cost, CostTier, InputKind, Model, ThinkingLevelMap};
 pub use models::config::ModelsConfig;
 pub use models::{Models, ModelsOptions, ProviderInfo, ProviderLayer, ProviderOrigin};
-pub use overflow::{is_context_overflow, is_recoverable_length};
+pub use overflow::{is_context_overflow, is_overflow_diagnostic, is_recoverable_length};
 pub use retry::{is_fatal_error, is_retryable_error};
 #[cfg(feature = "testing")]
 pub use testing::{RecordedRequest, ScriptedApi, ScriptedTurn};
