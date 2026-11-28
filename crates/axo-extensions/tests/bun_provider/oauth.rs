@@ -32,8 +32,19 @@ enum Asked {
     Progress(String),
 }
 
+/// How the host answers the TS login's prompt.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Asked>>);
+enum Answer {
+    #[default]
+    Approve,
+    /// The host has no input (`Error::InputUnavailable`).
+    NoInput,
+    /// The user cancelled.
+    Cancel,
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Asked>>, Answer);
 
 impl Recorder {
     fn push(&self, asked: Asked) {
@@ -53,7 +64,11 @@ impl LoginInteraction for Recorder {
 
     async fn prompt(&self, prompt: &LoginPrompt) -> Result<String, Error> {
         self.push(Asked::Prompt(prompt.clone()));
-        Ok("approved".into())
+        match self.1 {
+            Answer::Approve => Ok("approved".into()),
+            Answer::NoInput => Err(Error::InputUnavailable),
+            Answer::Cancel => Err(Error::Auth("cancelled".into())),
+        }
     }
 
     async fn select(&self, select: &LoginSelect) -> Result<String, Error> {
@@ -86,8 +101,25 @@ pub async fn run(bun: &Path, mode: Supervision) {
     );
     assert!(host.data_dir(LAB).join("runner.pid").exists());
 
+    prompt_failures(&host).await;
     shared_refresh(&host).await;
     host.close().await;
+}
+
+/// TS tells "no input" from "stop" by the rejection's code: without input the lab login
+/// carries on through its other channel; a cancellation ends it before the token exchange.
+/// Either way the stored credential is the short-lived `access-1` the refresh test expects.
+async fn prompt_failures(host: &Host) {
+    let tokens = host.server.count("/token");
+    let no_input = Recorder(Mutex::default(), Answer::NoInput);
+    host.models.login("lab", &no_input).await.unwrap();
+    assert_eq!(host.server.count("/token"), tokens + 1);
+
+    let cancel = Recorder(Mutex::default(), Answer::Cancel);
+    let error = host.models.login("lab", &cancel).await.unwrap_err();
+    assert!(!error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(host.server.count("/token"), tokens + 1);
+    assert_eq!(host.server.rejected(), Vec::<String>::new());
 }
 
 /// Logs `lab` in through `Models::login`, asserting the typed interactions TS drove and the

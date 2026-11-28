@@ -65,6 +65,8 @@ pub enum BridgeCode {
     Invalid,
     TooLarge,
     Interaction,
+    /// The host can collect no input for a login question (`Error::InputUnavailable`).
+    InputUnavailable,
 }
 
 impl From<InvokeErrorCode> for HostErrorCode {

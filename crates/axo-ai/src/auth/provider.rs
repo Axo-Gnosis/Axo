@@ -152,7 +152,9 @@ pub trait LoginInteraction: Send + Sync {
     /// Show a device code. Return once it is shown; never wait for the user.
     async fn device_code(&self, code: &DeviceCode);
     /// Ask for one line of text. The login may drop this future when the answer is no
-    /// longer needed (e.g. a browser callback won).
+    /// longer needed (e.g. a browser callback won). Return `Error::InputUnavailable` when no
+    /// answer can ever arrive (no interactive input, or end of input), so a login with another
+    /// channel keeps waiting on it; any other error cancels the login.
     async fn prompt(&self, prompt: &LoginPrompt) -> Result<String, Error>;
     /// Ask for one of `select.options`; returns the chosen `LoginOption::id`.
     async fn select(&self, select: &LoginSelect) -> Result<String, Error>;

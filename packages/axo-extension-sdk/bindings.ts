@@ -465,7 +465,9 @@ export type BeforeToolCall_Serialize = {
 	parent: string | null,
 };
 
-export type BridgeCode = "no_lifecycle" | "no_subscription" | "unsupported" | "stalled" | "unavailable" | "invalid" | "too_large" | "interaction";
+export type BridgeCode = "no_lifecycle" | "no_subscription" | "unsupported" | "stalled" | "unavailable" | "invalid" | "too_large" | "interaction" | 
+/**  The host can collect no input for a login question (`Error::InputUnavailable`). */
+"input_unavailable";
 
 export type CacheControlFormat = "anthropic";
 

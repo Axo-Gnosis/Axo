@@ -27,6 +27,10 @@ pub enum Error {
     /// Login, token exchange, refresh or credential lookup failed.
     #[error("{0}")]
     Auth(String),
+    /// A `LoginInteraction` cannot collect input at all (no interactive input, or end of
+    /// input). Unlike a refusal or cancellation, a login may keep waiting on another channel.
+    #[error("Login input is unavailable")]
+    InputUnavailable,
     /// The provider is reserved but cannot run now (`ProviderLayer::set_unavailable`, or its
     /// login, refresh or rewrite callback was interrupted). Never retried automatically.
     #[error("provider {provider}: {reason}")]

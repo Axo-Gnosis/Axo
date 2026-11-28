@@ -91,7 +91,14 @@ const activate: Extension = ({ id, dataDir }) => {
       throw new Error("lab /device: malformed reply");
     }
     await ui.deviceCode({ userCode, verificationUrl });
-    const answer = await ui.prompt({ message: "Enter the lab approval", secret: false }, signal);
+    // Without host input the device approval is the only channel; the lab approves it.
+    // Any other rejection (a cancellation) ends the login.
+    const answer = await ui
+      .prompt({ message: "Enter the lab approval", secret: false }, signal)
+      .catch((error: unknown) => {
+        if ((error as { code?: unknown } | null)?.code === "input_unavailable") return "approved";
+        throw error;
+      });
     await ui.progress("Exchanging lab approval");
     const { access, refresh } = tokens(await post("/token", { answer }, signal), "/token");
     return { type: "oauth", access, refresh, expires: Date.now() + 60_000 };

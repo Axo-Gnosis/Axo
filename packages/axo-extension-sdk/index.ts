@@ -65,7 +65,10 @@ export interface ProviderRequest {
  * What a login asks of the host UI. Display methods resolve once the host has shown the
  * request. `prompt` and `select` resolve with the answer (`select` with the chosen option
  * `id`); their optional signal withdraws that one question, e.g. when a browser callback
- * wins. The login's own signal withdraws every outstanding question.
+ * wins. The login's own signal withdraws every outstanding question. They reject with
+ * `input_unavailable` when the host can collect no input at all (no interactive input, or end
+ * of input): a login with another channel, such as a browser callback, keeps waiting on it.
+ * Any other rejection (`interaction`) means stop.
  */
 export interface LoginInteraction {
   openUrl(url: string, instructions?: string): Promise<void>;

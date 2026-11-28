@@ -443,7 +443,15 @@ struct Progress {
 #[async_trait]
 impl Callbacks for LoginCallbacks<'_> {
     async fn call(&self, method: &str, args: Value) -> Result<Value, Refusal> {
-        let failed = |_: Error| Refusal::new(BridgeCode::Interaction, "host interaction failed");
+        // Only "no input" is distinguished: a login may keep waiting on another channel.
+        // Any other host error stops it, without echoing the host's text.
+        let failed = |error: Error| match error {
+            Error::InputUnavailable => Refusal::new(
+                BridgeCode::InputUnavailable,
+                "the host has no input for this question",
+            ),
+            _ => Refusal::new(BridgeCode::Interaction, "host interaction failed"),
+        };
         // Serde also accepts positional arrays for structs; the wire accepts only objects.
         let object = || {
             if args.is_object() {
