@@ -53,7 +53,10 @@ impl Api for GoogleApi {
         respond(model, tier, cancel, move |mut reply, cancel| async move {
             let result = async {
                 let (request, level) = build_request(&owned_model, &transcript, &opts)?;
-                reply.message.provider_thinking_level = level;
+                // A rewrite or transport may change the setting; only axo's own send attests it.
+                if opts.rewrite.is_none() && opts.transport.is_none() {
+                    reply.message.provider_thinking_level = level;
+                }
                 let response = dispatch(
                     &http,
                     &opts,
@@ -74,7 +77,7 @@ impl Api for GoogleApi {
     }
 }
 
-/// The request, and the thinking level sent (for `provider_thinking_level`).
+/// The request, and the named `thinkingLevel` sent, if any (for `provider_thinking_level`).
 fn build_request(
     model: &Model,
     transcript: &Transcript,
@@ -118,9 +121,10 @@ fn build_request(
     if model.reasoning {
         let level = clamp_level(model, opts.simple.thinking);
         let value = provider_value(model, level);
-        let config = match (level, &value) {
+        let config = match (level, value) {
             (ThinkingLevel::Off, Some(value)) => {
-                json!({ "thinkingLevel": value.to_ascii_uppercase() })
+                let value = sent_level.insert(value.to_ascii_uppercase());
+                json!({ "thinkingLevel": value })
             }
             (ThinkingLevel::Off, None) => json!({ "thinkingBudget": 0 }),
             // An effort the catalog lists is a level; a budget model maps no level.
@@ -130,7 +134,8 @@ fn build_request(
                     .as_ref()
                     .is_some_and(|map| map.get(&level).is_some_and(Option::is_some)) =>
             {
-                json!({ "includeThoughts": true, "thinkingLevel": value.to_ascii_uppercase() })
+                let value = sent_level.insert(value.to_ascii_uppercase());
+                json!({ "includeThoughts": true, "thinkingLevel": value })
             }
             _ => json!({
                 "includeThoughts": true,
@@ -138,7 +143,6 @@ fn build_request(
             }),
         };
         generation.insert("thinkingConfig".into(), config);
-        sent_level = Some(value.unwrap_or_else(|| level.as_str().to_owned()));
     }
     if !generation.is_empty() {
         body["generationConfig"] = Value::Object(generation);

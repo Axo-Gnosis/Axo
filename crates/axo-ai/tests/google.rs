@@ -192,7 +192,7 @@ async fn google_round_trip() {
     assert_eq!(first.stop_reason, StopReason::ToolUse);
     assert_eq!(first.response_id.as_deref(), Some("r1"));
     assert_eq!(first.response_model.as_deref(), Some("gemini-test-001"));
-    assert_eq!(first.provider_thinking_level.as_deref(), Some("medium"));
+    assert_eq!(first.provider_thinking_level.as_deref(), Some("MEDIUM"));
     let usage = &first.usage;
     assert_eq!(
         (
