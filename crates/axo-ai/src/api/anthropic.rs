@@ -13,7 +13,7 @@ use crate::api::http::{dispatch, read_body, read_sse};
 use crate::api::sse::SseEvent;
 use crate::api::{
     ABORTED, Api, CacheRetention, ProviderRequest, Reply, SimpleStreamOptions, StreamOptions,
-    header_map, respond, served_tier,
+    respond, served_tier,
 };
 use crate::cost::calculate_cost;
 use crate::estimate::clamp_max_tokens_to_context;
@@ -205,8 +205,6 @@ fn prepare_request(
     opts: &StreamOptions,
     tier: ServiceTier,
 ) -> Result<PreparedRequest, String> {
-    let api_key = opts.auth.api_key.as_deref().filter(|key| !key.is_empty());
-
     let compat = AnthropicCompat::of(model);
     let options = request_options(model, transcript, &opts.simple, tier);
     let names = model
@@ -228,7 +226,7 @@ fn prepare_request(
         &options,
         built.native_tool_changes,
     );
-    let headers = request_headers(opts, &compat, api_key, &betas)?;
+    let headers = request_headers(opts, &compat, &betas)?;
     Ok(PreparedRequest {
         request: ProviderRequest {
             url: format!("{}/v1/messages?beta=true", opts.base_url(model)),
@@ -824,26 +822,21 @@ fn beta_features(
     features
 }
 
-/// Headers in the SDK's merge order: API defaults and key, then pi's defaults,
-/// session affinity, auth headers and request headers (`None` deletes),
-/// then the body type and the beta list.
+/// Anthropic's defaults and session affinity are customizable; the body type and
+/// the resolved beta list are fixed by the encoded request.
 fn request_headers(
     opts: &StreamOptions,
     compat: &AnthropicCompat,
-    api_key: Option<&str>,
     betas: &[String],
 ) -> Result<HeaderMap, String> {
-    let mut prefix = vec![("anthropic-version".to_owned(), Some(API_VERSION.to_owned()))];
-    if let Some(key) = api_key {
-        prefix.push(("x-api-key".to_owned(), Some(key.to_owned())));
-    }
-    prefix.extend([
+    let mut prefix = vec![
+        ("anthropic-version".to_owned(), Some(API_VERSION.to_owned())),
         ("accept".to_owned(), Some("application/json".to_owned())),
         (
             "anthropic-dangerous-direct-browser-access".to_owned(),
             Some("true".to_owned()),
         ),
-    ]);
+    ];
     if let Some(session_id) = &opts.simple.session_id
         && compat.send_session_affinity_headers
     {
@@ -864,10 +857,7 @@ fn request_headers(
             (!betas.is_empty()).then_some(betas),
         ),
     ];
-    header_map([prefix
-        .into_iter()
-        .chain(opts.configured_headers())
-        .chain(suffix)])
+    opts.request_headers(prefix, suffix, "x-api-key", str::to_owned)
 }
 
 /// pi `convertTools` for tools without constrained sampling.

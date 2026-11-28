@@ -106,7 +106,7 @@ pub struct SimpleStreamOptions {
     pub tool_choice: Option<ToolChoice>,
     /// Stable id for prompt-cache keys and session-affinity headers.
     pub session_id: Option<String>,
-    /// Extra request headers; `None` deletes a default header.
+    /// Extra request headers; `None` deletes a default header, but not a resolved credential.
     pub headers: BTreeMap<String, Option<String>>,
     /// Cache breakpoints: 5-minute (default), 1-hour, or none, on Anthropic Messages
     /// and Anthropic-format Completions.
@@ -174,6 +174,43 @@ impl StreamOptions {
         headers
     }
 
+    /// Merge headers, keeping the adapter's credential header owned by auth resolution
+    /// whenever it selected a nonempty key. Otherwise configured headers can supply it.
+    pub(crate) fn request_headers(
+        &self,
+        defaults: impl IntoIterator<Item = (String, Option<String>)>,
+        fixed: impl IntoIterator<Item = (String, Option<String>)>,
+        credential_name: &'static str,
+        encode_credential: impl FnOnce(&str) -> String,
+    ) -> Result<HeaderMap, String> {
+        let key = self.auth.api_key.as_deref().filter(|key| !key.is_empty());
+        let mut headers = HeaderMap::new();
+        for (name, value) in defaults
+            .into_iter()
+            .chain(self.configured_headers())
+            .chain(fixed)
+        {
+            if key.is_some() && name.eq_ignore_ascii_case(credential_name) {
+                continue;
+            }
+            let name =
+                HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
+            if let Some(value) = value {
+                let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
+            }
+        }
+        if let Some(key) = key {
+            let mut value = HeaderValue::from_str(&encode_credential(key))
+                .map_err(|error| error.to_string())?;
+            value.set_sensitive(true);
+            headers.insert(HeaderName::from_static(credential_name), value);
+        }
+        Ok(headers)
+    }
+
     pub(crate) fn base_url<'a>(&'a self, model: &'a Model) -> &'a str {
         self.auth
             .base_url
@@ -203,12 +240,30 @@ pub trait RequestRewrite: Send + Sync {
 }
 
 /// What axo knows about a request beyond the request itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestContext {
     /// `SimpleStreamOptions::session_id`.
     pub session_id: Option<String>,
+    /// Provider-neutral thinking selection clamped to the model's supported levels.
+    /// Stable across retries; it describes the selection before wire translation or rewrite,
+    /// not necessarily what the request body encodes.
+    pub thinking: ThinkingLevel,
     /// 0 for the first attempt; axo's transport retry increments it.
     pub attempt: u32,
+    /// Provider-allowlisted, non-secret strings from the selected OAuth credential's extras.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credential_metadata: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for RequestContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestContext")
+            .field("session_id", &self.session_id)
+            .field("thinking", &self.thinking)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One HTTP response as a transport returns it. axo treats it exactly as its own client's:
@@ -245,7 +300,9 @@ impl std::fmt::Debug for ProviderResponse {
 /// Owns the HTTP exchange for a provider's requests: axo builds the request in the model's
 /// wire and decodes the response; the transport sends one attempt and returns the response.
 /// It may change the request, call other endpoints first, or synthesize the response.
-/// Dropping the returned future or body cancels the attempt.
+/// Return retryable statuses as responses and transient send errors as `Error::Http`;
+/// axo owns retries and does not retry body failures. Dropping the returned future
+/// or body cancels the attempt.
 #[async_trait::async_trait]
 pub trait ProviderTransport: Send + Sync {
     async fn send(
@@ -254,25 +311,6 @@ pub trait ProviderTransport: Send + Sync {
         request: &ProviderRequest,
         context: &RequestContext,
     ) -> Result<ProviderResponse, Error>;
-}
-
-pub(crate) fn header_map(
-    layers: impl IntoIterator<Item = impl IntoIterator<Item = (String, Option<String>)>>,
-) -> Result<HeaderMap, String> {
-    let mut headers = HeaderMap::new();
-    for layer in layers {
-        for (name, value) in layer {
-            let name =
-                HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
-            if let Some(value) = value {
-                let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
-                headers.insert(name, value);
-            } else {
-                headers.remove(name);
-            }
-        }
-    }
-    Ok(headers)
 }
 
 pub(crate) struct Reply {

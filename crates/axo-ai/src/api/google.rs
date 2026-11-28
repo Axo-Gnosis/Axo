@@ -3,23 +3,23 @@
 //! `google-shared.ts` schema and signature handling. Thought signatures ride on the parts
 //! that carry them and are replayed to the same model.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::http::{dispatch, read_sse, record_failure};
-use crate::api::{Api, ProviderRequest, Reply, StreamOptions, ToolChoice, header_map, respond};
+use crate::api::http::{dispatch, read_sse};
+use crate::api::{Api, ProviderRequest, Reply, StreamOptions, ToolChoice, respond};
 use crate::cost::calculate_cost;
 use crate::event::AssistantEvent;
 use crate::model::Model;
 use crate::thinking::{clamp_level, default_thinking_budget, provider_value};
 use crate::transcript::{Transcript, current_tools, system_message_text};
 use crate::types::{
-    AssistantBlock, Message, ReasoningReplay, StopReason, ThinkingLevel, ToolCall, UserBlock,
-    now_ms,
+    AssistantBlock, Message, ProviderFailure, ReasoningReplay, StopReason, ThinkingLevel, ToolCall,
+    ToolResultMessage, UserBlock,
 };
 
 /// Sent on a function call without a signature of its own (another model's, or a replay
@@ -79,7 +79,7 @@ fn build_request(
     opts: &StreamOptions,
 ) -> Result<(ProviderRequest, Option<String>), String> {
     let transcript = transcript.collapse_system_messages();
-    let mut body = json!({ "contents": contents(&transcript) });
+    let mut body = json!({ "contents": contents(&transcript)? });
     if let Some(text) = transcript
         .initial_system_message()
         .map(system_message_text)
@@ -87,24 +87,25 @@ fn build_request(
     {
         body["systemInstruction"] = json!({ "parts": [{ "text": text }] });
     }
-    let tools = current_tools(&transcript);
-    if !tools.is_empty() {
-        let declarations: Vec<Value> = tools
-            .iter()
-            .map(|tool| {
+    if opts.simple.tool_choice == Some(ToolChoice::None) {
+        body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
+    } else {
+        let tools = current_tools(&transcript);
+        if !tools.is_empty() {
+            let mut declarations = Vec::with_capacity(tools.len());
+            for tool in tools {
                 let mut schema = tool.parameters.clone();
-                const_to_enum(&mut schema);
-                json!({
+                const_to_enum(&mut schema).map_err(|reason| {
+                    format!("Google cannot encode tool {}: {reason}", tool.name)
+                })?;
+                declarations.push(json!({
                     "name": tool.name,
                     "description": tool.description,
                     "parametersJsonSchema": schema,
-                })
-            })
-            .collect();
-        body["tools"] = json!([{ "functionDeclarations": declarations }]);
-    }
-    if opts.simple.tool_choice == Some(ToolChoice::None) {
-        body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
+                }));
+            }
+            body["tools"] = json!([{ "functionDeclarations": declarations }]);
+        }
     }
     let mut generation = Map::new();
     if let Some(temperature) = opts.simple.temperature {
@@ -143,20 +144,18 @@ fn build_request(
         body["generationConfig"] = Value::Object(generation);
     }
 
-    let key = opts.auth.api_key.as_deref().filter(|key| !key.is_empty());
-    let headers = header_map([
-        vec![
+    let headers = opts.request_headers(
+        [
             ("accept".to_owned(), Some("text/event-stream".to_owned())),
             (
                 "content-type".to_owned(),
                 Some("application/json".to_owned()),
             ),
         ],
-        key.map(|key| ("x-goog-api-key".to_owned(), Some(key.to_owned())))
-            .into_iter()
-            .collect(),
-        opts.configured_headers().into_iter().collect(),
-    ])?;
+        [],
+        "x-goog-api-key",
+        str::to_owned,
+    )?;
     let url = format!(
         "{}/models/{}:streamGenerateContent?alt=sse",
         opts.base_url(model),
@@ -191,68 +190,94 @@ fn user_parts(content: &[UserBlock]) -> Vec<Value> {
         .collect()
 }
 
-/// `contents`: user and model turns, consecutive tool results merged into one user turn,
-/// their images in one more user turn after it.
-fn contents(transcript: &Transcript) -> Vec<Value> {
+/// `contents`: user and model turns, then one user turn with all parallel tool responses.
+fn contents(transcript: &Transcript) -> Result<Vec<Value>, String> {
     let mut contents = Vec::new();
-    let mut responses: Vec<Value> = Vec::new();
-    let mut images: Vec<Value> = Vec::new();
-    // ponytail: tool-result images always go in a separate user turn; nest them in functionResponse.parts behind a compat flag if it matters
-    let flush = |contents: &mut Vec<Value>, responses: &mut Vec<Value>, images: &mut Vec<Value>| {
-        if !responses.is_empty() {
-            contents.push(json!({ "role": "user", "parts": std::mem::take(responses) }));
-        }
-        if !images.is_empty() {
-            contents.push(json!({ "role": "user", "parts": std::mem::take(images) }));
-        }
-    };
-    for message in transcript.iter() {
+    let mut messages = transcript.iter().peekable();
+    while let Some(message) = messages.next() {
         match message {
-            Message::ToolResult(result) => {
-                let text: Vec<&str> = result
-                    .content
-                    .iter()
-                    .filter_map(UserBlock::as_text)
-                    .collect();
-                let image_parts: Vec<Value> = user_parts(&result.content)
-                    .into_iter()
-                    .filter(|part| part.get("inlineData").is_some())
-                    .collect();
-                let text = if text.is_empty() && !image_parts.is_empty() {
-                    "(see attached image)".to_owned()
-                } else {
-                    text.join("\n")
-                };
-                let key = if result.is_error { "error" } else { "output" };
-                responses.push(json!({ "functionResponse": {
-                    "name": result.tool_name,
-                    "id": result.tool_call_id,
-                    "response": { key: text },
-                }}));
-                if !image_parts.is_empty() {
-                    images.push(json!({ "text": "Tool result image:" }));
-                    images.extend(image_parts);
-                }
-            }
             Message::User(user) => {
-                flush(&mut contents, &mut responses, &mut images);
                 let parts = user_parts(&user.content);
                 if !parts.is_empty() {
                     contents.push(json!({ "role": "user", "parts": parts }));
                 }
             }
             Message::Assistant(assistant) => {
-                flush(&mut contents, &mut responses, &mut images);
                 let parts: Vec<Value> = assistant.content.iter().filter_map(model_part).collect();
                 if !parts.is_empty() {
                     contents.push(json!({ "role": "model", "parts": parts }));
                 }
+                let mut results = HashMap::new();
+                while let Some(Message::ToolResult(result)) = messages.peek() {
+                    if results
+                        .insert(result.tool_call_id.as_str(), result)
+                        .is_some()
+                    {
+                        return Err("Cannot replay duplicate Google tool results".into());
+                    }
+                    messages.next();
+                }
+                append_responses(&mut contents, assistant.tool_calls(), results)?;
+            }
+            Message::ToolResult(_) => {
+                return Err("Cannot replay unmatched Google tool result".into());
             }
             Message::System(_) => {}
         }
     }
-    flush(&mut contents, &mut responses, &mut images);
-    contents
+    Ok(contents)
+}
+
+/// Pair by local ID (not by name) and send responses in call order. Transports whose
+/// wire does not carry IDs can strip them without losing positional correspondence.
+fn append_responses<'a>(
+    contents: &mut Vec<Value>,
+    calls: impl Iterator<Item = &'a ToolCall>,
+    mut results: HashMap<&str, &ToolResultMessage>,
+) -> Result<(), String> {
+    let mut responses = Vec::new();
+    let mut images = Vec::new();
+    for call in calls {
+        let result = results
+            .remove(call.id.as_str())
+            .filter(|result| !call.id.is_empty() && result.tool_name == call.name)
+            .ok_or("Cannot replay missing or mismatched Google tool result")?;
+        let text: Vec<&str> = result
+            .content
+            .iter()
+            .filter_map(UserBlock::as_text)
+            .collect();
+        let image_parts: Vec<Value> = user_parts(&result.content)
+            .into_iter()
+            .filter(|part| part.get("inlineData").is_some())
+            .collect();
+        let text = if text.is_empty() && !image_parts.is_empty() {
+            "(see attached image)".to_owned()
+        } else {
+            text.join("\n")
+        };
+        let key = if result.is_error { "error" } else { "output" };
+        responses.push(json!({ "functionResponse": {
+            "name": call.name,
+            "id": call.id,
+            "response": { key: text },
+        }}));
+        if !image_parts.is_empty() {
+            images.push(json!({ "text": "Tool result image:" }));
+            images.extend(image_parts);
+        }
+    }
+    if !results.is_empty() {
+        return Err("Cannot replay unmatched Google tool result".into());
+    }
+    if !responses.is_empty() {
+        contents.push(json!({ "role": "user", "parts": responses }));
+    }
+    // ponytail: tool-result images always go in a separate user turn; nest them in functionResponse.parts behind a compat flag if it matters
+    if !images.is_empty() {
+        contents.push(json!({ "role": "user", "parts": images }));
+    }
+    Ok(())
 }
 
 fn model_part(block: &AssistantBlock) -> Option<Value> {
@@ -294,9 +319,9 @@ fn model_part(block: &AssistantBlock) -> Option<Value> {
     }
 }
 
-/// Gemini's schema subset has no `const`: a string or number `const` becomes a one-value
-/// `enum`, in every subschema.
-fn const_to_enum(schema: &mut Value) {
+/// Encode a string or number `const` as a one-value `enum` without widening any
+/// existing `enum` constraint. The wire cannot express an empty intersection.
+fn const_to_enum(schema: &mut Value) -> Result<(), &'static str> {
     const MAPS: [&str; 6] = [
         "properties",
         "patternProperties",
@@ -324,26 +349,34 @@ fn const_to_enum(schema: &mut Value) {
         "contentSchema",
     ];
     let Some(object) = schema.as_object_mut() else {
-        return;
+        return Ok(());
     };
     if let Some(value) = object.get("const")
         && (value.is_string() || value.is_number())
     {
+        if object.get("enum").is_some_and(|values| {
+            !values
+                .as_array()
+                .is_some_and(|values| values.contains(value))
+        }) {
+            return Err("const is excluded by enum");
+        }
         let value = object.remove("const").expect("present");
         object.insert("enum".into(), json!([value]));
     }
     for key in MAPS {
         if let Some(Value::Object(map)) = object.get_mut(key) {
-            map.values_mut().for_each(const_to_enum);
+            map.values_mut().try_for_each(const_to_enum)?;
         }
     }
     for key in SCHEMAS {
         match object.get_mut(key) {
-            Some(Value::Array(items)) => items.iter_mut().for_each(const_to_enum),
-            Some(value) => const_to_enum(value),
+            Some(Value::Array(items)) => items.iter_mut().try_for_each(const_to_enum)?,
+            Some(value) => const_to_enum(value)?,
             None => {}
         }
     }
+    Ok(())
 }
 
 /// Decodes the SSE frames into the reply.
@@ -387,10 +420,9 @@ impl<'a> Decoder<'a> {
             frame = inner.take();
         }
         if let Some(error) = frame.get("error") {
-            record_failure(&mut self.reply.message, &frame);
-            let message = error["message"].as_str().unwrap_or("unknown error");
-            let status = error["status"].as_str().unwrap_or_default();
-            return Err(format!("Google API stream error: {message} ({status})"));
+            let (failure, diagnostic) = stream_failure(error);
+            self.reply.message.failure = failure;
+            return Err(diagnostic);
         }
         let candidate = frame.pointer("/candidates/0");
         if candidate.is_none()
@@ -424,7 +456,6 @@ impl<'a> Decoder<'a> {
             self.reply.message.raw_stop_reason = Some(reason.to_owned());
             // ponytail: CONTINUATION ends the turn as Length; resume with the continuation token when a provider needs it
             self.finished = Some(match reason {
-                "STOP" if self.reply.message.tool_calls().next().is_some() => StopReason::ToolUse,
                 "STOP" => StopReason::Stop,
                 "MAX_TOKENS" | "CONTINUATION" => StopReason::Length,
                 other => return Err(format!("Provider stopped with: {other}")),
@@ -445,9 +476,16 @@ impl<'a> Decoder<'a> {
             let index = self.reply.message.content.len();
             let id = call["id"]
                 .as_str()
-                .filter(|id| !id.is_empty() && !self.ids.contains(*id))
-                .map_or_else(|| format!("call_{}_{index}", now_ms()), str::to_owned);
-            self.ids.insert(id.clone());
+                .filter(|id| !id.is_empty() && self.ids.insert((*id).to_owned()))
+                .map_or_else(
+                    || loop {
+                        let id = format!("call_{:016x}", rand::random::<u64>());
+                        if self.ids.insert(id.clone()) {
+                            break id;
+                        }
+                    },
+                    str::to_owned,
+                );
             let arguments = call["args"].as_object().cloned().unwrap_or_default();
             let name = call["name"].as_str().unwrap_or_default().to_owned();
             let delta = Value::Object(arguments.clone()).to_string();
@@ -473,7 +511,16 @@ impl<'a> Decoder<'a> {
             self.reply.end_block(index);
             return;
         }
-        let Some(text) = part["text"].as_str() else {
+        let Some(text) = part["text"].as_str().or_else(|| {
+            // A signature-only part may omit its empty text, but signatures on other
+            // payloads must not be replayed as text.
+            (signature.is_some()
+                && part.as_object().is_some_and(|part| {
+                    part.keys()
+                        .all(|key| matches!(key.as_str(), "thought" | "thoughtSignature"))
+                }))
+            .then_some("")
+        }) else {
             return;
         };
         let thought = part["thought"].as_bool() == Some(true);
@@ -483,7 +530,7 @@ impl<'a> Decoder<'a> {
                 (AssistantBlock::Thinking { .. }, true) | (AssistantBlock::Text { .. }, false)
             )
         });
-        if !same_kind {
+        if !same_kind || signature.is_some() {
             self.close();
             let index = self.reply.message.content.len();
             let (block, start) = if thought {
@@ -547,6 +594,10 @@ impl<'a> Decoder<'a> {
         if !text.is_empty() {
             self.reply.emit(event);
         }
+        // Coalesce only unsigned fragments; a signed part owns its exact payload.
+        if signature.is_some() {
+            self.close();
+        }
     }
 
     fn usage(&mut self, metadata: &Value) {
@@ -568,9 +619,61 @@ impl<'a> Decoder<'a> {
 
     fn finish(mut self) -> Result<StopReason, String> {
         self.close();
-        self.finished
-            .ok_or_else(|| "Google stream ended without a finish reason".to_owned())
+        let reason = self
+            .finished
+            .ok_or_else(|| "Google stream ended without a finish reason".to_owned())?;
+        Ok(
+            if matches!(
+                self.reply.message.raw_stop_reason.as_deref(),
+                Some("STOP" | "MAX_TOKENS")
+            ) && self.reply.message.tool_calls().next().is_some()
+            {
+                StopReason::ToolUse
+            } else {
+                reason
+            },
+        )
     }
+}
+
+/// In-band errors may echo request data. Keep only numeric error codes and canonical RPC statuses.
+fn stream_failure(error: &Value) -> (Option<ProviderFailure>, String) {
+    let code = error["code"]
+        .as_u64()
+        .filter(|code| (1..=16).contains(code) || (400..600).contains(code));
+    let rpc_status = error["status"].as_str().filter(|status| {
+        matches!(
+            *status,
+            "CANCELLED"
+                | "UNKNOWN"
+                | "INVALID_ARGUMENT"
+                | "DEADLINE_EXCEEDED"
+                | "NOT_FOUND"
+                | "ALREADY_EXISTS"
+                | "PERMISSION_DENIED"
+                | "RESOURCE_EXHAUSTED"
+                | "FAILED_PRECONDITION"
+                | "ABORTED"
+                | "OUT_OF_RANGE"
+                | "UNIMPLEMENTED"
+                | "INTERNAL"
+                | "UNAVAILABLE"
+                | "DATA_LOSS"
+                | "UNAUTHENTICATED"
+        )
+    });
+    let failure = (code.is_some() || rpc_status.is_some()).then(|| ProviderFailure {
+        status: code.filter(|code| *code >= 400).map(|code| code as u16),
+        code: code
+            .map(|code| code.to_string())
+            .or_else(|| rpc_status.map(str::to_owned)),
+        ..Default::default()
+    });
+    let diagnostic = match rpc_status {
+        Some(status) => format!("Google API stream error ({status})"),
+        None => "Google API stream error".to_owned(),
+    };
+    (failure, diagnostic)
 }
 
 /// The HTTP failure message: `error.message`, else the raw body, after the status.

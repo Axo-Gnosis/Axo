@@ -14,9 +14,7 @@ use crate::api::http::{dispatch, read_sse};
 use crate::api::responses::{
     ConvertOptions, ResponsesStream, convert_messages, convert_tools, raw_tool_inputs,
 };
-use crate::api::{
-    Api, ProviderRequest, ProviderResponse, Reply, StreamOptions, header_map, respond,
-};
+use crate::api::{Api, ProviderRequest, ProviderResponse, Reply, StreamOptions, respond};
 use crate::event::AssistantEvent;
 use crate::model::{ApiKind, Model, tier_wire};
 use crate::thinking::clamp_level;
@@ -85,7 +83,6 @@ fn build_request(
     opts: &StreamOptions,
     tier: ServiceTier,
 ) -> Result<(ProviderRequest, HashMap<String, String>), String> {
-    let token = opts.auth.api_key.as_deref().filter(|key| !key.is_empty());
     let session_id: Option<String> = opts
         .simple
         .session_id
@@ -93,20 +90,18 @@ fn build_request(
         .map(|id| id.chars().take(PROMPT_CACHE_KEY_MAX_CHARS).collect());
     let (body, raw_inputs) =
         build_request_body(model, transcript, opts, session_id.as_deref(), tier);
-    let headers = header_map([
-        vec![
+    let headers = opts.request_headers(
+        [
             ("accept".to_owned(), Some("text/event-stream".to_owned())),
             (
                 "content-type".to_owned(),
                 Some("application/json".to_owned()),
             ),
         ],
-        opts.configured_headers().into_iter().collect(),
-        token
-            .map(|token| ("authorization".to_owned(), Some(format!("Bearer {token}"))))
-            .into_iter()
-            .collect(),
-    ])?;
+        [],
+        "authorization",
+        |key| format!("Bearer {key}"),
+    )?;
     let request = ProviderRequest {
         url: format!("{}/responses", opts.base_url(model)),
         headers,

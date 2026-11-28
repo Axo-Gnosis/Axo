@@ -48,6 +48,7 @@ pub fn fixture_model(
         provider: provider.into(),
         base_url,
         reasoning: false,
+        provider_options: None,
         thinking_level_map: None,
         input: vec![InputKind::Text],
         cost: Some(Cost::default()),

@@ -14,9 +14,10 @@ use serde_json::{Map, Value};
 use crate::error::Error;
 
 /// What auth resolution hands to an adapter: the key (if any), extra headers, and a
-/// base URL override. A stored OAuth credential contributes its access token, `headers`
-/// and `base_url`; `models.jsonc` headers and base URL win over the credential's.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, specta::Type)]
+/// base URL override. A stored OAuth credential contributes its access token, `headers`,
+/// `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
+/// credential's.
+#[derive(Clone, Default, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelAuth {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,6 +25,15 @@ pub struct ModelAuth {
     pub headers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Provider-allowlisted, non-secret strings from the selected OAuth credential's extras.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credential_metadata: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ModelAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelAuth").finish_non_exhaustive()
+    }
 }
 
 /// A stored credential (`auth.json` value). An OAuth credential carries everything a request

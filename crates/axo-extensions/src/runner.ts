@@ -22,7 +22,7 @@
 //             methods:{<object>:[<invokable method>]}} -> null
 //   login {provider} -> Credential; refresh {provider,credential} -> Credential;
 //   rewrite {provider,model,request} -> ProviderRequest
-//   send {provider,model,request,context:{sessionId,attempt}} -> null once the body is sent
+//   send {provider,model,request,context} -> null once the body is sent (context: SDK RequestContext)
 //   listModels {provider,auth} -> Model[]
 //   tool {tool,session,invocation,call:{id,name,arguments}} -> {content,details?,isError?,terminate?}
 //   policyBefore {scope,cx:{assistantMessage,toolCall}} -> null | {block:true,reason?,terminate?}

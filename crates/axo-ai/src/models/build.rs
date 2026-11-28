@@ -32,6 +32,7 @@ fn catalog_provider_auth(id: String, env: Vec<String>, config: &ModelsConfig) ->
         env,
         requires_key: true,
         oauth_only: false,
+        request_metadata_keys: Vec::new(),
         login: None,
         slot: format!("loaded/{id}"),
         id,
@@ -82,6 +83,7 @@ pub(super) async fn build(
                 env: Vec::new(),
                 requires_key: false,
                 oauth_only: false,
+                request_metadata_keys: Vec::new(),
                 login: None,
             })
         });
@@ -149,6 +151,7 @@ pub(super) async fn build(
                 name: id.to_owned(),
                 api,
                 provider: provider_id.clone(),
+                provider_options: None,
                 base_url: base_url.clone(),
                 reasoning: false,
                 thinking_level_map: None,

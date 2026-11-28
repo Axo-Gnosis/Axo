@@ -18,8 +18,8 @@ use axo_ai::{
     ModelsRequest, Provider, ProviderLogin, ProviderModels, ProviderOrigin, ProviderRequest,
     ProviderResponse, ProviderTransport, ProviderUsage, RequestContext, RequestRewrite,
     ResponsesApi, ServiceTier, SimpleStreamOptions, StopReason, StreamOptions, Streamer,
-    SystemMessage, TextBlock, ToolCall, ToolResultMessage, ToolSpec, Transcript, UsageLimit,
-    UserBlock, is_retryable_error, now_ms, transform_messages,
+    SystemMessage, TextBlock, ThinkingLevel, ToolCall, ToolResultMessage, ToolSpec, Transcript,
+    UsageLimit, UserBlock, is_retryable_error, now_ms, transform_messages,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -56,6 +56,7 @@ fn provider(id: &str, models: Vec<Model>) -> Provider {
         env: Vec::new(),
         requires_key: false,
         oauth_only: false,
+        request_metadata_keys: Vec::new(),
         login: None,
         rewrite: None,
         transport: None,
@@ -84,21 +85,23 @@ async fn stream(models: &Models, model: &Model) -> AssistantEvent {
 }
 
 async fn stream_events(models: &Models, model: &Model) -> Vec<AssistantEvent> {
+    stream_with_options(models, model, SimpleStreamOptions::default()).await
+}
+
+async fn stream_with_options(
+    models: &Models,
+    model: &Model,
+    options: SimpleStreamOptions,
+) -> Vec<AssistantEvent> {
     let transcript = Transcript::new(vec![Message::System(SystemMessage {
         content: vec![TextBlock {
             text: "test".into(),
         }],
         ..Default::default()
     })]);
-    Streamer::stream(
-        models,
-        model,
-        transcript,
-        SimpleStreamOptions::default(),
-        CancellationToken::new(),
-    )
-    .collect()
-    .await
+    Streamer::stream(models, model, transcript, options, CancellationToken::new())
+        .collect()
+        .await
 }
 
 fn oauth(access: &str, refresh: &str, expires: i64, tag: &str, base_url: &str) -> Credential {
@@ -318,7 +321,21 @@ async fn scripted_provider_logs_in_refreshes_and_rewrites() {
     // 3. Every wire API refreshes once, applies the stored auth, and sends the rewrite.
     for (id, _) in apis {
         let model = models.find(&format!("scripted/{id}")).unwrap();
-        assert_server_error(id, stream(&models, &model).await);
+        let headers = BTreeMap::from([
+            ("X-API-KEY".into(), None),
+            ("Authorization".into(), Some("forged".into())),
+        ]);
+        let options = SimpleStreamOptions {
+            headers,
+            ..Default::default()
+        };
+        assert_server_error(
+            id,
+            stream_with_options(&models, &model, options)
+                .await
+                .pop()
+                .unwrap(),
+        );
     }
     let requests = server.join().unwrap();
     for ((head, body), (id, api)) in requests.iter().zip(apis) {
@@ -434,6 +451,7 @@ async fn config_base_url_beats_the_credential() {
         &json!({"providers": {"scripted": {
             "api": "openai-completions",
             "baseUrl": url,
+            "headers": {"Authorization": "fabricated-config-header"},
             "models": [{"id": "only"}]
         }}})
         .to_string(),
@@ -1243,6 +1261,7 @@ async fn responses_send_prompt_as_leading_developer_item() {
 enum Attempt {
     Status(u16),
     Sse(&'static str),
+    HttpError(reqwest::Error),
     Fail,
     /// Never answers; the sender drops when axo drops the attempt.
     Hang(tokio::sync::oneshot::Sender<()>),
@@ -1273,6 +1292,7 @@ impl ProviderTransport for ScriptedTransport {
         let (status, body) = match attempt {
             Attempt::Status(status) => (status, ""),
             Attempt::Sse(body) => (200, body),
+            Attempt::HttpError(error) => return Err(error.into()),
             Attempt::Fail => return Err(Error::Auth("transport refused".into())),
             Attempt::Hang(_dropped_on_cancel) => futures::future::pending().await,
             Attempt::Stall(body) => (200, body),
@@ -1310,9 +1330,24 @@ async fn transport_owns_the_exchange() {
     let (models, _) = load(&dir).await;
     let transport = Arc::new(ScriptedTransport::default());
     let wires = [
-        ("anthropic", ApiKind::AnthropicMessages, ANTHROPIC),
-        ("completions", ApiKind::OpenAiCompletions, COMPLETIONS),
-        ("responses", ApiKind::OpenAiResponses, RESPONSES),
+        (
+            "anthropic",
+            ApiKind::AnthropicMessages,
+            ANTHROPIC,
+            ThinkingLevel::Minimal,
+        ),
+        (
+            "completions",
+            ApiKind::OpenAiCompletions,
+            COMPLETIONS,
+            ThinkingLevel::Off,
+        ),
+        (
+            "responses",
+            ApiKind::OpenAiResponses,
+            RESPONSES,
+            ThinkingLevel::Off,
+        ),
     ];
     models
         .register(
@@ -1323,8 +1358,11 @@ async fn transport_owns_the_exchange() {
                     "carried",
                     wires
                         .iter()
-                        .map(|(id, api, _)| {
-                            model("carried", id, *api, "http://unreachable.invalid")
+                        .map(|(id, api, _, thinking)| Model {
+                            reasoning: true,
+                            thinking_level_map: (*thinking != ThinkingLevel::Off)
+                                .then(|| BTreeMap::from([(ThinkingLevel::Off, None)])),
+                            ..model("carried", id, *api, "http://unreachable.invalid")
                         })
                         .collect(),
                 )
@@ -1348,8 +1386,9 @@ async fn transport_owns_the_exchange() {
             .unwrap()
     };
 
-    // Each wire decodes the transport's body; a retryable status is retried as the next attempt.
-    for (id, _, body) in wires {
+    // Each wire decodes the transport's body. A retry changes the attempt, not the
+    // model-supported selection: unsupported Off clamps up, while supported Off stays Off.
+    for (id, _, body, thinking) in wires {
         transport
             .attempts
             .lock()
@@ -1370,9 +1409,59 @@ async fn transport_owns_the_exchange() {
             request.url.starts_with("http://unreachable.invalid")
                 && context.session_id.as_deref() == Some("session-1")
         }));
+        for (request, context) in seen {
+            assert_eq!(context.thinking, thinking, "{id}");
+            if id == "anthropic" {
+                // This adapter still builds the wire body using the original Off option.
+                assert!(request.body.get("thinking").is_none(), "{request:?}");
+            }
+        }
     }
 
-    // A transport `Err` ends the stream at once.
+    // A response-less HTTP failure from a custom transport follows native retry policy.
+    let (url, server) = serve_http([String::new()].into_iter());
+    let disconnected = reqwest::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap()
+        .post(url)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap_err();
+    server.join().unwrap();
+    transport
+        .attempts
+        .lock()
+        .unwrap()
+        .extend([Attempt::HttpError(disconnected), Attempt::Sse(COMPLETIONS)]);
+    assert!(matches!(
+        run("completions", CancellationToken::new()).await,
+        AssistantEvent::Done { .. }
+    ));
+    assert_eq!(
+        transport
+            .seen
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|(_, context)| context.attempt)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+
+    // Once a response starts streaming, its incomplete body is not retried.
+    transport.attempts.lock().unwrap().push_back(Attempt::Sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+    ));
+    assert!(
+        matches!(run("completions", CancellationToken::new()).await, AssistantEvent::Error { message, .. }
+        if matches!(message.content.as_slice(), [AssistantBlock::Text { text, .. }] if text == "partial"))
+    );
+    assert_eq!(transport.seen.lock().unwrap().drain(..).count(), 1);
+
+    // A non-HTTP transport error ends the stream at once.
     transport.attempts.lock().unwrap().push_back(Attempt::Fail);
     let event = run("completions", CancellationToken::new()).await;
     assert!(
@@ -1668,6 +1757,194 @@ async fn responses_raw_input_follows_the_latest_declaration() {
     assert_eq!(body["tools"][0]["type"], "function", "{body}");
 }
 
+struct MetadataFixture {
+    row: Model,
+    listed: tokio::sync::mpsc::UnboundedSender<ModelAuth>,
+}
+
+#[async_trait]
+impl ProviderModels for MetadataFixture {
+    async fn list(&self, request: ModelsRequest) -> Result<Vec<Model>, Error> {
+        self.listed.send(request.auth.unwrap()).unwrap();
+        Ok(vec![self.row.clone()])
+    }
+}
+
+#[async_trait]
+impl ProviderLogin for MetadataFixture {
+    async fn login(&self, _: &dyn LoginInteraction) -> Result<Credential, Error> {
+        unreachable!()
+    }
+
+    async fn refresh(&self, credential: Credential) -> Result<Credential, Error> {
+        let Credential::Oauth {
+            mut extra, refresh, ..
+        } = credential
+        else {
+            unreachable!()
+        };
+        assert_eq!(refresh, "old-refresh");
+        extra.insert("projectId".into(), json!("project-layer"));
+        extra.insert("refreshOnly".into(), json!("private-refresh-extra"));
+        Ok(Credential::Oauth {
+            access: "rotated-access".into(),
+            refresh: "rotated-refresh".into(),
+            expires: i64::MAX,
+            headers: BTreeMap::from([("X-Goog-Api-Key".into(), "fabricated-stored-header".into())]),
+            base_url: None,
+            extra,
+        })
+    }
+}
+
+#[tokio::test]
+async fn credential_metadata_follows_the_selected_refreshed_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, store) = load(&dir).await;
+    let row = model(
+        "lab",
+        "only",
+        ApiKind::GoogleGenerativeAi,
+        "https://unreachable.invalid",
+    );
+    let (listed, mut listings) = tokio::sync::mpsc::unbounded_channel();
+    let fixture = Arc::new(MetadataFixture {
+        row: row.clone(),
+        listed,
+    });
+    let transport = Arc::new(ScriptedTransport::default());
+    let entry = || Provider {
+        request_metadata_keys: vec![
+            "projectId".into(),
+            "notPresent".into(),
+            "refresh".into(),
+            "headers".into(),
+        ],
+        login: Some(fixture.clone()),
+        list_models: Some(fixture.clone()),
+        transport: Some(transport.clone()),
+        ..provider("lab", vec![row.clone()])
+    };
+    let seed = |access: &str, expires, project: Value| Credential::Oauth {
+        access: access.into(),
+        refresh: "old-refresh".into(),
+        expires,
+        headers: BTreeMap::new(),
+        base_url: None,
+        extra: json!({"projectId": project, "unselected": "private-extra"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    for (slot, token, expires, project) in [
+        (
+            "registered/host/lab",
+            "native-access",
+            i64::MAX,
+            "project-native",
+        ),
+        ("layer/addon/lab", "old-access", 0, "project-stale"),
+    ] {
+        store
+            .set(slot, seed(token, expires, json!(project)))
+            .await
+            .unwrap();
+    }
+    let layer = models.provider_layer();
+    models.register("host", entry()).unwrap();
+    for (project, token) in [
+        ("project-native", "native-access"),
+        ("project-layer", "rotated-access"),
+    ] {
+        if project == "project-layer" {
+            layer
+                .replace(vec![("addon".into(), entry(), None)])
+                .unwrap();
+        }
+        let expected = BTreeMap::from([("projectId".to_owned(), project.to_owned())]);
+        let auth = tokio::time::timeout(std::time::Duration::from_secs(2), listings.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth.api_key.as_deref(), Some(token));
+        assert_eq!(auth.credential_metadata, expected);
+        assert_eq!(
+            serde_json::to_value(&auth).unwrap()["credentialMetadata"],
+            json!(expected)
+        );
+        assert!(!format!("{auth:?}").contains(project));
+
+        transport.attempts.lock().unwrap().extend([Attempt::Status(503), Attempt::Sse(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        )]);
+        let options = SimpleStreamOptions {
+            headers: if project == "project-native" {
+                BTreeMap::from([(
+                    "X-GOOG-API-KEY".into(),
+                    Some("fabricated-request-header".into()),
+                )])
+            } else {
+                BTreeMap::new()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            stream_with_options(&models, &row, options).await.last(),
+            Some(AssistantEvent::Done { .. })
+        ));
+        let seen = std::mem::take(&mut *transport.seen.lock().unwrap());
+        assert_eq!(seen.len(), 2);
+        for (i, (request, context)) in seen.into_iter().enumerate() {
+            assert_eq!(context.attempt as usize, i);
+            assert_eq!(context.credential_metadata, expected);
+            assert!(!format!("{context:?}").contains(project));
+            assert_eq!(request.headers["x-goog-api-key"], token);
+            assert!(request.headers["x-goog-api-key"].is_sensitive());
+            assert_eq!(request.headers.len(), 3);
+            assert!(!request.url.contains(project));
+            assert!(!request.body.to_string().contains(project));
+        }
+    }
+    let slot = models.credential_slot("lab").unwrap();
+    assert!(
+        matches!(store.get(&slot).await.unwrap(), Some(Credential::Oauth { refresh, .. }) if refresh == "rotated-refresh")
+    );
+    store
+        .set(
+            &slot,
+            seed("bad", i64::MAX, json!({"secret": "must-not-log"})),
+        )
+        .await
+        .unwrap();
+    let err = models.auth(&row).await.unwrap_err();
+    assert!(matches!(&err, Error::Auth(_)));
+    assert!(!err.to_string().contains("must-not-log"));
+
+    store
+        .set(
+            &slot,
+            Credential::ApiKey {
+                key: "stored-key".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let auth = models.auth(&row).await.unwrap();
+    assert!(auth.credential_metadata.is_empty());
+    assert!(
+        serde_json::to_value(auth)
+            .unwrap()
+            .get("credentialMetadata")
+            .is_none()
+    );
+    assert!(
+        serde_json::to_value(RequestContext::default())
+            .unwrap()
+            .get("credentialMetadata")
+            .is_none()
+    );
+}
+
 /// Lists two models, or fails, or returns a list naming another provider.
 struct ScriptedModels {
     mode: Mutex<&'static str>,
@@ -1679,16 +1956,16 @@ impl ProviderModels for ScriptedModels {
     async fn list(&self, request: ModelsRequest) -> Result<Vec<Model>, Error> {
         self.calls.lock().unwrap().push(request.auth.is_some());
         let listed = |provider: &str| {
-            ["a", "b"]
-                .map(|id| {
-                    model(
-                        provider,
-                        id,
-                        ApiKind::OpenAiCompletions,
-                        "http://127.0.0.1:9",
-                    )
-                })
-                .to_vec()
+            let mut models = ["a", "b"].map(|id| {
+                model(
+                    provider,
+                    id,
+                    ApiKind::OpenAiCompletions,
+                    "http://127.0.0.1:9",
+                )
+            });
+            models[0].provider_options = Some(json!({"wireProfile": {"level": 3}}));
+            models.to_vec()
         };
         match *self.mode.lock().unwrap() {
             "fail" => Err(Error::Auth("listing refused".into())),
@@ -1794,6 +2071,18 @@ async fn listed_models_replace_the_static_list() {
     });
     restarted.register("host", lister(idle.clone())).unwrap();
     assert_eq!(ids(&restarted), ["a", "b"]);
+    let a = restarted.find("lister/a").unwrap();
+    assert_eq!(
+        serde_json::to_value(a).unwrap()["providerOptions"],
+        json!({"wireProfile": {"level": 3}})
+    );
+    let b = restarted.find("lister/b").unwrap();
+    assert!(
+        serde_json::to_value(b)
+            .unwrap()
+            .get("providerOptions")
+            .is_none()
+    );
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(idle.calls.lock().unwrap().is_empty());
 }
@@ -1813,7 +2102,7 @@ impl ProviderUsage for ScriptedUsage {
             limits: vec![UsageLimit {
                 id: "weekly".into(),
                 label: "Weekly".into(),
-                used: Some(0.25),
+                remaining: Some(0),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1905,6 +2194,9 @@ async fn usage_merges_fetched_and_observed_limits() {
     assert_eq!(report.plan.as_deref(), Some("max"));
     assert!(report.fetched_at.is_some());
     assert!(report.observed_at.is_none());
+    let limit = json!(report.limits[0]);
+    assert_eq!(limit["remaining"], 0);
+    assert!(limit.get("used").is_none());
     models.refresh_usage("metered").await.unwrap();
     assert_eq!(*usage.fetches.lock().unwrap(), [Some("key-1".to_owned())]);
     assert!(changes.has_changed().unwrap());
@@ -1930,6 +2222,7 @@ async fn usage_merges_fetched_and_observed_limits() {
     assert!(matches!(last, AssistantEvent::Error { .. }), "{last:?}");
     let observed = models.usage("metered").unwrap();
     assert!(observed.observed_at.is_some());
+    assert!(json!(observed.limits[1]).get("remaining").is_none());
     let ids: Vec<(String, String)> = observed
         .limits
         .into_iter()

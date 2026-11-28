@@ -52,6 +52,8 @@ pub struct ProviderDecl {
     #[serde(default)]
     pub oauth_only: bool,
     #[serde(default)]
+    pub request_metadata_keys: Vec<String>,
+    #[serde(default)]
     pub login: bool,
     #[serde(default)]
     pub rewrite: bool,
@@ -74,6 +76,7 @@ impl ProviderDecl {
             env: self.env.clone(),
             requires_key: self.requires_key,
             oauth_only: self.oauth_only,
+            request_metadata_keys: self.request_metadata_keys.clone(),
             login: None,
             rewrite: None,
             transport: None,

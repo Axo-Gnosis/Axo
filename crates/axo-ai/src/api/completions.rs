@@ -3,7 +3,7 @@
 //! OpenRouter, DeepSeek, …).
 //!
 //! Differences from pi:
-//! - with no API key the request carries no `Authorization` header (pi throws), so
+//! - with no API key, the adapter does not require authentication (pi throws), so
 //!   keyless local servers work;
 //! - not ported: the GitHub Copilot and opencode-go branches, grammar (custom) tools,
 //!   per-tool strict JSON-schema sampling (axo tools never request it), sampling
@@ -21,8 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api::http::{dispatch, read_sse};
 use crate::api::sse::SseEvent;
 use crate::api::{
-    ABORTED, Api, ProviderRequest, Reply, SimpleStreamOptions, StreamOptions, header_map, respond,
-    served_tier,
+    ABORTED, Api, ProviderRequest, Reply, SimpleStreamOptions, StreamOptions, respond, served_tier,
 };
 use crate::cost::calculate_cost;
 use crate::estimate::clamp_max_tokens_to_context;
@@ -218,13 +217,8 @@ fn resolve_compat(model: &Model, base_url: &str) -> ResolvedCompat {
     }
 }
 
-/// Request headers, later sources winning: bearer key → session affinity → resolved
-/// auth headers → request headers (`None` deletes).
 fn build_headers(compat: &ResolvedCompat, opts: &StreamOptions) -> Result<HeaderMap, String> {
     let mut headers = Vec::new();
-    if let Some(key) = opts.auth.api_key.as_deref().filter(|key| !key.is_empty()) {
-        headers.push(("authorization".to_owned(), Some(format!("Bearer {key}"))));
-    }
     if let Some(session_id) = &opts.simple.session_id
         && compat.send_session_affinity_headers
     {
@@ -241,7 +235,7 @@ fn build_headers(compat: &ResolvedCompat, opts: &StreamOptions) -> Result<Header
                 .map(|name| ((*name).to_owned(), Some(session_id.clone()))),
         );
     }
-    header_map([headers, opts.configured_headers().into_iter().collect()])
+    opts.request_headers(headers, [], "authorization", |key| format!("Bearer {key}"))
 }
 
 /// The request body (pi `streamSimple` + `buildParams`).
@@ -1477,6 +1471,7 @@ mod tests {
             provider: "test".into(),
             base_url: "http://localhost".into(),
             reasoning: false,
+            provider_options: None,
             thinking_level_map: None,
             input: vec![InputKind::Text],
             cost: None,

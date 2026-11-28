@@ -363,6 +363,7 @@ fn register_native(host: &Host, provider: &str) -> Model {
                 env: Vec::new(),
                 requires_key: false,
                 oauth_only: false,
+                request_metadata_keys: Vec::new(),
                 login: None,
                 rewrite: None,
                 transport: None,

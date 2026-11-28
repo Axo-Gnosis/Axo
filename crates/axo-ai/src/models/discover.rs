@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::api::StreamOptions;
 use crate::auth::CredentialStore;
 use crate::auth::resolve::{ProviderAuth, resolve_auth};
 use crate::error::Error;
@@ -42,15 +43,17 @@ pub(crate) async fn discover(
         true,
     )
     .await?;
-    let mut request = http
+    let opts = StreamOptions {
+        auth,
+        ..Default::default()
+    };
+    let headers = opts
+        .request_headers([], [], "authorization", |key| format!("Bearer {key}"))
+        .map_err(Error::Config)?;
+    let request = http
         .get(format!("{}/models", base_url.trim_end_matches('/')))
+        .headers(headers)
         .timeout(TIMEOUT);
-    if let Some(api_key) = auth.api_key {
-        request = request.bearer_auth(api_key);
-    }
-    for (name, value) in auth.headers {
-        request = request.header(name, value);
-    }
     if !visible(&provider.id) {
         return Ok(None);
     }

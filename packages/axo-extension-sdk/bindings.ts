@@ -2635,31 +2635,38 @@ export type Model = Model_Serialize | Model_Deserialize;
 
 /**
  *  What auth resolution hands to an adapter: the key (if any), extra headers, and a
- *  base URL override. A stored OAuth credential contributes its access token, `headers`
- *  and `base_url`; `models.jsonc` headers and base URL win over the credential's.
+ *  base URL override. A stored OAuth credential contributes its access token, `headers`,
+ *  `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
+ *  credential's.
  */
 export type ModelAuth = ModelAuth_Serialize | ModelAuth_Deserialize;
 
 /**
  *  What auth resolution hands to an adapter: the key (if any), extra headers, and a
- *  base URL override. A stored OAuth credential contributes its access token, `headers`
- *  and `base_url`; `models.jsonc` headers and base URL win over the credential's.
+ *  base URL override. A stored OAuth credential contributes its access token, `headers`,
+ *  `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
+ *  credential's.
  */
 export type ModelAuth_Deserialize = {
 	apiKey?: string | null,
 	headers: { [key in string]: string },
 	baseUrl?: string | null,
+	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
+	credentialMetadata?: { [key in string]: string },
 };
 
 /**
  *  What auth resolution hands to an adapter: the key (if any), extra headers, and a
- *  base URL override. A stored OAuth credential contributes its access token, `headers`
- *  and `base_url`; `models.jsonc` headers and base URL win over the credential's.
+ *  base URL override. A stored OAuth credential contributes its access token, `headers`,
+ *  `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
+ *  credential's.
  */
 export type ModelAuth_Serialize = {
 	apiKey?: string,
 	headers: { [key in string]: string },
 	baseUrl?: string,
+	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
+	credentialMetadata?: { [key in string]: string },
 };
 
 export type Model_Deserialize = {
@@ -2667,6 +2674,11 @@ export type Model_Deserialize = {
 	name: string,
 	api: ApiKind,
 	provider: string,
+	/**
+	 *  Provider-owned wire options for this model descriptor. Never contains credentials
+	 *  or account metadata, and is not automatically sent with requests.
+	 */
+	providerOptions?: Value | null,
 	baseUrl: string,
 	reasoning: boolean,
 	thinkingLevelMap?: Partial<{ [key in ThinkingLevel]: string | null }> | null,
@@ -2688,6 +2700,11 @@ export type Model_Serialize = {
 	name: string,
 	api: ApiKind,
 	provider: string,
+	/**
+	 *  Provider-owned wire options for this model descriptor. Never contains credentials
+	 *  or account metadata, and is not automatically sent with requests.
+	 */
+	providerOptions?: Value,
 	baseUrl: string,
 	reasoning: boolean,
 	thinkingLevelMap?: Partial<{ [key in ThinkingLevel]: string | null }>,

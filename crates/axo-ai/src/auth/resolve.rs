@@ -23,6 +23,8 @@ pub(crate) struct ProviderAuth {
     pub requires_key: bool,
     /// Only a stored OAuth credential may authorize this provider.
     pub oauth_only: bool,
+    /// Non-secret OAuth extra fields to pass to provider hooks.
+    pub request_metadata_keys: Vec<String>,
     /// Login and OAuth refresh; without it an expired OAuth credential cannot be refreshed.
     pub login: Option<Arc<dyn ProviderLogin>>,
 }
@@ -226,8 +228,26 @@ pub(crate) async fn resolve_auth(
                 access,
                 headers,
                 base_url,
+                extra,
                 ..
             }) => {
+                for key in &info.request_metadata_keys {
+                    // A custom in-memory credential store may supply extras that would
+                    // collide with typed fields in the persisted credential.
+                    if matches!(
+                        key.as_str(),
+                        "type" | "access" | "refresh" | "expires" | "headers" | "baseUrl"
+                    ) {
+                        continue;
+                    }
+                    if let Some(value) = extra.get(key) {
+                        let text = value.as_str().ok_or_else(|| {
+                            Error::Auth(format!("Invalid OAuth credential metadata for provider {}: expected a string", info.id))
+                        })?;
+                        auth.credential_metadata
+                            .insert(key.clone(), text.to_owned());
+                    }
+                }
                 auth.api_key = Some(access);
                 // `models.jsonc` headers and base URL win over the credential's.
                 if !config_base_url {
@@ -313,6 +333,7 @@ mod tests {
             env: vec!["PATH".into()],
             requires_key: true,
             oauth_only: true,
+            request_metadata_keys: Vec::new(),
             login: Some(Arc::new(KeyLogin)),
         }
     }
@@ -527,6 +548,7 @@ mod tests {
             env: vec!["EMPTY".into(), "FIRST".into(), "SECOND".into()],
             requires_key: false,
             oauth_only: false,
+            request_metadata_keys: Vec::new(),
             login: None,
         };
         let env = |name: &str| {

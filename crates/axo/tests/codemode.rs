@@ -822,6 +822,7 @@ async fn responses_declares_codemode_as_custom_and_runs_raw_javascript() {
                 env: Vec::new(),
                 requires_key: false,
                 oauth_only: false,
+                request_metadata_keys: Vec::new(),
                 login: None,
                 rewrite: None,
                 transport: Some(transport.clone()),

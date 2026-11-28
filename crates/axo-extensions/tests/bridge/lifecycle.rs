@@ -792,12 +792,23 @@ fn flagged_package(host: &Host, extra: serde_json::Value) {
 
 async fn extension_transport_streams_the_response() {
     let host = Host::new().await;
-    flagged_package(&host, serde_json::json!({"transport": true}));
+    flagged_package(
+        &host,
+        serde_json::json!({"transport": true, "requestMetadataKeys": ["projectId"]}),
+    );
     let extensions = host.manager();
     extensions
         .configure(&enabled(&[("lab-provider", None)]))
         .await
         .unwrap();
+
+    let slot = host.models.credential_slot("lab").unwrap();
+    let credential = serde_json::from_value(serde_json::json!({
+        "type": "oauth", "access": "wire-token", "refresh": "refresh-token", "expires": i64::MAX,
+        "projectId": "wire-project", "privateExtra": "not-projected",
+    }))
+    .unwrap();
+    host.store.set(&slot, credential).await.unwrap();
 
     // Head and two body chunks decode as the model's wire; the model's URL is never dialed.
     let event = request(&host, "lab").await;
@@ -809,6 +820,8 @@ async fn extension_transport_streams_the_response() {
         "{message:?}"
     );
     assert_eq!(host.calls("lab-provider"), ["activate", "send"]);
+    let metadata = std::fs::read_to_string(host.path("ctl/lab-provider/sent-metadata")).unwrap();
+    assert_eq!(metadata.trim(), r#"{"projectId":"wire-project"}"#);
 
     // Cancelling the stream withdraws the call.
     host.script("lab-provider", "send", "mid-hang");
@@ -834,7 +847,7 @@ async fn extension_lists_models_after_login() {
     let host = Host::new().await;
     flagged_package(
         &host,
-        serde_json::json!({"login": true, "listModels": true, "requiresKey": true}),
+        serde_json::json!({"login": true, "listModels": true, "requiresKey": true, "requestMetadataKeys": ["projectId"]}),
     );
     let extensions = host.manager();
     extensions
@@ -862,5 +875,10 @@ async fn extension_lists_models_after_login() {
         .unwrap();
     wait_for("the listing after login", || auth().len() == 2).await;
     assert_eq!(auth()[1], "access-code");
+    let metadata = std::fs::read_to_string(host.path("ctl/lab-provider/listed-metadata")).unwrap();
+    assert_eq!(
+        metadata.lines().collect::<Vec<_>>(),
+        ["null", r#"{"projectId":"lab-project"}"#]
+    );
     extensions.shutdown().await;
 }

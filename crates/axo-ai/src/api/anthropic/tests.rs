@@ -16,6 +16,7 @@ fn model() -> Model {
         provider: "lab".into(),
         base_url: "https://api.anthropic.com".into(),
         reasoning: false,
+        provider_options: None,
         thinking_level_map: None,
         input: vec![InputKind::Text],
         cost: None,

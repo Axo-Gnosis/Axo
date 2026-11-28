@@ -360,6 +360,7 @@ impl Registered {
             env,
             requires_key,
             oauth_only,
+            request_metadata_keys,
             login,
             rewrite,
             transport,
@@ -373,6 +374,7 @@ impl Registered {
             env,
             requires_key,
             oauth_only,
+            request_metadata_keys,
             login,
         });
         Ok((
@@ -637,7 +639,7 @@ impl Models {
         Ok(())
     }
 
-    /// Resolve the key, headers and base-URL override for a request to `model`.
+    /// Resolve the key, headers, base-URL override and credential metadata for `model`.
     pub async fn auth(&self, model: &Model) -> Result<ModelAuth, Error> {
         let request = self.request(model)?;
         resolve_auth(
@@ -924,6 +926,7 @@ mod tests {
                             env: Vec::new(),
                             requires_key: false,
                             oauth_only: false,
+                            request_metadata_keys: Vec::new(),
                             login: None,
                             rewrite: None,
                             transport: None,

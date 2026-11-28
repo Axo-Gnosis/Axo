@@ -402,6 +402,7 @@ pub fn register_native(models: &Models, provider: &str, url: &str) {
                 env: Vec::new(),
                 requires_key: false,
                 oauth_only: false,
+                request_metadata_keys: Vec::new(),
                 login: None,
                 rewrite: None,
                 transport: None,
@@ -817,6 +818,8 @@ mod fake {
                         "access": format!("access-{}", answer.as_str().unwrap()),
                         "refresh": "refresh-0",
                         "expires": now + 3_600_000,
+                        "projectId": "lab-project",
+                        "privateExtra": "not-projected",
                     }))
                 }
                 "refresh" => Ok(json!({
@@ -842,6 +845,10 @@ mod fake {
                 // A Chat Completions reply in two body chunks; `exit` mid-body with
                 // `mid-exit`, or waits for cancel with `mid-hang`.
                 "send" => {
+                    append(
+                        &self.control.join(ext).join("sent-metadata"),
+                        &args["context"]["credentialMetadata"].to_string(),
+                    );
                     let head = json!({"status": 200, "headers": [["content-type", "text/event-stream"]]});
                     self.ask(ext, Some(id), "head", head).await?;
                     let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
@@ -858,6 +865,10 @@ mod fake {
                 }
                 // Lists `listed` plus the first catalog row's id; records whether auth came.
                 "listModels" => {
+                    append(
+                        &self.control.join(ext).join("listed-metadata"),
+                        &args["auth"]["credentialMetadata"].to_string(),
+                    );
                     append(
                         &self.control.join(ext).join("listed-auth"),
                         args["auth"]["apiKey"].as_str().unwrap_or("none"),

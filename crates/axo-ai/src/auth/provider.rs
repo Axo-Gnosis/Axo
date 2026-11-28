@@ -24,6 +24,8 @@ pub struct Provider {
     pub requires_key: bool,
     /// Accepts only stored OAuth credentials. Requires an empty `env` and a login handler.
     pub oauth_only: bool,
+    /// Non-secret string fields to project from the selected OAuth credential's extras.
+    pub request_metadata_keys: Vec<String>,
     pub login: Option<Arc<dyn ProviderLogin>>,
     pub rewrite: Option<Arc<dyn RequestRewrite>>,
     /// Sends this provider's requests instead of axo's HTTP client. Runs after `rewrite`.
@@ -56,7 +58,7 @@ pub struct AccountUsage {
     pub observed_at: Option<i64>,
 }
 
-/// One limit: a usage window or a spend meter.
+/// One limit: a usage fraction, a remaining balance, or a spend meter.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageLimit {
@@ -67,6 +69,10 @@ pub struct UsageLimit {
     /// The fraction used, 0 to 1; above 1 is overage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<f64>,
+    /// Remaining provider-defined units, even when the total is unknown. Zero means
+    /// exhausted. Independent of `used` and `spend`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<u64>,
     /// When the limit resets, in milliseconds since the epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<i64>,

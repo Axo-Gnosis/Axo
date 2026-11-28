@@ -79,6 +79,10 @@ pub struct Model {
     pub name: String,
     pub api: ApiKind,
     pub provider: String,
+    /// Provider-owned wire options for this model descriptor. Never contains credentials
+    /// or account metadata, and is not automatically sent with requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_options: Option<Value>,
     pub base_url: String,
     pub reasoning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

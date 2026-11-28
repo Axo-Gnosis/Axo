@@ -34,7 +34,7 @@ import type {
   AfterToolCall, AssistantEvent, BeforeToolCall, CompletionDetails, CompletionRequest, CredentialInput, CredentialOutput,
   DeviceCodeInput, Host, HostErrorCode, HostLifecycle, LoginPromptInput, LoginSelectInput, Model, ModelAuth, Models,
   PolicyBlockInput, PolicyOverrideInput, SchemeResolutionInput, SeqEntry, Session, SessionEvent,
-  SessionEventKind, SpawnContext, SpawnReplyInput, ToolCall, ToolResultInput, ToolScope, Tools,
+  SessionEventKind, SpawnContext, SpawnReplyInput, ThinkingLevel, ToolCall, ToolResultInput, ToolScope, Tools,
   UserBlock, Value,
 } from "./bindings.ts";
 export type * from "./bindings.ts";
@@ -109,9 +109,13 @@ interface ListModelsHandler {
 
 /** What axo knows about a request beyond the request itself. */
 export interface RequestContext {
-  sessionId?: string;
+  sessionId: string | null;
+  /** Model-supported, provider-neutral thinking selection before wire translation or rewrite; stable across retries. */
+  thinking: ThinkingLevel;
   /** 0 for the first attempt; axo's retry increments it. */
   attempt: number;
+  /** Non-secret string extras from the selected OAuth credential, allowlisted by the manifest. */
+  credentialMetadata?: Record<string, string>;
 }
 
 /** What a model listing receives. */

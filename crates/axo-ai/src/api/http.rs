@@ -16,7 +16,7 @@ use super::{
     ABORTED, ProviderRequest, ProviderResponse, ProviderTransport, Reply, RequestContext,
     StreamOptions,
 };
-use crate::model::Model;
+use crate::{Error, model::Model, thinking::clamp_level};
 
 /// The shared client: rustls, HTTP/2, no global timeout (streams can run long), idle
 /// pooled connections closed after 90 s.
@@ -78,7 +78,7 @@ enum Sender<'a> {
         transport: &'a dyn ProviderTransport,
         model: &'a Model,
         request: &'a ProviderRequest,
-        session_id: Option<String>,
+        opts: &'a StreamOptions,
     },
 }
 
@@ -89,8 +89,18 @@ struct Unsent {
     failure: Option<crate::ProviderFailure>,
 }
 
+impl From<reqwest::Error> for Unsent {
+    fn from(error: reqwest::Error) -> Self {
+        Self {
+            retryable: error.is_connect() || error.is_timeout() || error.is_request(),
+            message: error.to_string(),
+            failure: None,
+        }
+    }
+}
+
 impl Sender<'_> {
-    /// One attempt. Connection failures of axo's client are retryable; a transport `Err` is not.
+    /// One attempt. Classify HTTP send failures equally for either sender.
     async fn send(&self, attempt: u32) -> Result<ProviderResponse, Unsent> {
         match self {
             Self::Http {
@@ -104,28 +114,29 @@ impl Sender<'_> {
                 .send()
                 .await
                 .map(ProviderResponse::from)
-                .map_err(|error| Unsent {
-                    retryable: error.is_connect() || error.is_timeout() || error.is_request(),
-                    message: error.to_string(),
-                    failure: None,
-                }),
+                .map_err(Unsent::from),
             Self::Transport {
                 transport,
                 model,
                 request,
-                session_id,
+                opts,
             } => {
                 let context = RequestContext {
-                    session_id: session_id.clone(),
+                    session_id: opts.simple.session_id.clone(),
+                    thinking: clamp_level(model, opts.simple.thinking),
                     attempt,
+                    credential_metadata: opts.auth.credential_metadata.clone(),
                 };
                 transport
                     .send(model, request, &context)
                     .await
-                    .map_err(|error| Unsent {
-                        message: error.to_string(),
-                        retryable: false,
-                        failure: error.provider_failure(),
+                    .map_err(|error| match error {
+                        Error::Http(error) => Unsent::from(error),
+                        error => Unsent {
+                            message: error.to_string(),
+                            retryable: false,
+                            failure: error.provider_failure(),
+                        },
                     })
             }
         }
@@ -202,7 +213,8 @@ async fn send_with_retry(
 
 /// Rewrite once, send each attempt through the provider's transport or axo's client with
 /// transport retry, and capture failure metadata before formatting an unsuccessful response.
-/// A failed or cancelled rewrite sends nothing; a transport `Err` is never retried.
+/// A failed or cancelled rewrite sends nothing. Only transient HTTP errors and retryable
+/// response statuses are retried, before the adapter reads the body.
 pub(crate) async fn dispatch(
     http: &reqwest::Client,
     opts: &StreamOptions,
@@ -230,7 +242,7 @@ pub(crate) async fn dispatch(
             transport: transport.as_ref(),
             model,
             request: &request,
-            session_id: opts.simple.session_id.clone(),
+            opts,
         },
         None => Sender::Http {
             http,

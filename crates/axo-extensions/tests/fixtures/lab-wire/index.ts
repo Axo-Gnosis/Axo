@@ -2,7 +2,7 @@
 // acceptance target. `send` posts to the lab server's native completions route (named by
 // `LAB_URL`), never to the model's unreachable base URL; `listModels` adds `listed`.
 
-import type { Extension, Model, ProviderRequest } from "../../../../../packages/axo-extension-sdk/index.ts";
+import type { Extension, Model, ProviderRequest, RequestContext } from "../../../../../packages/axo-extension-sdk/index.ts";
 
 function labUrl(): string {
   const url = process.env.LAB_URL;
@@ -11,7 +11,8 @@ function labUrl(): string {
 }
 
 const activate: Extension = ({ id }) => {
-  async function send(_model: Readonly<Model>, request: ProviderRequest, _context: unknown, signal: AbortSignal) {
+  async function send(_model: Readonly<Model>, request: ProviderRequest, context: RequestContext, signal: AbortSignal) {
+    if (context.thinking !== "minimal") throw new Error(`Expected context.thinking=minimal, got ${context.thinking}`);
     const headers = request.headers.filter((pair): pair is [string, string] => typeof pair[1] === "string");
     return fetch(`${labUrl()}/native/chat/completions`, {
       method: "POST",
@@ -28,7 +29,8 @@ const activate: Extension = ({ id }) => {
       api: "openai-completions",
       provider: id,
       baseUrl: "http://127.0.0.1:9/v1",
-      reasoning: false,
+      reasoning: true,
+      thinkingLevelMap: { off: null },
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 200000,

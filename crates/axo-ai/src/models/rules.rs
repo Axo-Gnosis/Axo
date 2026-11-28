@@ -210,6 +210,7 @@ fn catalog_model(provider_id: &str, model_id: &str, dev: DevModel, today: &str) 
             .unwrap_or_else(|| model_id.to_owned()),
         api,
         provider: provider_id.to_owned(),
+        provider_options: None,
         base_url: url.to_owned(),
         reasoning: reasoning.supported,
         thinking_level_map,

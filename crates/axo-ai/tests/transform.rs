@@ -15,6 +15,7 @@ fn model(api: ApiKind, provider: &str, id: &str, input: Vec<InputKind>) -> Model
         provider: provider.to_owned(),
         base_url: "http://localhost".to_owned(),
         reasoning: true,
+        provider_options: None,
         thinking_level_map: None,
         input,
         cost: Some(Cost::default()),

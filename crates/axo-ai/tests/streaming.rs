@@ -18,6 +18,7 @@ async fn accumulator_reproduces_done_message() {
         provider: "test".to_owned(),
         base_url: "http://localhost".to_owned(),
         reasoning: true,
+        provider_options: None,
         thinking_level_map: None,
         input: vec![InputKind::Text],
         cost: Some(Cost::default()),

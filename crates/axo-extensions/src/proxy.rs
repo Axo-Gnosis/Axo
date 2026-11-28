@@ -278,10 +278,7 @@ impl ProviderTransport for Transport {
         args.insert("provider".into(), bridge.provider.clone().into());
         args.insert("model".into(), json!(model));
         args.insert("request".into(), encode_request(request.clone()));
-        args.insert(
-            "context".into(),
-            json!({ "sessionId": context.session_id, "attempt": context.attempt }),
-        );
+        args.insert("context".into(), json!(context));
         let (head_tx, head_rx) = oneshot::channel::<Head>();
         let (body_tx, body_rx) = mpsc::channel::<Result<bytes::Bytes, String>>(1);
         let callbacks = BodyCallbacks {

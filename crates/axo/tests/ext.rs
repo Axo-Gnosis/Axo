@@ -848,6 +848,7 @@ async fn session_options_models_isolates_scoped_providers_and_supports_scoped_lo
                 env: Vec::new(),
                 requires_key: true,
                 oauth_only: false,
+                request_metadata_keys: Vec::new(),
                 login: None,
                 rewrite: None,
                 transport: None,
