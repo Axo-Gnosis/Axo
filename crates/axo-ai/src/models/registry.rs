@@ -8,7 +8,9 @@ use tokio::sync::watch;
 
 use crate::api::{ProviderTransport, RequestRewrite};
 use crate::auth::provider::{LoginInteraction, Provider, ProviderModels, ProviderUsage};
-use crate::auth::resolve::{ProviderAuth, credential_source, resolve_auth};
+use crate::auth::resolve::{
+    ProviderAuth, RESERVED_CREDENTIAL_FIELDS, credential_source, resolve_auth,
+};
 use crate::auth::{Credential, CredentialSource, ModelAuth};
 use crate::error::Error;
 use crate::model::Model;
@@ -420,6 +422,15 @@ impl Provider {
         if self.oauth_only && (!self.requires_key || !self.env.is_empty()) {
             return Err(Error::Config(format!(
                 "provider {id}: OAuth-only requires a credential and cannot use environment variables"
+            )));
+        }
+        if let Some(key) = self
+            .request_metadata_keys
+            .iter()
+            .find(|key| key.is_empty() || RESERVED_CREDENTIAL_FIELDS.contains(&key.as_str()))
+        {
+            return Err(Error::Config(format!(
+                "provider {id}: request metadata key {key:?} is empty or a reserved credential field"
             )));
         }
         validate_models(id, &self.models)

@@ -4,11 +4,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use serde_json::{Map, Value};
 
 use crate::auth::provider::ProviderLogin;
 use crate::auth::{Credential, CredentialSource, CredentialStore, ModelAuth};
 use crate::error::Error;
 use crate::types::now_ms;
+
+/// `Credential::Oauth`'s typed fields; a request metadata key may not name one.
+pub(crate) const RESERVED_CREDENTIAL_FIELDS: [&str; 6] =
+    ["type", "access", "refresh", "expires", "headers", "baseUrl"];
 
 /// What `resolve_auth` needs to know about one provider.
 pub(crate) struct ProviderAuth {
@@ -30,7 +35,8 @@ pub(crate) struct ProviderAuth {
 }
 
 impl ProviderAuth {
-    /// Reject invalid OAuth-only login or refresh results before they reach storage.
+    /// Reject invalid login or refresh results before they reach storage: an OAuth-only
+    /// provider needs an OAuth access token, and allowlisted metadata must be strings.
     pub(crate) fn validate_login_credential(&self, credential: &Credential) -> Result<(), Error> {
         if self.oauth_only
             && !matches!(credential, Credential::Oauth { access, .. } if !access.is_empty())
@@ -39,7 +45,30 @@ impl ProviderAuth {
                 provider: self.id.clone(),
             });
         }
+        if let Credential::Oauth { extra, .. } = credential {
+            self.credential_metadata(extra)?;
+        }
         Ok(())
+    }
+
+    /// The allowlisted string extras of an OAuth credential.
+    fn credential_metadata(
+        &self,
+        extra: &Map<String, Value>,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let mut metadata = BTreeMap::new();
+        for key in &self.request_metadata_keys {
+            if let Some(value) = extra.get(key) {
+                let text = value.as_str().ok_or_else(|| {
+                    Error::Auth(format!(
+                        "Invalid OAuth credential metadata for provider {}: expected a string",
+                        self.id
+                    ))
+                })?;
+                metadata.insert(key.clone(), text.to_owned());
+            }
+        }
+        Ok(metadata)
     }
 }
 
@@ -231,23 +260,7 @@ pub(crate) async fn resolve_auth(
                 extra,
                 ..
             }) => {
-                for key in &info.request_metadata_keys {
-                    // A custom in-memory credential store may supply extras that would
-                    // collide with typed fields in the persisted credential.
-                    if matches!(
-                        key.as_str(),
-                        "type" | "access" | "refresh" | "expires" | "headers" | "baseUrl"
-                    ) {
-                        continue;
-                    }
-                    if let Some(value) = extra.get(key) {
-                        let text = value.as_str().ok_or_else(|| {
-                            Error::Auth(format!("Invalid OAuth credential metadata for provider {}: expected a string", info.id))
-                        })?;
-                        auth.credential_metadata
-                            .insert(key.clone(), text.to_owned());
-                    }
-                }
+                auth.credential_metadata = info.credential_metadata(&extra)?;
                 auth.api_key = Some(access);
                 // `models.jsonc` headers and base URL win over the credential's.
                 if !config_base_url {

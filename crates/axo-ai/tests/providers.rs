@@ -1418,38 +1418,52 @@ async fn transport_owns_the_exchange() {
         }
     }
 
-    // A response-less HTTP failure from a custom transport follows native retry policy.
+    // A custom transport's HTTP connect failure follows native retry policy; a request
+    // the server may already have seen is not retried at this level.
+    let send = async |url: String| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap()
+            .post(url)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap_err()
+    };
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let refused = send(refused_url).await;
+    assert!(refused.is_connect(), "{refused:?}");
     let (url, server) = serve_http([String::new()].into_iter());
-    let disconnected = reqwest::Client::builder()
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .build()
-        .unwrap()
-        .post(url)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap_err();
+    let disconnected = send(url).await;
     server.join().unwrap();
-    transport
-        .attempts
-        .lock()
-        .unwrap()
-        .extend([Attempt::HttpError(disconnected), Attempt::Sse(COMPLETIONS)]);
-    assert!(matches!(
-        run("completions", CancellationToken::new()).await,
-        AssistantEvent::Done { .. }
-    ));
-    assert_eq!(
+    assert!(!disconnected.is_connect(), "{disconnected:?}");
+    for (error, expected) in [(refused, vec![0, 1]), (disconnected, vec![0])] {
         transport
-            .seen
+            .attempts
             .lock()
             .unwrap()
-            .drain(..)
-            .map(|(_, context)| context.attempt)
-            .collect::<Vec<_>>(),
-        [0, 1]
-    );
+            .extend([Attempt::HttpError(error), Attempt::Sse(COMPLETIONS)]);
+        let event = run("completions", CancellationToken::new()).await;
+        assert_eq!(
+            matches!(event, AssistantEvent::Done { .. }),
+            expected.len() == 2
+        );
+        assert_eq!(
+            transport
+                .seen
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|(_, context)| context.attempt)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        transport.attempts.lock().unwrap().clear();
+    }
 
     // Once a response starts streaming, its incomplete body is not retried.
     transport.attempts.lock().unwrap().push_back(Attempt::Sse(
@@ -1773,7 +1787,15 @@ impl ProviderModels for MetadataFixture {
 #[async_trait]
 impl ProviderLogin for MetadataFixture {
     async fn login(&self, _: &dyn LoginInteraction) -> Result<Credential, Error> {
-        unreachable!()
+        // An allowlisted extra that is not a string.
+        Ok(Credential::Oauth {
+            access: "login-access".into(),
+            refresh: "login-refresh".into(),
+            expires: i64::MAX,
+            headers: BTreeMap::new(),
+            base_url: None,
+            extra: json!({"projectId": 123}).as_object().unwrap().clone(),
+        })
     }
 
     async fn refresh(&self, credential: Credential) -> Result<Credential, Error> {
@@ -1814,12 +1836,7 @@ async fn credential_metadata_follows_the_selected_refreshed_slot() {
     });
     let transport = Arc::new(ScriptedTransport::default());
     let entry = || Provider {
-        request_metadata_keys: vec![
-            "projectId".into(),
-            "notPresent".into(),
-            "refresh".into(),
-            "headers".into(),
-        ],
+        request_metadata_keys: vec!["projectId".into(), "notPresent".into()],
         login: Some(fixture.clone()),
         list_models: Some(fixture.clone()),
         transport: Some(transport.clone()),
@@ -2243,4 +2260,51 @@ async fn usage_merges_fetched_and_observed_limits() {
     models.set_api_key("metered", "key-2".into()).await.unwrap();
     models.refresh_usage("metered").await.unwrap();
     assert_eq!(usage.fetches.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn request_metadata_keys_reject_reserved_names_and_non_string_logins() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, store) = load(&dir).await;
+    let row = model(
+        "lab",
+        "only",
+        ApiKind::GoogleGenerativeAi,
+        "https://unreachable.invalid",
+    );
+    let (listed, _listings) = tokio::sync::mpsc::unbounded_channel();
+    let fixture = Arc::new(MetadataFixture {
+        row: row.clone(),
+        listed,
+    });
+    let entry = |keys: &[&str]| Provider {
+        request_metadata_keys: keys.iter().map(|key| (*key).into()).collect(),
+        login: Some(fixture.clone()),
+        ..provider("lab", vec![row.clone()])
+    };
+    for keys in [&["refresh"][..], &[""]] {
+        assert!(matches!(
+            models.register("host", entry(keys)),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            models
+                .provider_layer()
+                .replace(vec![("addon".into(), entry(keys), None)]),
+            Err(Error::Config(_))
+        ));
+    }
+
+    // A login whose allowlisted extra is not a string leaves the stored credential alone.
+    models.register("host", entry(&["projectId"])).unwrap();
+    let slot = models.credential_slot("lab").unwrap();
+    let working = Credential::ApiKey {
+        key: "working".into(),
+    };
+    store.set(&slot, working.clone()).await.unwrap();
+    assert!(matches!(
+        models.login("lab", &ScriptedInteraction::default()).await,
+        Err(Error::Auth(_))
+    ));
+    assert_eq!(store.get(&slot).await.unwrap(), Some(working));
 }

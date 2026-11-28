@@ -92,7 +92,9 @@ struct Unsent {
 impl From<reqwest::Error> for Unsent {
     fn from(error: reqwest::Error) -> Self {
         Self {
-            retryable: error.is_connect() || error.is_timeout() || error.is_request(),
+            // Only a connect failure proves the server never saw the request; a timeout
+            // may mean it is already running inference.
+            retryable: error.is_connect(),
             message: error.to_string(),
             failure: None,
         }
@@ -100,7 +102,7 @@ impl From<reqwest::Error> for Unsent {
 }
 
 impl Sender<'_> {
-    /// One attempt. Classify HTTP send failures equally for either sender.
+    /// One attempt. Either sender's `Error::Http` connect failure is retryable; nothing else is.
     async fn send(&self, attempt: u32) -> Result<ProviderResponse, Unsent> {
         match self {
             Self::Http {
@@ -143,7 +145,7 @@ impl Sender<'_> {
     }
 }
 
-/// Send `sender`'s attempts, retrying retryable unsent attempts and retryable statuses
+/// Send `sender`'s attempts, retrying connect failures and retryable statuses
 /// (`x-should-retry`, else 408, 409, 429 and ≥500) with the SDKs' backoff or the server's
 /// `retry-after-ms`/`retry-after`. The backoff sleep is cancellable.
 ///
@@ -213,8 +215,9 @@ async fn send_with_retry(
 
 /// Rewrite once, send each attempt through the provider's transport or axo's client with
 /// transport retry, and capture failure metadata before formatting an unsuccessful response.
-/// A failed or cancelled rewrite sends nothing. Only transient HTTP errors and retryable
-/// response statuses are retried, before the adapter reads the body.
+/// A failed or cancelled rewrite sends nothing. Only connect failures and retryable
+/// response statuses are retried, before the adapter reads the body; timeouts, request
+/// errors and body failures are left to turn retry.
 pub(crate) async fn dispatch(
     http: &reqwest::Client,
     opts: &StreamOptions,

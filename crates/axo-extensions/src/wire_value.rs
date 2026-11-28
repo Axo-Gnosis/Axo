@@ -35,6 +35,16 @@ pub(crate) fn encode_request(request: ProviderRequest) -> Value {
     Value::Object(encoded)
 }
 
+/// Re-mark the values under `names` sensitive: the wire carries no flag, so a rewritten
+/// request would otherwise lose it on the credential header.
+pub(crate) fn mark_sensitive(headers: &mut HeaderMap, names: &[HeaderName]) {
+    for name in names {
+        if let reqwest::header::Entry::Occupied(mut entry) = headers.entry(name) {
+            entry.iter_mut().for_each(|value| value.set_sensitive(true));
+        }
+    }
+}
+
 fn header_map(count: usize) -> Result<HeaderMap, &'static str> {
     // The largest HeaderMap has 32,768 buckets at a 75% load factor.
     if count > 24_576 {
@@ -222,6 +232,9 @@ mod tests {
             HeaderValue::from_bytes(&[0xff, 0x80, b'a']).unwrap(),
         );
         headers.append("x-utf8", HeaderValue::from_bytes("é".as_bytes()).unwrap());
+        let mut key = HeaderValue::from_static("Bearer secret");
+        key.set_sensitive(true);
+        headers.append("authorization", key);
         let request = ProviderRequest {
             url: "https://example.test/v1".into(),
             headers,
@@ -235,11 +248,18 @@ mod tests {
                 ["x-dup", "two"],
                 ["x-bin", { "base64": "/4Bh" }],
                 ["x-utf8", "é"],
+                ["authorization", "Bearer secret"],
             ])
         );
         // Through JSON text, as on the socket.
         let wire: Value = serde_json::from_str(&wire.to_string()).unwrap();
-        let back = decode_request(wire, LABEL).unwrap();
+        let mut back = decode_request(wire, LABEL).unwrap();
+        assert!(!back.headers["authorization"].is_sensitive());
+        mark_sensitive(
+            &mut back.headers,
+            &[HeaderName::from_static("authorization")],
+        );
+        assert!(back.headers["authorization"].is_sensitive());
         assert_eq!(back.url, request.url);
         assert_eq!(back.body, request.body);
         assert_eq!(back.headers, request.headers);

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use axo_agent::AgentMessage;
-use axo_ai::{AssistantBlock, AssistantMessage, Message, Usage, UserBlock};
+use axo_ai::{AssistantMessage, Message, Usage, UserBlock};
 use serde_json::Value;
 
 use crate::store::{Entry, RunOutcome, SeqEntry, TeamRef, run_usage};
@@ -72,16 +72,7 @@ pub(crate) fn capped(text: &str, job: JobId) -> Cow<'_, str> {
 }
 
 fn assistant_text(message: &AssistantMessage) -> Option<String> {
-    let mut blocks = message.content.iter().filter_map(|block| match block {
-        AssistantBlock::Text { text, .. } => Some(text.as_str()),
-        _ => None,
-    });
-    let mut text = blocks.next()?.to_owned();
-    for block in blocks {
-        text.push('\n');
-        text.push_str(block);
-    }
-    (!text.is_empty()).then_some(text)
+    Some(message.text()).filter(|text| !text.is_empty())
 }
 
 pub(crate) fn latest_text(entries: &[SeqEntry]) -> Option<String> {

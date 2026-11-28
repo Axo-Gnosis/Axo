@@ -14,7 +14,9 @@ use crate::api::http::{dispatch, read_sse};
 use crate::api::{Api, ProviderRequest, Reply, StreamOptions, ToolChoice, respond};
 use crate::cost::calculate_cost;
 use crate::event::AssistantEvent;
+use crate::json::parse_tool_arguments;
 use crate::model::Model;
+use crate::retry::is_excluded;
 use crate::thinking::{clamp_level, default_thinking_budget, provider_value};
 use crate::transcript::{Transcript, current_tools, system_message_text};
 use crate::types::{
@@ -87,25 +89,23 @@ fn build_request(
     {
         body["systemInstruction"] = json!({ "parts": [{ "text": text }] });
     }
+    let tools = current_tools(&transcript);
+    if !tools.is_empty() {
+        let mut declarations = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let mut schema = tool.parameters.clone();
+            const_to_enum(&mut schema)
+                .map_err(|reason| format!("Google cannot encode tool {}: {reason}", tool.name))?;
+            declarations.push(json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parametersJsonSchema": schema,
+            }));
+        }
+        body["tools"] = json!([{ "functionDeclarations": declarations }]);
+    }
     if opts.simple.tool_choice == Some(ToolChoice::None) {
         body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
-    } else {
-        let tools = current_tools(&transcript);
-        if !tools.is_empty() {
-            let mut declarations = Vec::with_capacity(tools.len());
-            for tool in tools {
-                let mut schema = tool.parameters.clone();
-                const_to_enum(&mut schema).map_err(|reason| {
-                    format!("Google cannot encode tool {}: {reason}", tool.name)
-                })?;
-                declarations.push(json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parametersJsonSchema": schema,
-                }));
-            }
-            body["tools"] = json!([{ "functionDeclarations": declarations }]);
-        }
     }
     let mut generation = Map::new();
     if let Some(temperature) = opts.simple.temperature {
@@ -240,7 +240,8 @@ fn append_responses<'a>(
     for call in calls {
         let result = results
             .remove(call.id.as_str())
-            .filter(|result| !call.id.is_empty() && result.tool_name == call.name)
+            // A routed result names the inner tool; the wire names the model's call.
+            .filter(|_| !call.id.is_empty())
             .ok_or("Cannot replay missing or mismatched Google tool result")?;
         let text: Vec<&str> = result
             .content
@@ -354,10 +355,15 @@ fn const_to_enum(schema: &mut Value) -> Result<(), &'static str> {
     if let Some(value) = object.get("const")
         && (value.is_string() || value.is_number())
     {
+        // serde_json holds `1` and `1.0` unequal; JSON Schema does not.
+        let same = |other: &Value| {
+            other == value
+                || matches!((other.as_f64(), value.as_f64()), (Some(a), Some(b)) if a == b)
+        };
         if object.get("enum").is_some_and(|values| {
             !values
                 .as_array()
-                .is_some_and(|values| values.contains(value))
+                .is_some_and(|values| values.iter().any(same))
         }) {
             return Err("const is excluded by enum");
         }
@@ -486,7 +492,11 @@ impl<'a> Decoder<'a> {
                     },
                     str::to_owned,
                 );
-            let arguments = call["args"].as_object().cloned().unwrap_or_default();
+            let (arguments, arguments_error) = match &call["args"] {
+                Value::Null => Default::default(),
+                Value::Object(arguments) => (arguments.clone(), None),
+                other => parse_tool_arguments(&other.to_string()),
+            };
             let name = call["name"].as_str().unwrap_or_default().to_owned();
             let delta = Value::Object(arguments.clone()).to_string();
             self.reply
@@ -496,7 +506,7 @@ impl<'a> Decoder<'a> {
                     id: id.clone(),
                     name: name.clone(),
                     arguments,
-                    arguments_error: None,
+                    arguments_error,
                     thought_signature: signature.map(str::to_owned),
                 }));
             self.reply.emit(AssistantEvent::ToolCallStart {
@@ -636,7 +646,8 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// In-band errors may echo request data. Keep only numeric error codes and canonical RPC statuses.
+/// In-band errors may echo request data. Keep only numeric error codes, canonical RPC
+/// statuses and the retry classification read from the message before discarding it.
 fn stream_failure(error: &Value) -> (Option<ProviderFailure>, String) {
     let code = error["code"]
         .as_u64()
@@ -662,11 +673,38 @@ fn stream_failure(error: &Value) -> (Option<ProviderFailure>, String) {
                 | "UNAUTHENTICATED"
         )
     });
-    let failure = (code.is_some() || rpc_status.is_some()).then(|| ProviderFailure {
-        status: code.filter(|code| *code >= 400).map(|code| code as u16),
-        code: code
-            .map(|code| code.to_string())
-            .or_else(|| rpc_status.map(str::to_owned)),
+    // The HTTP equivalent of the canonical RPC identity, for status-based retry.
+    let rpc_http = match rpc_status.or(match code {
+        Some(14) => Some("UNAVAILABLE"),
+        Some(8) => Some("RESOURCE_EXHAUSTED"),
+        Some(13) => Some("INTERNAL"),
+        Some(4) => Some("DEADLINE_EXCEEDED"),
+        Some(16) => Some("UNAUTHENTICATED"),
+        Some(7) => Some("PERMISSION_DENIED"),
+        _ => None,
+    }) {
+        Some("UNAVAILABLE") => Some(503),
+        Some("RESOURCE_EXHAUSTED") => Some(429),
+        Some("INTERNAL") => Some(500),
+        Some("DEADLINE_EXCEEDED") => Some(504),
+        Some("UNAUTHENTICATED") => Some(401),
+        Some("PERMISSION_DENIED") => Some(403),
+        _ => None,
+    };
+    // Read only to classify; never stored.
+    let excluded = error["message"].as_str().is_some_and(is_excluded);
+    let failure = (code.is_some() || rpc_status.is_some() || excluded).then(|| ProviderFailure {
+        status: code
+            .filter(|code| *code >= 400)
+            .map(|code| code as u16)
+            .or(rpc_http),
+        code: if excluded {
+            Some("insufficient_quota".to_owned())
+        } else {
+            code.map(|code| code.to_string())
+                .or_else(|| rpc_status.map(str::to_owned))
+        },
+        should_retry: excluded.then_some(false),
         ..Default::default()
     });
     let diagnostic = match rpc_status {

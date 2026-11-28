@@ -13,6 +13,11 @@ static EXCLUDED: LazyLock<Regex> = LazyLock::new(|| {
     )).expect("valid retry exclusions")
 });
 
+/// Whether the text names a billing or quota failure that retrying cannot fix.
+pub(crate) fn is_excluded(text: &str) -> bool {
+    EXCLUDED.is_match(text)
+}
+
 static AUTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("(?i)api[ _]key|unauthorized|authentication|credentials")
         .expect("valid authentication patterns")
@@ -28,10 +33,7 @@ pub fn is_fatal_error(message: &AssistantMessage) -> bool {
     let code = failure
         .and_then(|failure| failure.code.as_deref())
         .unwrap_or_default();
-    EXCLUDED.is_match(diagnostic)
-        || EXCLUDED.is_match(code)
-        || AUTH.is_match(diagnostic)
-        || AUTH.is_match(code)
+    is_excluded(diagnostic) || is_excluded(code) || AUTH.is_match(diagnostic) || AUTH.is_match(code)
 }
 
 static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
@@ -54,8 +56,8 @@ pub fn is_retryable_error(message: &AssistantMessage) -> bool {
     let code = failure
         .and_then(|failure| failure.code.as_deref())
         .unwrap_or_default();
-    if EXCLUDED.is_match(diagnostic)
-        || EXCLUDED.is_match(code)
+    if is_excluded(diagnostic)
+        || is_excluded(code)
         || failure.is_some_and(|failure| failure.should_retry == Some(false))
     {
         return false;

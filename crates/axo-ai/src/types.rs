@@ -145,6 +145,27 @@ impl AssistantMessage {
             _ => None,
         })
     }
+
+    /// The message's text: adjacent `Text` blocks are one continuous run; runs separated by
+    /// thinking or tool calls are joined with a newline.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        let mut separated = false;
+        for block in &self.content {
+            match block {
+                AssistantBlock::Text { text, .. } if text.is_empty() => {}
+                AssistantBlock::Text { text, .. } => {
+                    if separated && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    separated = false;
+                    out.push_str(text);
+                }
+                _ => separated = true,
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
@@ -526,4 +547,36 @@ where
             Some(MessageContent::Blocks(blocks)) => blocks,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(text: &str, signed: bool) -> AssistantBlock {
+        AssistantBlock::Text {
+            text: text.into(),
+            text_signature: signed.then(|| "sig".into()),
+        }
+    }
+
+    /// Subagent results and compaction summaries all read assistant text through this.
+    #[test]
+    fn assistant_text_joins_runs() {
+        let thinking = AssistantBlock::Thinking {
+            thinking: "hmm".into(),
+            replay: None,
+            redacted: false,
+        };
+        let mut message = AssistantMessage::empty(&crate::testing::scripted_model());
+        for (content, expected) in [
+            (vec![text("Hel", false), text("lo", true)], "Hello"),
+            (vec![text("a", false), thinking, text("b", false)], "a\nb"),
+            (vec![text("a", false), text("", true)], "a"),
+            (vec![text(" a \n", false), text("  b", false)], " a \n  b"),
+        ] {
+            message.content = content;
+            assert_eq!(message.text(), expected);
+        }
+    }
 }

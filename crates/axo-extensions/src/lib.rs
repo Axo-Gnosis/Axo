@@ -61,6 +61,7 @@ pub fn wire_types(types: specta::Types) -> specta::Types {
     types
         .register::<Credential>()
         .register::<axo_ai::ModelAuth>()
+        .register::<axo_ai::RequestContext>()
         .register::<axo_ai::DeviceCode>()
         .register::<axo_ai::LoginPrompt>()
         .register::<axo_ai::LoginSelect>()

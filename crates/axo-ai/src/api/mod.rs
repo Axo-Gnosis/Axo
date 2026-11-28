@@ -32,7 +32,8 @@ pub(crate) const ABORTED: &str = "Request was aborted";
 
 /// One wire API. Receives a transcript already passed through `transform_messages`
 /// and resolved auth. Never fails by returning `Err`: request, model and runtime failures
-/// end the stream with an `AssistantEvent::Error`.
+/// end the stream with an `AssistantEvent::Error`. An adapter may reject a transcript whose
+/// tool results are not paired one-to-one with the preceding assistant's calls.
 pub trait Api: Send + Sync {
     fn stream(
         &self,
@@ -174,8 +175,7 @@ impl StreamOptions {
         headers
     }
 
-    /// Merge headers, keeping the adapter's credential header owned by auth resolution
-    /// whenever it selected a nonempty key. Otherwise configured headers can supply it.
+    /// [`credential_headers`] over `defaults`, then configured headers, then `fixed`.
     pub(crate) fn request_headers(
         &self,
         defaults: impl IntoIterator<Item = (String, Option<String>)>,
@@ -183,32 +183,15 @@ impl StreamOptions {
         credential_name: &'static str,
         encode_credential: impl FnOnce(&str) -> String,
     ) -> Result<HeaderMap, String> {
-        let key = self.auth.api_key.as_deref().filter(|key| !key.is_empty());
-        let mut headers = HeaderMap::new();
-        for (name, value) in defaults
-            .into_iter()
-            .chain(self.configured_headers())
-            .chain(fixed)
-        {
-            if key.is_some() && name.eq_ignore_ascii_case(credential_name) {
-                continue;
-            }
-            let name =
-                HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
-            if let Some(value) = value {
-                let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
-                headers.insert(name, value);
-            } else {
-                headers.remove(name);
-            }
-        }
-        if let Some(key) = key {
-            let mut value = HeaderValue::from_str(&encode_credential(key))
-                .map_err(|error| error.to_string())?;
-            value.set_sensitive(true);
-            headers.insert(HeaderName::from_static(credential_name), value);
-        }
-        Ok(headers)
+        credential_headers(
+            self.auth.api_key.as_deref(),
+            defaults
+                .into_iter()
+                .chain(self.configured_headers())
+                .chain(fixed),
+            credential_name,
+            encode_credential,
+        )
     }
 
     pub(crate) fn base_url<'a>(&'a self, model: &'a Model) -> &'a str {
@@ -218,6 +201,38 @@ impl StreamOptions {
             .unwrap_or(&model.base_url)
             .trim_end_matches('/')
     }
+}
+
+/// Merge header layers in order (`None` removes), keeping the credential header owned by
+/// auth resolution whenever it selected a nonempty `key`; otherwise the layers can supply
+/// it. The credential value is marked sensitive.
+pub(crate) fn credential_headers(
+    key: Option<&str>,
+    layers: impl IntoIterator<Item = (String, Option<String>)>,
+    credential_name: &'static str,
+    encode_credential: impl FnOnce(&str) -> String,
+) -> Result<HeaderMap, String> {
+    let key = key.filter(|key| !key.is_empty());
+    let mut headers = HeaderMap::new();
+    for (name, value) in layers {
+        if key.is_some() && name.eq_ignore_ascii_case(credential_name) {
+            continue;
+        }
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
+        if let Some(value) = value {
+            let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
+            headers.insert(name, value);
+        } else {
+            headers.remove(name);
+        }
+    }
+    if let Some(key) = key {
+        let mut value =
+            HeaderValue::from_str(&encode_credential(key)).map_err(|error| error.to_string())?;
+        value.set_sensitive(true);
+        headers.insert(HeaderName::from_static(credential_name), value);
+    }
+    Ok(headers)
 }
 
 /// A provider request as the standard adapter built it, before it is sent.
@@ -240,7 +255,7 @@ pub trait RequestRewrite: Send + Sync {
 }
 
 /// What axo knows about a request beyond the request itself.
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestContext {
     /// `SimpleStreamOptions::session_id`.
@@ -300,9 +315,9 @@ impl std::fmt::Debug for ProviderResponse {
 /// Owns the HTTP exchange for a provider's requests: axo builds the request in the model's
 /// wire and decodes the response; the transport sends one attempt and returns the response.
 /// It may change the request, call other endpoints first, or synthesize the response.
-/// Return retryable statuses as responses and transient send errors as `Error::Http`;
-/// axo owns retries and does not retry body failures. Dropping the returned future
-/// or body cancels the attempt.
+/// Return retryable statuses as responses and send errors as `Error::Http`; axo owns
+/// retries and retries a send error only when it is a connect failure, never a timeout,
+/// request error or body failure. Dropping the returned future or body cancels the attempt.
 #[async_trait::async_trait]
 pub trait ProviderTransport: Send + Sync {
     async fn send(

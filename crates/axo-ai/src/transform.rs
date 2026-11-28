@@ -162,10 +162,13 @@ fn transform_assistant(
                     },
                 )
             }
-            AssistantBlock::Text { text, .. } if !same_model => Some(AssistantBlock::Text {
-                text,
-                text_signature: None,
-            }),
+            // An empty text block only carried its signature.
+            AssistantBlock::Text { text, .. } if !same_model => {
+                (!text.is_empty()).then_some(AssistantBlock::Text {
+                    text,
+                    text_signature: None,
+                })
+            }
             AssistantBlock::ToolCall(mut call) if !same_model => {
                 call.thought_signature = None;
                 let id = normalize_tool_call_id(&call.id, model, &assistant);

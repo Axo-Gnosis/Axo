@@ -4,8 +4,8 @@ use axo_ai::testing::{fixture_model, http_header_values, serve_http};
 use axo_ai::{
     Api, ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, GoogleApi, Message, Model,
     ModelAuth, ReasoningReplay, SimpleStreamOptions, StopReason, StreamOptions, SystemMessage,
-    TextBlock, ThinkingLevel, ToolCall, ToolResultMessage, ToolSpec, Transcript, UserBlock,
-    UserMessage,
+    TextBlock, ThinkingLevel, ToolCall, ToolChoice, ToolResultMessage, ToolSpec, Transcript,
+    UserBlock, UserMessage,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -58,6 +58,15 @@ async fn run_with_auth(
     transcript: Transcript,
     auth: ModelAuth,
 ) -> Vec<AssistantEvent> {
+    run_with(model, transcript, auth, None).await
+}
+
+async fn run_with(
+    model: &Model,
+    transcript: Transcript,
+    auth: ModelAuth,
+    tool_choice: Option<ToolChoice>,
+) -> Vec<AssistantEvent> {
     GoogleApi::new(reqwest::Client::new())
         .stream(
             model,
@@ -65,6 +74,7 @@ async fn run_with_auth(
             StreamOptions {
                 simple: SimpleStreamOptions {
                     thinking: ThinkingLevel::Medium,
+                    tool_choice,
                     ..Default::default()
                 },
                 auth,
@@ -459,14 +469,9 @@ async fn google_rejects_bad_tool_pairs_before_sending() {
     let mut assistant = AssistantMessage::empty(&model);
     assistant.content.push(call("expected", None));
     let expected = result("expected", vec![]);
-    let mut wrong_name = expected.clone();
-    if let Message::ToolResult(result) = &mut wrong_name {
-        result.tool_name = "different-tool".into();
-    }
     for results in [
         vec![],
         vec![result("wrong-id", vec![])],
-        vec![wrong_name],
         vec![expected.clone(), expected],
     ] {
         let transcript = Transcript::new(
@@ -481,4 +486,156 @@ async fn google_rejects_bad_tool_pairs_before_sending() {
             "{events:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn google_pairs_routed_results_by_call_id() {
+    let done = sse(&[json!({"candidates": [{
+        "content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"
+    }]})]);
+    let (url, server) = serve_http(std::iter::once(done));
+    let model = gemini(&url, "fixture", false);
+    let mut assistant = AssistantMessage::empty(&model);
+    assistant.content.push(call("routed", None));
+    let mut routed = result("routed", vec![UserBlock::Text { text: "ok".into() }]);
+    if let Message::ToolResult(result) = &mut routed {
+        result.tool_name = "inner-tool".into();
+    }
+    let events = run(
+        &model,
+        Transcript::new(vec![Message::Assistant(assistant), routed]),
+    )
+    .await;
+    assert_eq!(
+        terminal(&events).stop_reason,
+        StopReason::Stop,
+        "{events:?}"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[0].1["contents"][1]["parts"][0]["functionResponse"]["name"],
+        "read"
+    );
+}
+
+#[tokio::test]
+async fn google_declares_tools_when_tool_choice_is_none() {
+    let done = || {
+        sse(&[json!({"candidates": [{
+            "content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"
+        }]})])
+    };
+    let (url, server) = serve_http([done(), done()].into_iter());
+    let model = gemini(&url, "fixture", false);
+    let transcript = Transcript::new(vec![Message::System(SystemMessage {
+        tools_added: vec![ToolSpec {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({"type": "object"}),
+            raw_input: None,
+        }],
+        ..Default::default()
+    })]);
+    for choice in [None, Some(ToolChoice::None)] {
+        run_with(&model, transcript.clone(), ModelAuth::default(), choice).await;
+    }
+    let requests = server.join().unwrap();
+    let (auto, none) = (&requests[0].1, &requests[1].1);
+    assert!(auto["tools"].is_array());
+    assert_eq!(auto["tools"], none["tools"]);
+    assert!(auto.get("toolConfig").is_none());
+    assert_eq!(none["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+}
+
+#[tokio::test]
+async fn google_stream_errors_keep_retry_classification() {
+    let cases = [
+        (
+            json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for this project; check billing"}),
+            false,
+            true,
+        ),
+        (json!({"code": 14, "status": "UNAVAILABLE"}), true, false),
+        (json!({"status": "INTERNAL"}), true, false),
+        (
+            json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Rate limit"}),
+            true,
+            false,
+        ),
+    ];
+    let (url, server) = serve_http(
+        cases
+            .iter()
+            .map(|(error, ..)| sse(&[json!({ "error": error })]))
+            .collect::<Vec<_>>()
+            .into_iter(),
+    );
+    let model = gemini(&url, "fixture", false);
+    for (error, retryable, fatal) in &cases {
+        let events = run(&model, Transcript::default()).await;
+        let message = terminal(&events);
+        assert_eq!(axo_ai::is_retryable_error(message), *retryable, "{error}");
+        assert_eq!(axo_ai::is_fatal_error(message), *fatal, "{error}");
+        assert!(!serde_json::to_string(&events).unwrap().contains("billing"));
+    }
+    assert_eq!(server.join().unwrap().len(), cases.len());
+}
+
+#[tokio::test]
+async fn google_non_object_args_are_an_arguments_error() {
+    let reply = sse(&[
+        json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [
+            {"functionCall": {"name": "read", "args": []}}
+        ]}}]}),
+    ]);
+    let (url, server) = serve_http(std::iter::once(reply));
+    let model = gemini(&url, "fixture", false);
+    let events = run(&model, Transcript::default()).await;
+    let message = terminal(&events);
+    let call = message.tool_calls().next().unwrap();
+    assert!(call.arguments.is_empty());
+    assert!(call.arguments_error.is_some());
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn google_signed_text_parts_read_as_one_text() {
+    let reply = sse(&[
+        json!({"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"text": "Hello"},
+            {"text": " world", "thoughtSignature": "c2lnMQ=="}
+        ]}}]}),
+    ]);
+    let (url, server) = serve_http(std::iter::once(reply));
+    let model = gemini(&url, "fixture", false);
+    let events = run(&model, Transcript::default()).await;
+    let message = terminal(&events);
+    assert_eq!(message.content.len(), 2);
+    assert_eq!(message.text(), "Hello world");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn google_matches_numeric_const_and_enum_by_value() {
+    let done = sse(&[json!({"candidates": [{
+        "content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"
+    }]})]);
+    let (url, server) = serve_http(std::iter::once(done));
+    let model = gemini(&url, "fixture", false);
+    let transcript = Transcript::new(vec![Message::System(SystemMessage {
+        tools_added: vec![ToolSpec {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({"type": "object", "properties": {"n": {"const": 1, "enum": [1.0]}}}),
+            raw_input: None,
+        }],
+        ..Default::default()
+    })]);
+    run(&model, transcript).await;
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[0].1["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]
+            ["n"],
+        json!({"enum": [1]})
+    );
 }

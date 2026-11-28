@@ -287,3 +287,30 @@ fn images_become_placeholders_for_text_only_model() {
         }]
     );
 }
+
+#[test]
+fn foreign_signature_only_text_is_dropped() {
+    let gemini = model(
+        ApiKind::GoogleGenerativeAi,
+        "google",
+        "gemini-test",
+        vec![InputKind::Text],
+    );
+    let signed_empty = AssistantBlock::Text {
+        text: String::new(),
+        text_signature: Some("c2ln".to_owned()),
+    };
+    let input = transcript(vec![
+        user("one"),
+        assistant(
+            &gemini,
+            vec![text("answer"), signed_empty],
+            StopReason::Stop,
+        ),
+    ]);
+    let output = transform_messages(input, &claude());
+    assert!(matches!(
+        &output[1],
+        Message::Assistant(assistant) if assistant.content == [text("answer")]
+    ));
+}

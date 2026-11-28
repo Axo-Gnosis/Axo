@@ -5,9 +5,9 @@ use std::sync::Arc;
 use axo_agent::AgentMessage;
 use axo_ai::estimate::{estimate_message_tokens, estimate_text_tokens};
 use axo_ai::{
-    Accumulator, AssistantBlock, AssistantMessage, CacheRetention, Message, Model,
-    SimpleStreamOptions, StopReason, Streamer, SystemMessage, TextBlock, ThinkingLevel, ToolChoice,
-    Transcript, Usage, UserBlock, UserMessage, is_context_overflow, now_ms,
+    Accumulator, CacheRetention, Message, Model, SimpleStreamOptions, StopReason, Streamer,
+    SystemMessage, TextBlock, ThinkingLevel, ToolChoice, Transcript, Usage, UserBlock, UserMessage,
+    is_context_overflow, now_ms,
 };
 use futures::StreamExt;
 use indexmap::IndexMap;
@@ -226,16 +226,9 @@ pub(crate) fn render_conversation(messages: &[Message], detail: ToolDetail) -> S
                 }
             }
             Message::Assistant(message) => {
-                let texts: Vec<_> = message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        AssistantBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !texts.is_empty() {
-                    parts.push(format!("[Assistant]: {}", texts.join("\n")));
+                let text = message.text();
+                if !text.is_empty() {
+                    parts.push(format!("[Assistant]: {text}"));
                 }
                 let calls: Vec<_> = message
                     .tool_calls()
@@ -341,18 +334,6 @@ fn ceiling(
     } else {
         Ok(output)
     }
-}
-
-fn response_text(message: &AssistantMessage) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            AssistantBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[allow(
@@ -468,7 +449,7 @@ async fn request(
             if message.stop_reason != StopReason::Stop || message.tool_calls().next().is_some() {
                 return Err(SummaryFailure::new(NOT_FINISHED, false));
             }
-            let text = response_text(&message);
+            let text = message.text();
             let estimate = estimate_text_tokens(&text);
             let generated_tokens = if message.usage.output > 0 {
                 message.usage.output

@@ -2675,8 +2675,9 @@ export type Model_Deserialize = {
 	api: ApiKind,
 	provider: string,
 	/**
-	 *  Provider-owned wire options for this model descriptor. Never contains credentials
-	 *  or account metadata, and is not automatically sent with requests.
+	 *  Provider-owned wire options for this model descriptor. Providers must not store
+	 *  credentials or account metadata here: axo persists and serializes it as given and does
+	 *  not inspect it. Not sent with requests automatically.
 	 */
 	providerOptions?: Value | null,
 	baseUrl: string,
@@ -2701,8 +2702,9 @@ export type Model_Serialize = {
 	api: ApiKind,
 	provider: string,
 	/**
-	 *  Provider-owned wire options for this model descriptor. Never contains credentials
-	 *  or account metadata, and is not automatically sent with requests.
+	 *  Provider-owned wire options for this model descriptor. Providers must not store
+	 *  credentials or account metadata here: axo persists and serializes it as given and does
+	 *  not inspect it. Not sent with requests automatically.
 	 */
 	providerOptions?: Value,
 	baseUrl: string,
@@ -3281,6 +3283,41 @@ export type ReasoningReplay =
 { type: "reasoningDetails"; value: Value } | 
 /**  Google `thoughtSignature` of a thought part. */
 { type: "googleThoughtSignature"; value: string };
+
+/**  What axo knows about a request beyond the request itself. */
+export type RequestContext = RequestContext_Serialize | RequestContext_Deserialize;
+
+/**  What axo knows about a request beyond the request itself. */
+export type RequestContext_Deserialize = {
+	/**  `SimpleStreamOptions::session_id`. */
+	sessionId?: string | null,
+	/**
+	 *  Provider-neutral thinking selection clamped to the model's supported levels.
+	 *  Stable across retries; it describes the selection before wire translation or rewrite,
+	 *  not necessarily what the request body encodes.
+	 */
+	thinking: ThinkingLevel,
+	/**  0 for the first attempt; axo's transport retry increments it. */
+	attempt: number,
+	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
+	credentialMetadata?: { [key in string]: string },
+};
+
+/**  What axo knows about a request beyond the request itself. */
+export type RequestContext_Serialize = {
+	/**  `SimpleStreamOptions::session_id`. */
+	sessionId: string | null,
+	/**
+	 *  Provider-neutral thinking selection clamped to the model's supported levels.
+	 *  Stable across retries; it describes the selection before wire translation or rewrite,
+	 *  not necessarily what the request body encodes.
+	 */
+	thinking: ThinkingLevel,
+	/**  0 for the first attempt; axo's transport retry increments it. */
+	attempt: number,
+	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
+	credentialMetadata?: { [key in string]: string },
+};
 
 /**  How a pending mode result review ended. */
 export type ResultResolution = 

@@ -21,7 +21,9 @@ use crate::manifest::ProviderDecl;
 use crate::peer::{BridgeCode, Callbacks, Refusal, decode};
 use crate::placement::Placement;
 use crate::remote::{self, CALL_DEADLINE, Failure};
-use crate::wire_value::{decode_credential, decode_head, decode_request, encode_request};
+use crate::wire_value::{
+    decode_credential, decode_head, decode_request, encode_request, mark_sensitive,
+};
 
 /// The provider `desc` declares, owned by extension `ext` in `placement`. Once `retired`
 /// is canceled every call fails at once and a reply still in flight is discarded.
@@ -199,6 +201,12 @@ impl RequestRewrite for Bridge {
         model: &Model,
         request: ProviderRequest,
     ) -> Result<ProviderRequest, Error> {
+        let sensitive: Vec<_> = request
+            .headers
+            .iter()
+            .filter(|(_, value)| value.is_sensitive())
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut args = Map::new();
         args.insert("provider".into(), self.provider.clone().into());
         args.insert("model".into(), json!(model));
@@ -207,7 +215,9 @@ impl RequestRewrite for Bridge {
         let value = self
             .call("rewrite", args, None, Some(CALL_DEADLINE))
             .await?;
-        decode_request(value, &self.label("rewrite")).map_err(Error::Auth)
+        let mut request = decode_request(value, &self.label("rewrite")).map_err(Error::Auth)?;
+        mark_sensitive(&mut request.headers, &sensitive);
+        Ok(request)
     }
 }
 

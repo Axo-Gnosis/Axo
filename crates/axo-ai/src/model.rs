@@ -79,8 +79,9 @@ pub struct Model {
     pub name: String,
     pub api: ApiKind,
     pub provider: String,
-    /// Provider-owned wire options for this model descriptor. Never contains credentials
-    /// or account metadata, and is not automatically sent with requests.
+    /// Provider-owned wire options for this model descriptor. Providers must not store
+    /// credentials or account metadata here: axo persists and serializes it as given and does
+    /// not inspect it. Not sent with requests automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_options: Option<Value>,
     pub base_url: String,
