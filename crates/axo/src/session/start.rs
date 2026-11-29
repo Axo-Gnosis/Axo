@@ -370,6 +370,11 @@ impl Session {
                     .as_ref()
                     .map(|link| link.limits.clone())
                     .unwrap_or_default(),
+                withheld: if config.settings.codemode.enabled {
+                    vec![]
+                } else {
+                    vec!["codemode"]
+                },
             }),
         };
         let (prompt_shape, nested, context_diagnostics) = shape(&shape_base, root_agent);

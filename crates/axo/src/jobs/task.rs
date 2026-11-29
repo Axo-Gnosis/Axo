@@ -37,6 +37,20 @@ pub(crate) struct TaskProgress {
     pub files: Vec<FileRecord>,
 }
 
+/// Foreground streaming updates channel that stops emitting once the task promotes.
+pub(crate) struct ForegroundUpdates {
+    updates: ToolUpdates,
+    promoted: Arc<AtomicBool>,
+}
+
+impl ForegroundUpdates {
+    pub(crate) fn send(&self, update: axo_agent::ToolUpdate) {
+        if !self.promoted.load(Ordering::Acquire) {
+            self.updates.send(update);
+        }
+    }
+}
+
 pub(crate) struct TaskScope {
     /// Fires on foreground abort, timeout, kill and shutdown. Work must clean up and return.
     pub cancel: CancellationToken,
@@ -48,10 +62,8 @@ pub(crate) struct TaskScope {
     pub artifact: u64,
     /// Live byte progress for `Session::job_output` while running.
     pub output: Arc<OutputState>,
-    /// Foreground streaming updates channel.
-    pub updates: ToolUpdates,
-    /// Set to `true` once the task promotes to a background job.
-    pub promoted: Arc<AtomicBool>,
+    /// Foreground streaming updates channel; no-op once promoted.
+    pub updates: ForegroundUpdates,
 }
 
 #[derive(Default)]
@@ -120,8 +132,10 @@ impl CommandRunner {
             job: id.to_string(),
             artifact,
             output: output_state,
-            updates: cx.updates.clone(),
-            promoted: promoted_flag.clone(),
+            updates: ForegroundUpdates {
+                updates: cx.updates.clone(),
+                promoted: promoted_flag.clone(),
+            },
         };
         let work = catch_unwind(AssertUnwindSafe(|| work(scope)));
         let task = {
@@ -164,6 +178,14 @@ impl CommandRunner {
                     Some(stop) => {
                         let (exit, status) = stop_status(id, stop);
                         end.text = with_status(end.text, &status);
+                        let existing = end
+                            .details
+                            .get("failure")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        end.details
+                            .insert("failure".into(), json!(with_status(existing, &status)));
                         end.is_error = true;
                         exit
                     }

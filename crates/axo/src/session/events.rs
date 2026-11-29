@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -199,6 +200,8 @@ pub struct LiveSnapshot {
     pub maintenance: Option<MaintenanceKind>,
     pub running: bool,
     pub streaming: Option<AssistantMessage>,
+    /// Raw argument text of the tool calls in `streaming` the model is still writing, by content index.
+    pub streaming_tool_args: BTreeMap<usize, String>,
     pub pending_tool_calls: Vec<ToolCall>,
     /// Executing nested calls, which may outlive the open run.
     pub pending_nested_calls: Vec<PendingNestedCall>,
@@ -304,6 +307,16 @@ impl Session {
                     context: self.hooks.context_usage_for(&view.projection),
                     auto_paused: self.hooks.auto_paused.load(Ordering::Acquire),
                     streaming: live.streaming.as_ref().and_then(Accumulator::snapshot),
+                    streaming_tool_args: live
+                        .streaming
+                        .as_ref()
+                        .map(|acc| {
+                            acc.streaming_tool_args()
+                                .iter()
+                                .map(|(&index, raw)| (index, raw.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     pending_tool_calls: live.tool_calls.clone(),
                     pending_nested_calls: live.nested.clone(),
                     queued,

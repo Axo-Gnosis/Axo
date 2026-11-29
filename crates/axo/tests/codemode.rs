@@ -931,7 +931,7 @@ async fn clearing_stubs_an_old_script_and_its_result() {
 }
 
 #[tokio::test]
-async fn codemode_is_on_by_default_and_a_project_can_disable_it() {
+async fn codemode_is_on_by_default_and_only_the_user_can_disable_it() {
     let dir = tempfile::tempdir().unwrap();
     let host = common::host_with(
         dir.path(),
@@ -961,30 +961,47 @@ async fn codemode_is_on_by_default_and_a_project_can_disable_it() {
     let project_acquisition = format!("project:{}", options.cwd.display());
     let session = host.axo.create_session(options).await.unwrap();
     assert!(host.config.take_calls().contains(&project_acquisition));
-    assert!(session.tools().iter().all(|tool| tool.name != "codemode"));
+    assert!(session.tools().iter().any(|tool| tool.name == "codemode"));
     prompt(&session, "With trusted project settings").await;
     let requests = host.api.requests();
     assert_eq!(requests.len(), 2);
     // The tool and its system-prompt guideline come and go together.
-    let offered: Vec<(bool, bool)> = requests
-        .iter()
-        .map(|request| {
-            let system = current_system_message(request.transcript.messages()).unwrap();
-            (
-                system
-                    .tools_added
-                    .iter()
-                    .any(|tool| tool.name == "codemode"),
-                system.sections.as_ref().is_some_and(|sections| {
-                    sections
-                        .get("tools")
-                        .and_then(Option::as_deref)
-                        .is_some_and(|tools| tools.contains("Prefer codemode"))
-                }),
-            )
-        })
-        .collect();
-    assert_eq!(offered, [(true, true), (false, false)]);
+    let offered_for = |request: &axo_ai::RecordedRequest| {
+        let system = current_system_message(request.transcript.messages()).unwrap();
+        (
+            system
+                .tools_added
+                .iter()
+                .any(|tool| tool.name == "codemode"),
+            system.sections.as_ref().is_some_and(|sections| {
+                sections
+                    .get("tools")
+                    .and_then(Option::as_deref)
+                    .is_some_and(|tools| tools.contains("Prefer codemode"))
+            }),
+        )
+    };
+    let offered: Vec<(bool, bool)> = requests.iter().map(offered_for).collect();
+    assert_eq!(offered, [(true, true), (true, true)]);
+    session.shutdown().await;
+
+    let user_off = common::host_with(
+        dir.path(),
+        json!([{"id": "m"}]),
+        json!({"codemode": {"enabled": false}}),
+        vec![done()],
+    )
+    .await;
+    let session = user_off
+        .axo
+        .create_session(self::options(dir.path()))
+        .await
+        .unwrap();
+    assert!(session.tools().iter().all(|tool| tool.name != "codemode"));
+    prompt(&session, "With user setting disabled").await;
+    let requests = user_off.api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(offered_for(&requests[0]), (false, false));
     session.shutdown().await;
 }
 
@@ -1022,16 +1039,24 @@ return "done";
     let lines = journal(&session);
     let ok = success(&lines, "ok");
     assert_eq!(ok["message"]["details"]["calls"], 3);
-    assert!(ok["message"]["details"]["peakInFlight"].as_u64().unwrap() >= 1);
+    assert_eq!(ok["message"]["details"]["peakInFlight"], 3);
     assert_eq!(
         ok["message"]["details"]["toolCounts"],
         json!({"find": 1, "read": 2})
     );
     assert!(ok["message"]["details"].get("errorLine").is_none());
+    assert!(ok["message"]["details"].get("failure").is_none());
 
     let err = &lines[result(&lines, "err")];
     assert_eq!(err["message"]["isError"], true);
     assert_eq!(err["message"]["details"]["errorLine"], 3);
+    let failure = err["message"]["details"]["failure"].as_str().unwrap();
+    assert!(failure.starts_with("Script failed: "), "got {failure:?}");
+    let err_text = err["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.ends_with(failure),
+        "expected result text to end with details.failure: {err_text:?}"
+    );
     session.shutdown().await;
 }
 
@@ -1071,6 +1096,59 @@ async fn foreground_print_streams_tool_execution_updates() {
     assert!(
         updates.iter().any(|u| u.contains("first-line")),
         "expected streamed ToolExecutionUpdate containing first-line, got {updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn foreground_print_flushes_throttled_trailing_line_while_awaiting_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(
+        dir.path(),
+        vec![
+            script(
+                "flush",
+                r#"print("a"); print("b"); await tools.bash({command: "sleep 0.5"}); return "done";"#,
+            ),
+            done(),
+        ],
+    )
+    .await;
+    let session = host
+        .axo
+        .create_session(bash_options(dir.path()))
+        .await
+        .unwrap();
+    let mut events = session.attach(None).await.events;
+    let collected = tokio::spawn(async move {
+        let mut updates = Vec::new();
+        while let Ok(event) = events.recv().await {
+            match &*event {
+                axo::SessionEvent::Agent(axo_agent::AgentEvent::ToolExecutionUpdate {
+                    call_id,
+                    update,
+                    ..
+                }) if call_id == "flush" => {
+                    if let Some(text) = update.content.first().and_then(axo_ai::UserBlock::as_text)
+                    {
+                        updates.push(text.to_owned());
+                    }
+                }
+                axo::SessionEvent::Agent(axo_agent::AgentEvent::ToolExecutionEnd {
+                    call_id,
+                    ..
+                }) if call_id == "flush" => break,
+                _ => {}
+            }
+        }
+        updates
+    });
+    prompt(&session, "Flush trailing print").await;
+    session.shutdown().await;
+    drop(session);
+    let updates = within(collected).await.unwrap();
+    assert!(
+        updates.iter().any(|u| u.contains('b')),
+        "expected throttled trailing line 'b' before tool end, got {updates:?}"
     );
 }
 

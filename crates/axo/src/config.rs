@@ -627,7 +627,7 @@ pub struct AskSettings {
     pub timeout_ms: Option<u64>,
 }
 
-/// The `codemode` tool.
+/// The `codemode` tool; a user setting.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CodemodeSettings {
@@ -768,6 +768,7 @@ pub const USER_ONLY_KEYS: &[&str] = &[
     "cacheTtl",
     "cacheWarming",
     "extensions",
+    "codemode",
 ];
 
 #[expose]

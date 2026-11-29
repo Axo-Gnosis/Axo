@@ -192,7 +192,7 @@ A layer's `settings` is a JSON object (`serde_json::Value`); how a host stores o
 | `nestedContextFiles` | `nested_context_files` | `true` | User or project | Attach unseen subdirectory context files onto `read`, `write`, and `edit` tool results |
 | `bash` | `bash` | See below | User or project | Supervised subprocess and dev-shell execution (`BashSettings`) |
 | `ask` | `ask` | See below | User or project | Question tool configuration (`AskSettings`) |
-| `codemode` | `codemode` | See [Codemode](#codemode) | User or project | Enable and limit the built-in script tool (`CodemodeSettings`) |
+| `codemode` | `codemode` | See [Codemode](#codemode) | User only | Enable and limit the built-in script tool (`CodemodeSettings`). Ignored with a warning in project settings |
 | `read` | `read` | See below | User or project | `read` tool output (`ReadSettings`) |
 | `keywords` | `keywords` | See below | User or project | Keyword matching switches (`KeywordSettings`) |
 | `project` | `project` | See below | User only | Project access boundaries and policy (`ProjectSettings`) |
@@ -372,7 +372,7 @@ A queued steer settles a pending question instead of waiting behind it: `ask` re
 
 ### Codemode
 
-The [tool](prompts-and-context.md#codemode) is on by default; set `codemode.enabled` to `false` to withhold it. Scripts gain no authority of their own: every call goes through the session's normal tool routing, validation, mode limits, and hooks.
+`Settings::codemode` is user-only, even for trusted projects. The [tool](prompts-and-context.md#codemode) is on by default; set `codemode.enabled` to `false` to withhold it. Scripts gain no authority of their own: every call goes through the session's normal tool routing, validation, mode limits, and hooks.
 
 | Key | Rust field | Default | Meaning |
 | :--- | :--- | ---: | :--- |

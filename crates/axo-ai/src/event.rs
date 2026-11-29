@@ -203,6 +203,11 @@ impl Accumulator {
         }
     }
 
+    /// Raw argument text of tool calls still streaming, by content index.
+    pub fn streaming_tool_args(&self) -> &HashMap<usize, String> {
+        &self.tool_args
+    }
+
     /// The message so far, with the arguments of tool calls still streaming parsed from
     /// their partial JSON; `None` before `Start` (or a setup `Error`).
     pub fn snapshot(&self) -> Option<AssistantMessage> {

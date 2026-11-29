@@ -55,6 +55,8 @@ pub(super) struct ToolBase {
     pub yield_tool: Option<Arc<dyn Tool>>,
     /// The inherited mode ceiling of a child; empty on a root.
     pub limits: ToolLimits,
+    /// Built-ins a setting withheld; an agent allowlist may still name them.
+    pub withheld: Vec<&'static str>,
 }
 
 /// Discovery inputs and startup files installed together in nested context.
@@ -236,7 +238,7 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
         && let Some(allow) = &spec.tools
     {
         for name in allow {
-            if name != "codemode"
+            if !base.withheld.contains(&name.as_str())
                 && !tools
                     .iter()
                     .chain(&deferred)

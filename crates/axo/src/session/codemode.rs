@@ -4,13 +4,12 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, SeekFrom, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axo_agent::{
-    Calls, ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput, ToolUpdate, ToolUpdates,
+    Calls, ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput, ToolUpdate,
 };
 use axo_ai::{JsonMap, ToolCall, UserBlock};
 use serde::Deserialize;
@@ -21,7 +20,7 @@ use super::{SessionHooks, journal};
 use crate::config::CodemodeSettings;
 use crate::error::Error;
 use crate::jobs::command::OutputState;
-use crate::jobs::task::{TaskEnd, TaskProgress, TaskRequest, TaskScope};
+use crate::jobs::task::{ForegroundUpdates, TaskEnd, TaskProgress, TaskRequest, TaskScope};
 use crate::script::{self, ScriptHost};
 use crate::store::Entry;
 use crate::tools::{SessionTools, deferred, file_records_in, truncate};
@@ -31,7 +30,7 @@ const UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 
 const GUIDELINES: &[Cow<'static, str>] = &[
     Cow::Borrowed(
-        "Prefer codemode when a step takes several tool calls whose raw results you don't need to read one by one: loops over files or items, independent calls run together with Promise.all, or large results you filter, count or summarize before printing. One script costs one turn and returns only what you print.",
+        "Prefer codemode when a step takes several tool calls whose raw results you don't need to read one by one: loops over files or items, independent calls run together with Promise.all, or large results you filter, count or summarize before printing. One script costs one turn and returns only what you print or return.",
     ),
     Cow::Borrowed(
         "Call tools directly for a single call, or when each result decides your next step.",
@@ -229,6 +228,12 @@ struct Counts {
     failed: u32,
 }
 
+#[derive(Default)]
+struct Stream {
+    last_sent: Option<Instant>,
+    dirty: bool,
+}
+
 struct Driver {
     calls: Calls,
     log: File,
@@ -236,9 +241,36 @@ struct Driver {
     progress: Arc<Mutex<TaskProgress>>,
     counts: Mutex<Counts>,
     output_state: Arc<OutputState>,
-    updates: ToolUpdates,
-    promoted: Arc<AtomicBool>,
-    stream_state: Mutex<(u64, Option<Instant>)>,
+    updates: ForegroundUpdates,
+    stream: Mutex<Stream>,
+}
+
+impl Driver {
+    fn flush(&self, force: bool) {
+        let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = stream.dirty
+            && (force
+                || stream
+                    .last_sent
+                    .is_none_or(|last| last.elapsed() >= UPDATE_THROTTLE));
+        if !due {
+            return;
+        }
+        stream.dirty = false;
+        stream.last_sent = Some(Instant::now());
+        let snapshot = progress
+            .text
+            .strip_suffix('\n')
+            .unwrap_or(&progress.text)
+            .to_owned();
+        drop(stream);
+        drop(progress);
+        self.updates.send(ToolUpdate {
+            content: vec![UserBlock::Text { text: snapshot }],
+            details: None,
+        });
+    }
 }
 
 #[async_trait]
@@ -313,57 +345,30 @@ impl ScriptHost for Driver {
     fn output(&self, text: &str) {
         // Runs on the VM thread, not an async worker. File writes are unbuffered.
         match writeln!(&self.log, "{text}") {
-            Ok(()) => {
-                let mut stream = self
-                    .stream_state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                stream.0 = stream.0.saturating_add((text.len() + 1) as u64);
-                let bytes = stream.0;
-                drop(stream);
-                self.output_state.progress.send_modify(|p| p.bytes = bytes);
-            }
+            Ok(()) => self.output_state.appended((text.len() + 1) as u64),
             Err(error) => {
                 self.log_error
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get_or_insert(error);
-                self.output_state
-                    .progress
-                    .send_modify(|p| p.capture_failed = true);
+                self.output_state.capture_failed();
             }
         }
-        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        progress.text.push_str(text);
-        progress.text.push('\n');
-        let mut start = progress.text.len().saturating_sub(PROGRESS_BYTES);
-        while !progress.text.is_char_boundary(start) {
-            start += 1;
-        }
-        progress.text.drain(..start);
-        if !self.promoted.load(Ordering::Acquire) {
-            let mut stream = self
-                .stream_state
+        {
+            let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+            progress.text.push_str(text);
+            progress.text.push('\n');
+            let mut start = progress.text.len().saturating_sub(PROGRESS_BYTES);
+            while !progress.text.is_char_boundary(start) {
+                start += 1;
+            }
+            progress.text.drain(..start);
+            self.stream
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let due = stream
-                .1
-                .is_none_or(|last| last.elapsed() >= UPDATE_THROTTLE);
-            if due {
-                stream.1 = Some(Instant::now());
-                let snapshot = progress
-                    .text
-                    .strip_suffix('\n')
-                    .unwrap_or(&progress.text)
-                    .to_owned();
-                drop(stream);
-                drop(progress);
-                self.updates.send(ToolUpdate {
-                    content: vec![UserBlock::Text { text: snapshot }],
-                    details: None,
-                });
-            }
+                .unwrap_or_else(PoisonError::into_inner)
+                .dirty = true;
         }
+        self.flush(false);
     }
 
     fn abandon(&self) {
@@ -403,18 +408,27 @@ async fn run_script(
         counts: Mutex::default(),
         output_state: scope.output,
         updates: scope.updates,
-        promoted: scope.promoted,
-        stream_state: Mutex::new((0, None)),
+        stream: Mutex::default(),
     });
-    let end = script::run(
-        &code,
-        store,
-        driver.clone(),
-        limits,
-        &pool,
-        scope.cancel.clone(),
-    )
-    .await;
+    let end = {
+        let run = script::run(
+            &code,
+            store,
+            driver.clone(),
+            limits,
+            &pool,
+            scope.cancel.clone(),
+        );
+        tokio::pin!(run);
+        let mut tick = tokio::time::interval(UPDATE_THROTTLE);
+        loop {
+            tokio::select! {
+                biased;
+                end = &mut run => break end,
+                _ = tick.tick() => driver.flush(false),
+            }
+        }
+    };
     // Every nested call has returned; any still pending will never end.
     if let Some(hooks) = hooks.upgrade() {
         hooks.forget_nested(&root_call);
@@ -445,14 +459,29 @@ async fn run_script(
     let log_error = log_error.or_else(|| read.err());
     let io_failed = log_error.is_some();
     let mut details = JsonMap::new();
+    let mut failure = String::new();
+    let append_failure = |text: &mut String, failure: &mut String, part: &str| {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(part);
+        if !failure.is_empty() {
+            failure.push_str("\n\n");
+        }
+        failure.push_str(part);
+    };
     if cut || io_failed {
         details.insert("fullOutput".into(), json!(artifact));
     }
     if let Some(error) = log_error {
         tracing::warn!(job = %scope.job, %error, "Script log I/O failed");
-        text.push_str(&format!(
-            "\n\nScript output could not be fully recorded or read: {error}. Output log: {artifact}"
-        ));
+        append_failure(
+            &mut text,
+            &mut failure,
+            &format!(
+                "Script output could not be fully recorded or read: {error}. Output log: {artifact}"
+            ),
+        );
     } else if error.is_none()
         && !scope.cancel.is_cancelled()
         && (!end.store.set.is_empty() || !end.store.delete.is_empty())
@@ -470,10 +499,7 @@ async fn run_script(
     let counts = driver.counts.lock().unwrap_or_else(PoisonError::into_inner);
     let is_error = error.is_some() || io_failed;
     if let Some(error) = error {
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&format!("Script failed: {error}"));
+        let mut part = format!("Script failed: {error}");
         if !counts.by_name.is_empty() {
             let completed = counts
                 .by_name
@@ -481,12 +507,16 @@ async fn run_script(
                 .map(|(name, count)| format!("{name} ×{count}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            text.push_str(&format!(
+            part.push_str(&format!(
                 "\nCompleted before the failure: {completed}. Their effects were not undone."
             ));
         }
+        append_failure(&mut text, &mut failure, &part);
     } else if text.is_empty() {
         text = "(no output)".into();
+    }
+    if !failure.is_empty() {
+        details.insert("failure".into(), json!(failure));
     }
     details.insert("calls".into(), json!(end.calls));
     details.insert("failedCalls".into(), json!(counts.failed));

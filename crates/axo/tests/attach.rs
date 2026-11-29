@@ -208,3 +208,133 @@ async fn prompt_with_a_repeated_request_id_submits_and_runs_once() {
             if id == submission_id
     )));
 }
+
+#[tokio::test]
+async fn attach_mid_tool_call_includes_raw_streaming_args() {
+    use std::collections::BTreeMap;
+    use tokio::sync::Notify;
+
+    struct StreamingToolStreamer {
+        release_end: Arc<Notify>,
+        release_done: Arc<Notify>,
+    }
+
+    impl axo_ai::Streamer for StreamingToolStreamer {
+        fn stream(
+            &self,
+            model: &axo_ai::Model,
+            _transcript: axo_ai::Transcript,
+            _opts: axo_ai::SimpleStreamOptions,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> futures::stream::BoxStream<'static, AssistantEvent> {
+            let release_end = self.release_end.clone();
+            let release_done = self.release_done.clone();
+            let model = model.clone();
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            tokio::spawn(async move {
+                let mut msg = axo_ai::AssistantMessage::empty(&model);
+                let _ = tx.unbounded_send(AssistantEvent::Start {
+                    partial: msg.clone(),
+                });
+                let _ = tx.unbounded_send(AssistantEvent::ToolCallStart {
+                    content_index: 0,
+                    id: "c1".into(),
+                    name: "read".into(),
+                });
+                let _ = tx.unbounded_send(AssistantEvent::ToolCallDelta {
+                    content_index: 0,
+                    delta: r#"{"path":"a"#.into(),
+                });
+                release_end.notified().await;
+                let mut args = axo_ai::JsonMap::new();
+                args.insert("path".into(), json!("a.txt"));
+                let call = axo_ai::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: args,
+                    arguments_error: None,
+                    thought_signature: None,
+                };
+                let block = AssistantBlock::ToolCall(call);
+                msg.content.push(block.clone());
+                let _ = tx.unbounded_send(AssistantEvent::ToolCallEnd {
+                    content_index: 0,
+                    block,
+                });
+                release_done.notified().await;
+                msg.stop_reason = axo_ai::StopReason::Stop;
+                let _ = tx.unbounded_send(AssistantEvent::Done {
+                    reason: axo_ai::StopReason::Stop,
+                    message: msg,
+                });
+            });
+            Box::pin(rx)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let release_end = Arc::new(Notify::new());
+    let release_done = Arc::new(Notify::new());
+    let (axo, _, _) = common::axo_with(
+        dir.path(),
+        json!([{"id": "m"}]),
+        json!({}),
+        Arc::new(axo::JsonlStore::new(dir.path().join("sessions"))),
+        Arc::new(StreamingToolStreamer {
+            release_end: release_end.clone(),
+            release_done: release_done.clone(),
+        }),
+    )
+    .await;
+    let session = Arc::new(axo.create_session(options(dir.path())).await.unwrap());
+    let mut probe = session.attach(None).await.events;
+    let run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("go").await }
+    });
+
+    within(async {
+        loop {
+            if matches!(
+                &*probe.recv().await.unwrap(),
+                SessionEvent::Agent(AgentEvent::MessageUpdate {
+                    event: AssistantEvent::ToolCallDelta { .. },
+                    ..
+                })
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let mid = within(session.attach(None)).await;
+    assert_eq!(
+        mid.live.streaming_tool_args,
+        BTreeMap::from([(0, r#"{"path":"a"#.to_owned())])
+    );
+
+    release_end.notify_one();
+    within(async {
+        loop {
+            if matches!(
+                &*probe.recv().await.unwrap(),
+                SessionEvent::Agent(AgentEvent::MessageUpdate {
+                    event: AssistantEvent::ToolCallEnd { .. },
+                    ..
+                })
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let after = within(session.attach(None)).await;
+    assert!(after.live.streaming_tool_args.is_empty());
+
+    session.abort();
+    release_done.notify_one();
+    let _ = within(run).await.unwrap();
+    session.shutdown().await;
+}

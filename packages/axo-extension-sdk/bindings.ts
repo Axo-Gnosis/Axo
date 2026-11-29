@@ -609,10 +609,10 @@ export type ChoiceQuestion_Serialize = {
 	multi?: boolean,
 };
 
-/**  The `codemode` tool. */
+/**  The `codemode` tool; a user setting. */
 export type CodemodeSettings = CodemodeSettings_Serialize | CodemodeSettings_Deserialize;
 
-/**  The `codemode` tool. */
+/**  The `codemode` tool; a user setting. */
 export type CodemodeSettings_Deserialize = {
 	enabled?: boolean,
 	/**  Milliseconds before a foreground script becomes a background job; zero disables it. */
@@ -624,7 +624,7 @@ export type CodemodeSettings_Deserialize = {
 	maxOutputTokens?: number,
 };
 
-/**  The `codemode` tool. */
+/**  The `codemode` tool; a user setting. */
 export type CodemodeSettings_Serialize = {
 	enabled: boolean,
 	/**  Milliseconds before a foreground script becomes a background job; zero disables it. */
@@ -2359,6 +2359,8 @@ export type LiveSnapshot_Deserialize = {
 	maintenance?: MaintenanceKind | null,
 	running: boolean,
 	streaming?: AssistantMessage_Deserialize | null,
+	/**  Raw argument text of the tool calls in `streaming` the model is still writing, by content index. */
+	streamingToolArgs: { [key in number]: string },
 	pendingToolCalls: ToolCall_Deserialize[],
 	/**  Executing nested calls, which may outlive the open run. */
 	pendingNestedCalls: PendingNestedCall_Deserialize[],
@@ -2395,6 +2397,8 @@ export type LiveSnapshot_Serialize = {
 	maintenance: MaintenanceKind | null,
 	running: boolean,
 	streaming: AssistantMessage_Serialize | null,
+	/**  Raw argument text of the tool calls in `streaming` the model is still writing, by content index. */
+	streamingToolArgs: { [key in number]: string },
 	pendingToolCalls: ToolCall_Serialize[],
 	/**  Executing nested calls, which may outlive the open run. */
 	pendingNestedCalls: PendingNestedCall_Serialize[],
