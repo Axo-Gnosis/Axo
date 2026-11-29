@@ -616,6 +616,26 @@ async fn google_signed_text_parts_read_as_one_text() {
 }
 
 #[tokio::test]
+async fn google_empty_unsigned_parts_open_no_block() {
+    // Cloud Code closes a tool-call reply with an empty text part beside the finish reason.
+    let reply = sse(&[
+        json!({"response": {"candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "read", "args": {"path": "a"}}, "thoughtSignature": "c2lnMQ=="}
+        ]}}]}}),
+        json!({"response": {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"text": ""}, {"text": "", "thought": true}
+        ]}}]}}),
+    ]);
+    let (url, server) = serve_http(std::iter::once(reply));
+    let model = gemini(&url, "fixture", false);
+    let events = run(&model, Transcript::default()).await;
+    let message = terminal(&events);
+    assert_eq!(message.stop_reason, StopReason::ToolUse);
+    assert_eq!(message.content.len(), 1);
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn google_matches_numeric_const_and_enum_by_value() {
     let done = sse(&[json!({"candidates": [{
         "content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"

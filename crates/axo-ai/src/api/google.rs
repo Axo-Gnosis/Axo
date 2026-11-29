@@ -537,6 +537,10 @@ impl<'a> Decoder<'a> {
         }) else {
             return;
         };
+        // An empty unsigned part carries nothing; opening a block for it would leave an empty message.
+        if text.is_empty() && signature.is_none() {
+            return;
+        }
         let thought = part["thought"].as_bool() == Some(true);
         let same_kind = self.open.is_some_and(|index| {
             matches!(
