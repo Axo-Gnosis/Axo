@@ -136,7 +136,7 @@ A layer's `settings` is a JSON object (`serde_json::Value`); how a host stores o
     "timeoutMs": null
   },
   "codemode": {
-    "enabled": false,
+    "enabled": true,
     "promoteAfterMs": 60000,
     "cpuMs": 30000,
     "memoryMb": 256,
@@ -192,7 +192,7 @@ A layer's `settings` is a JSON object (`serde_json::Value`); how a host stores o
 | `nestedContextFiles` | `nested_context_files` | `true` | User or project | Attach unseen subdirectory context files onto `read`, `write`, and `edit` tool results |
 | `bash` | `bash` | See below | User or project | Supervised subprocess and dev-shell execution (`BashSettings`) |
 | `ask` | `ask` | See below | User or project | Question tool configuration (`AskSettings`) |
-| `codemode` | `codemode` | See [Codemode](#codemode) | User only | Enable and limit the built-in script tool (`CodemodeSettings`). Ignored with a warning in project settings |
+| `codemode` | `codemode` | See [Codemode](#codemode) | User or project | Enable and limit the built-in script tool (`CodemodeSettings`) |
 | `read` | `read` | See below | User or project | `read` tool output (`ReadSettings`) |
 | `keywords` | `keywords` | See below | User or project | Keyword matching switches (`KeywordSettings`) |
 | `project` | `project` | See below | User only | Project access boundaries and policy (`ProjectSettings`) |
@@ -372,11 +372,11 @@ A queued steer settles a pending question instead of waiting behind it: `ask` re
 
 ### Codemode
 
-`Settings::codemode` is user-only, even for trusted projects. `CodemodeSettings` is available in every build, but the [tool](prompts-and-context.md#codemode) requires the `codemode` Cargo feature. If enabled in settings without the feature, session startup reports `codemode is enabled in settings but this build does not include it`.
+The [tool](prompts-and-context.md#codemode) is on by default; set `codemode.enabled` to `false` to withhold it. Scripts gain no authority of their own: every call goes through the session's normal tool routing, validation, mode limits, and hooks.
 
 | Key | Rust field | Default | Meaning |
 | :--- | :--- | ---: | :--- |
-| `codemode.enabled` | `enabled` | `false` | Offer the built-in script tool, subject to normal session tool filtering |
+| `codemode.enabled` | `enabled` | `true` | Offer the built-in script tool, subject to normal session tool filtering |
 | `codemode.promoteAfterMs` | `promote_after_ms` | `60000` | Milliseconds before a foreground script promotes to a background job; `0` disables timed promotion |
 | `codemode.cpuMs` | `cpu_ms` | `30000` | VM execution budget in milliseconds; excludes waiting on host calls |
 | `codemode.memoryMb` | `memory_mb` | `256` | VM heap cap in MiB |

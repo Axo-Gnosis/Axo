@@ -1,13 +1,17 @@
 //! Run scripts against the agent's nested-call pipeline and the session's job registry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axo_agent::{Calls, ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
+use axo_agent::{
+    Calls, ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput, ToolUpdate, ToolUpdates,
+};
 use axo_ai::{JsonMap, ToolCall, UserBlock};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,14 +20,25 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use super::{SessionHooks, journal};
 use crate::config::CodemodeSettings;
 use crate::error::Error;
+use crate::jobs::command::OutputState;
 use crate::jobs::task::{TaskEnd, TaskProgress, TaskRequest, TaskScope};
 use crate::script::{self, ScriptHost};
 use crate::store::Entry;
 use crate::tools::{SessionTools, deferred, file_records_in, truncate};
 
 const PROGRESS_BYTES: usize = 20 * 1024;
+const UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 
-const DESCRIPTION: &str = "Run a JavaScript script that calls your tools and returns only what it prints or returns. Use it when one script replaces several tool calls: a loop over many files or items, parallel calls with Promise.all, or filtering and aggregating large results so they never enter the conversation. For a single call, or when you need to read each result before choosing the next step, call the tool directly.
+const GUIDELINES: &[Cow<'static, str>] = &[
+    Cow::Borrowed(
+        "Prefer codemode when a step takes several tool calls whose raw results you don't need to read one by one: loops over files or items, independent calls run together with Promise.all, or large results you filter, count or summarize before printing. One script costs one turn and returns only what you print.",
+    ),
+    Cow::Borrowed(
+        "Call tools directly for a single call, or when each result decides your next step.",
+    ),
+];
+
+const DESCRIPTION: &str = "Run a JavaScript script that calls your tools and returns only what it prints or returns.
 
 The script is the body of an async function in plain JavaScript: no TypeScript, imports, require, fetch, timers, Intl or filesystem access. Call any tool as `await tools.<name>(args)` with the arguments of a direct call. A tool with a typed result returns an object (shapes below); any other tool returns its text. A call rejects when the tool is blocked or fails without a result. A failing command still resolves: check `exitCode`.
 
@@ -83,6 +98,10 @@ impl Tool for CodemodeTool {
 
     fn description(&self) -> &str {
         DESCRIPTION
+    }
+
+    fn prompt_guidelines(&self) -> &[Cow<'static, str>] {
+        GUIDELINES
     }
 
     fn parameters(&self) -> &Value {
@@ -216,6 +235,10 @@ struct Driver {
     log_error: Mutex<Option<io::Error>>,
     progress: Arc<Mutex<TaskProgress>>,
     counts: Mutex<Counts>,
+    output_state: Arc<OutputState>,
+    updates: ToolUpdates,
+    promoted: Arc<AtomicBool>,
+    stream_state: Mutex<(u64, Option<Instant>)>,
 }
 
 #[async_trait]
@@ -289,11 +312,26 @@ impl ScriptHost for Driver {
 
     fn output(&self, text: &str) {
         // Runs on the VM thread, not an async worker. File writes are unbuffered.
-        if let Err(error) = writeln!(&self.log, "{text}") {
-            self.log_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(error);
+        match writeln!(&self.log, "{text}") {
+            Ok(()) => {
+                let mut stream = self
+                    .stream_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                stream.0 = stream.0.saturating_add((text.len() + 1) as u64);
+                let bytes = stream.0;
+                drop(stream);
+                self.output_state.progress.send_modify(|p| p.bytes = bytes);
+            }
+            Err(error) => {
+                self.log_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(error);
+                self.output_state
+                    .progress
+                    .send_modify(|p| p.capture_failed = true);
+            }
         }
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         progress.text.push_str(text);
@@ -303,6 +341,29 @@ impl ScriptHost for Driver {
             start += 1;
         }
         progress.text.drain(..start);
+        if !self.promoted.load(Ordering::Acquire) {
+            let mut stream = self
+                .stream_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let due = stream
+                .1
+                .is_none_or(|last| last.elapsed() >= UPDATE_THROTTLE);
+            if due {
+                stream.1 = Some(Instant::now());
+                let snapshot = progress
+                    .text
+                    .strip_suffix('\n')
+                    .unwrap_or(&progress.text)
+                    .to_owned();
+                drop(stream);
+                drop(progress);
+                self.updates.send(ToolUpdate {
+                    content: vec![UserBlock::Text { text: snapshot }],
+                    details: None,
+                });
+            }
+        }
     }
 
     fn abandon(&self) {
@@ -340,6 +401,10 @@ async fn run_script(
         log_error: Mutex::default(),
         progress: scope.progress,
         counts: Mutex::default(),
+        output_state: scope.output,
+        updates: scope.updates,
+        promoted: scope.promoted,
+        stream_state: Mutex::new((0, None)),
     });
     let end = script::run(
         &code,
@@ -367,6 +432,7 @@ async fn run_script(
         file.read_to_string(&mut log).await
     }
     .await;
+    let error_line = end.error.as_ref().and_then(|error| error.line);
     let mut error = end.error.map(|error| match error.line {
         Some(line) => format!("{} (line {line})", error.message),
         None => error.message,
@@ -424,6 +490,11 @@ async fn run_script(
     }
     details.insert("calls".into(), json!(end.calls));
     details.insert("failedCalls".into(), json!(counts.failed));
+    details.insert("peakInFlight".into(), json!(end.peak_in_flight));
+    details.insert("toolCounts".into(), json!(counts.by_name));
+    if let Some(line) = error_line {
+        details.insert("errorLine".into(), json!(line));
+    }
     details.insert(
         "cpuMs".into(),
         json!(end.cpu.as_millis().min(u64::MAX.into()) as u64),

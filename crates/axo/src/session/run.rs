@@ -132,7 +132,6 @@ impl SessionHooks {
 
     /// Forgets nested calls under `root` still pending once their calling tool is done:
     /// a crashed nested runner or a suppressed emit never sends their end.
-    #[cfg(feature = "codemode")]
     pub(super) fn forget_nested(&self, root: &str) {
         self.live()
             .nested

@@ -1,5 +1,3 @@
-#![cfg(feature = "codemode")]
-
 use std::{
     collections::BTreeMap,
     sync::{

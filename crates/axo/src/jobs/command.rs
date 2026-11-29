@@ -142,9 +142,16 @@ pub(super) struct LiveCommand {
     pub(super) container: Container,
 }
 
-pub(super) struct OutputState {
-    pub(super) path: PathBuf,
-    pub(super) progress: watch::Sender<OutputProgress>,
+pub(crate) struct OutputState {
+    pub(crate) path: PathBuf,
+    pub(crate) progress: watch::Sender<OutputProgress>,
+}
+
+impl OutputState {
+    pub(crate) fn new_merged(path: PathBuf) -> Arc<Self> {
+        let (progress, _) = watch::channel(OutputProgress::default());
+        Arc::new(Self { path, progress })
+    }
 }
 
 /// The flushed output prefix and whether the command and its helpers have finished.

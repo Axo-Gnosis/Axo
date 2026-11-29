@@ -121,6 +121,7 @@ async fn drive(
     let permits = Semaphore::new(limits.max_in_flight);
     let stopping = AtomicBool::new(false);
     let running = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
     let mut calls = FuturesUnordered::new();
     let result = loop {
         tokio::select! {
@@ -134,13 +135,15 @@ async fn drive(
                 let memory = limits.memory_bytes;
                 match request.op {
                     Operation::Call(name, args) => {
-                        let (host, permits, stopping, running) = (&host, &permits, &stopping, &running);
+                        let (host, permits, stopping, running, peak) =
+                            (&host, &permits, &stopping, &running, &peak);
                         calls.push(async move {
                             let _permit = permits.acquire().await.expect("script call semaphore stays open");
                             if stopping.load(Relaxed) {
                                 return None;
                             }
-                            running.fetch_add(1, Relaxed);
+                            let active = running.fetch_add(1, Relaxed) + 1;
+                            peak.fetch_max(active, Relaxed);
                             let result = host.call(&name, args).await;
                             running.fetch_sub(1, Relaxed);
                             Some(Completion { id, result: wire(result, memory) })
@@ -160,7 +163,10 @@ async fn drive(
                 let _ = replies.send(Reply::Complete(completion));
             }
             result = &mut end => match result {
-                Ok(end) if end.error.is_none() => return end,
+                Ok(mut end) if end.error.is_none() => {
+                    end.peak_in_flight = peak.load(Relaxed).min(u32::MAX as usize) as u32;
+                    return end;
+                }
                 result => break Some(result),
             },
         }
@@ -171,11 +177,13 @@ async fn drive(
         host.abandon();
     }
     while calls.next().await.is_some() {}
-    match result {
+    let mut end = match result {
         Some(result) => result,
         None => end.await,
     }
-    .unwrap_or_else(|_| failed("Script worker stopped unexpectedly"))
+    .unwrap_or_else(|_| failed("Script worker stopped unexpectedly"));
+    end.peak_in_flight = peak.load(Relaxed).min(u32::MAX as usize) as u32;
+    end
 }
 
 async fn receive(rx: &mut mpsc::Receiver<Request>, ready: &Notify) -> Request {
@@ -228,6 +236,7 @@ impl Worker {
             error,
             store,
             calls: calls.get(),
+            peak_in_flight: 0,
             cpu: meter.used.get(),
         }
     }
@@ -727,6 +736,7 @@ fn failed(message: impl Into<String>) -> ScriptEnd {
         error: Some(problem(message)),
         store: StoreChanges::default(),
         calls: 0,
+        peak_in_flight: 0,
         cpu: Duration::ZERO,
     }
 }

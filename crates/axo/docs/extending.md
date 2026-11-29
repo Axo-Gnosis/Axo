@@ -245,7 +245,7 @@ Local commands (`bash`, dev-shell capture, and host tools using `SessionTools::s
 | `jobs` | `fn jobs(&self) -> Vec<JobInfo>` | Command and script rows (`bg_N`), then child rows (`agent_N`), each in numeric order; finished rows included. The same list as `read proc://`; see [Background jobs for hosts](#background-jobs-for-hosts) |
 | `kill_job` | `fn kill_job(&self, id: &str) -> KillReceipt` | Stops a command (including retained helpers), a script, or a running child's current run. Returns `{ id, stopping }`; `stopping` is false if the id is invalid or nothing was stopped |
 | `command_output` | `fn command_output(&self, call_id: &str) -> Option<CommandOutput>` | Opens output for the newest command the call started; see [Background jobs for hosts](#background-jobs-for-hosts) |
-| `job_output` | `fn job_output(&self, job_id: &str) -> Option<CommandOutput>` | Opens a command's output or a finished script's log by job id (`bg_N`) |
+| `job_output` | `fn job_output(&self, job_id: &str) -> Option<CommandOutput>` | Opens a command's or script's output log by job id (`bg_N`), live while running or retained after closing |
 | `command_jobs` | `fn command_jobs(&self, call_id: &str) -> Vec<String>` | Lists all the call’s command job ids, oldest first, including foreground commands |
 | `background` | `fn background(&self, call_id: &str) -> bool` | Requests host promotion of each foreground command or script the call started. Returns false if none matches; work that finishes first stays foreground |
 
@@ -469,7 +469,7 @@ Commands and scripts that move to the background become jobs `bg_N` (see [Backgr
 - **Stop:** `Session::kill_job(id)` returns `KillReceipt { id, stopping }`; the job outcome is then journaled and delivered normally. Commands record `CommandExit::Killed { by: Killer::Host }` and scripts `ScriptExit::Killed { by: Killer::Host }`; their results say `Command was stopped by the user` or `Script was stopped by the user`. Model calls to `kill` record `Killer::Model` instead. Model `kill` and `send` serialize typed [coordination receipts](#coordination-receipts) into result details. `proc://` is read-only.
 - **Scheme text:** `session.schemes().read(&url).await` resolves file targets and reads them as UTF-8, while virtual targets use their handler. A missing file reports `{url} not found`; binary data reports `{url} is not UTF-8 text; resolve it and read the file`. Use `CommandOutput::read` for live command byte ranges, or resolve a file target and perform host file I/O.
 - **Replay:** `jobs_from_entries(&header, &entries)` reconstructs listed rows without opening a live session. Supply all raw entries, as returned by `Axo::open_session_read`, not just a projected branch. An unfinished command or script remains `Running`; replay does not reconcile it or invent live-only facts.
-- **Output:** `command_output(call_id)` opens the newest command the call started; `command_jobs(call_id)` lists all its command IDs, oldest first, and `job_output(job_id)` opens one by ID. For scripts, read the artifact while the script runs; the log has no stream index and `job_output` opens it once finished. These lookups include unlisted foreground commands and retained output after reopen; a missing or unopenable spool yields no handle. A `CommandOutput` provides `job()` (`bg_N`), `artifact()` (numeric artifact id), `path()` (the raw log file), `progress()` (a watch receiver of `OutputProgress { bytes, done, capture_failed }`), and async `read(range: Range<u64>)` / `read_chunks(range: Range<u64>)`. Both ranges use byte offsets into the raw merged spool and clamp to its flushed prefix. `read_chunks` returns `Vec<OutputChunk>`, each with `stream: OutputStream` (`Stdout`, `Stderr`, or `Merged` for bytes without stream metadata, including an unindexed tail or a live log without a readable index) and `bytes: Vec<u8>`. Cross-pipe order is capture order, not guaranteed process-write chronology. `done` means capture ended, including retained helpers; `capture_failed` distinguishes incomplete capture. A held handle stays readable after foreground files are unlinked on Unix. No stdin or detach API is exposed; background commands die with their session.
+- **Output:** `command_output(call_id)` opens the newest command or script the call started; `command_jobs(call_id)` lists all its command IDs, oldest first, and `job_output(job_id)` opens a command or script by ID. Running scripts update `OutputProgress` byte progress live (with no `.streams` sidecar, so `read_chunks` emits `OutputStream::Merged`), and retained logs remain readable after closing. These lookups include unlisted foreground commands and retained output after reopen; a missing or unopenable spool yields no handle. A `CommandOutput` provides `job()` (`bg_N`), `artifact()` (numeric artifact id), `path()` (the raw log file), `progress()` (a watch receiver of `OutputProgress { bytes, done, capture_failed }`), and async `read(range: Range<u64>)` / `read_chunks(range: Range<u64>)`. Both ranges use byte offsets into the raw merged spool and clamp to its flushed prefix. `read_chunks` returns `Vec<OutputChunk>`, each with `stream: OutputStream` (`Stdout`, `Stderr`, or `Merged` for bytes without stream metadata, including an unindexed tail or a live log without a readable index) and `bytes: Vec<u8>`. Cross-pipe order is capture order, not guaranteed process-write chronology. `done` means capture ended, including retained helpers; `capture_failed` distinguishes incomplete capture. A held handle stays readable after foreground files are unlinked on Unix. No stdin or detach API is exposed; background commands die with their session.
 - **Retained output:** `CommandOutput::open(job: String, artifact: u64, path: impl AsRef<Path>) -> io::Result<Self>` opens a retained, closed, or copied raw log with its `<raw-log>.streams` sidecar. Raw `read` and model-facing artifacts remain merged bytes; the sidecar retains stream labels. Missing sidecars on older logs produce `Merged` chunks rather than invented labels. An indexed log without a clean terminal record matching the log length reports incomplete capture. Forks snapshot both files for running commands instead of hard-linking mutable output.
 
 `axo::schemes::artifact::Artifacts::allocate` returns `io::Result<(u64, PathBuf)>`. It and `create` reject a tail of `streams` or ending in `.streams` with `io::ErrorKind::InvalidInput` before using an ID; extension calls receive `invalid_input`. `find` ignores sidecars and `live()` includes sidecars for its live artifacts.
@@ -549,9 +549,9 @@ Model `kill`, `send`, `wait`, and `spawn` results serialize the same public serd
 
 ### Running scripts from a host
 
-Enable the `codemode` Cargo feature to use `axo::script`. Implement `ScriptHost` and pass it, the JavaScript source, a JSON store snapshot, `Limits`, a `Pool`, and a cancellation token to `script::run`. The sandbox does not know about sessions. The host decides which tools exist, checks each call's arguments and authority, and handles side effects.
+Implement `ScriptHost` and pass it, the JavaScript source, a JSON store snapshot, `Limits`, a `Pool`, and a cancellation token to `script::run`. The sandbox does not know about sessions. The host decides which tools exist, checks each call's arguments and authority, and handles side effects.
 
-Scripts can `await tools.name({...})`, discover tools with `searchTools` and `describeTool`, and emit text with `print`, the console methods, or a return value. `store` and `load` work on the supplied snapshot; apply the changes in `ScriptEnd` only on success. No timers, filesystem, network, or imports are provided by the VM.
+Scripts can `await tools.name({...})`, discover tools with `searchTools` and `describeTool`, and emit text with `print`, the console methods, or a return value. `store` and `load` work on the supplied snapshot; apply the changes in `ScriptEnd` (`error`, `store`, `calls`, `peak_in_flight`, `cpu`) only on success. No timers, filesystem, network, or imports are provided by the VM.
 
 Each script runs on a dedicated thread. A `script::Pool` bounds how many VMs execute at once (`Pool::new(vms)`, at least one; `Pool::default()` is four); clones share slots, so give every `run` that should compete the same pool. A VM holds its slot only while it executes and releases it while it waits on a host call, so scripts blocked in long tool calls never keep others from running. Sessions share one pool per `Axo`, set with `AxoBuilder::script_pool`. The CPU budget excludes waiting for the host, and native builtins may delay interrupts until they return. The synchronous `ScriptHost::output` callback runs on the VM thread and should return promptly. A script whose promise is pending with no host call outstanding fails at once with `Script is waiting on a promise that can never settle`.
 
@@ -563,8 +563,6 @@ This host exposes one read-only operation and prints each output item. A real ho
 
 ```rust
 # fn main() {
-# #[cfg(feature = "codemode")]
-# {
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -613,7 +611,6 @@ async fn main() {
     assert!(end.error.is_none(), "{:?}", end.error);
 }
 # main();
-# }
 # }
 ```
 

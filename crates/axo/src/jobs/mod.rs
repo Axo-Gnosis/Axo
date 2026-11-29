@@ -4,12 +4,11 @@
 
 pub(crate) mod child;
 pub(crate) mod command;
-#[cfg(any(test, feature = "codemode"))]
 pub(crate) mod task;
 
 use child::{ChildMessage, ChildPhase, ChildRun};
 pub use command::{CommandOutput, OutputProgress};
-use command::{CommandRun, JobControl, LiveCommand, Phase, Stop};
+use command::{CommandRun, JobControl, LiveCommand, OutputState, Phase, Stop};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -453,6 +452,8 @@ impl BgRun {
 struct ScriptRun {
     bg: BgRun,
     exit: Option<ScriptExit>,
+    /// Absent for replayed or closed rows.
+    output: Option<Arc<OutputState>>,
 }
 
 /// A new foreground command or script row.
@@ -534,7 +535,7 @@ impl Job {
                     artifact: bg.artifact,
                 },
             ),
-            Kind::Script(ScriptRun { bg, exit }) => (
+            Kind::Script(ScriptRun { bg, exit, .. }) => (
                 bg_status(bg),
                 JobKind::Script {
                     label: bg.label.clone(),
@@ -784,7 +785,11 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
                         id,
                         Job {
                             kind: if *script {
-                                Kind::Script(ScriptRun { bg, exit: None })
+                                Kind::Script(ScriptRun {
+                                    bg,
+                                    exit: None,
+                                    output: None,
+                                })
                             } else {
                                 Kind::Command(CommandRun {
                                     bg,
@@ -1222,9 +1227,16 @@ impl JobRegistry {
     }
 
     /// A newly started foreground script.
-    #[cfg(any(test, feature = "codemode"))]
-    fn register_script(&self, request: Register) -> JobId {
-        self.register(request, |bg| Kind::Script(ScriptRun { bg, exit: None }))
+    fn register_script(&self, request: Register, path: PathBuf) -> (JobId, Arc<OutputState>) {
+        let output = OutputState::new_merged(path);
+        let id = self.register(request, |bg| {
+            Kind::Script(ScriptRun {
+                bg,
+                exit: None,
+                output: Some(output.clone()),
+            })
+        });
+        (id, output)
     }
 
     fn register(&self, request: Register, kind: impl FnOnce(BgRun) -> Kind) -> JobId {
@@ -1492,7 +1504,15 @@ impl JobRegistry {
     /// A never-promoted command or script leaves no state after it closes.
     fn closed(&self, id: JobId) {
         let mut state = self.lock();
-        let Some(bg) = state.jobs.get_mut(&id).and_then(|job| job.kind.bg_mut()) else {
+        let Some(job) = state.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Kind::Script(run) = &mut job.kind
+            && let Some(output) = run.output.take()
+        {
+            output.progress.send_modify(|p| p.done = true);
+        }
+        let Some(bg) = job.kind.bg_mut() else {
             return;
         };
         bg.phase = Phase::Closed;
@@ -1863,11 +1883,12 @@ impl JobRegistry {
     fn find_output(&self, artifacts_dir: &Path, key: OutputKey<'_>) -> Option<CommandOutput> {
         let (id, artifact, path, progress) = {
             let state = self.lock();
-            let (id, bg, live) = match key {
+            let (id, bg, output) = match key {
                 OutputKey::Job(id) => match &state.jobs.get(&id)?.kind {
-                    Kind::Command(run) => (id, &run.bg, run.live.as_ref()),
-                    // A running script's log is still being written; serve it once closed.
-                    Kind::Script(run) if run.bg.phase == Phase::Closed => (id, &run.bg, None),
+                    Kind::Command(run) => {
+                        (id, &run.bg, run.live.as_ref().map(|l| l.output.as_ref()))
+                    }
+                    Kind::Script(run) => (id, &run.bg, run.output.as_deref()),
                     _ => return None,
                 },
                 OutputKey::Call(call) => {
@@ -1877,17 +1898,17 @@ impl JobRegistry {
                         .rev()
                         .find_map(|(id, job)| match &job.kind {
                             Kind::Command(run) if run.bg.call_id == call => {
-                                Some((*id, &run.bg, run.live.as_ref()))
+                                Some((*id, &run.bg, run.live.as_ref().map(|l| l.output.as_ref())))
+                            }
+                            Kind::Script(run) if run.bg.call_id == call => {
+                                Some((*id, &run.bg, run.output.as_deref()))
                             }
                             _ => None,
                         })?
                 }
             };
-            let (path, progress) = match live {
-                Some(live) => (
-                    live.output.path.clone(),
-                    Some(live.output.progress.subscribe()),
-                ),
+            let (path, progress) = match output {
+                Some(output) => (output.path.clone(), Some(output.progress.subscribe())),
                 None => {
                     let tail = crate::schemes::artifact::command_log_tail(&bg.tool, &bg.call_id);
                     (artifacts_dir.join(format!("{}.{tail}", bg.artifact)), None)

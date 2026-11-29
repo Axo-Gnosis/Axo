@@ -108,7 +108,8 @@ async fn spawn_tool_yields_structured_result() {
     assert_eq!(
         tool_names(parent_request),
         [
-            "read", "write", "edit", "bash", "grep", "find", "wait", "kill", "spawn", "send"
+            "read", "write", "edit", "bash", "grep", "find", "wait", "kill", "spawn", "send",
+            "codemode"
         ]
     );
     let child_requests: Vec<_> = requests.iter().filter(|r| r.model.id == "child").collect();

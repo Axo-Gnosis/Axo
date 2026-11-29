@@ -2,10 +2,11 @@
 
 use std::future::{Future, pending};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axo_agent::{ToolContext, ToolError, ToolOutput};
+use axo_agent::{ToolContext, ToolError, ToolOutput, ToolUpdates};
 use axo_ai::UserBlock;
 use futures::FutureExt;
 use serde_json::{Map, Value, json};
@@ -14,7 +15,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use super::command::{CommandRunner, JobControl, Stop, StopOnDrop, lock, with_status};
+use super::command::{CommandRunner, JobControl, OutputState, Stop, StopOnDrop, lock, with_status};
 use super::{JobId, Killer, Promotion, Register, ScriptExit};
 use crate::schemes::artifact::command_log_tail;
 use crate::tools::FileRecord;
@@ -45,6 +46,12 @@ pub(crate) struct TaskScope {
     pub job: String,
     /// The log's artifact id; available before promotion for output shaping.
     pub artifact: u64,
+    /// Live byte progress for `Session::job_output` while running.
+    pub output: Arc<OutputState>,
+    /// Foreground streaming updates channel.
+    pub updates: ToolUpdates,
+    /// Set to `true` once the task promotes to a background job.
+    pub promoted: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -91,16 +98,20 @@ impl CommandRunner {
         });
         let started_at = axo_ai::now_ms();
         let start = Instant::now();
-        let id = jobs.register_script(Register {
-            label: request.label,
-            tool: cx.call.name.clone(),
-            call_id: cx.call.id.clone(),
-            started_at,
-            artifact,
-            control: control.clone(),
-        });
+        let (id, output_state) = jobs.register_script(
+            Register {
+                label: request.label,
+                tool: cx.call.name.clone(),
+                call_id: cx.call.id.clone(),
+                started_at,
+                artifact,
+                control: control.clone(),
+            },
+            path.clone(),
+        );
         let mut abandon = StopOnDrop(Some((jobs, id)));
         let progress = Arc::new(Mutex::new(TaskProgress::default()));
+        let promoted_flag = Arc::new(AtomicBool::new(false));
         let (done, mut ended) = oneshot::channel();
         let scope = TaskScope {
             cancel: control.cancel.clone(),
@@ -108,6 +119,9 @@ impl CommandRunner {
             progress: progress.clone(),
             job: id.to_string(),
             artifact,
+            output: output_state,
+            updates: cx.updates.clone(),
+            promoted: promoted_flag.clone(),
         };
         let work = catch_unwind(AssertUnwindSafe(|| work(scope)));
         let task = {
@@ -219,6 +233,7 @@ impl CommandRunner {
                     // Keep completion from taking the files before this message takes its share.
                     let mut progress = lock(&progress);
                     if jobs.promote(id, cx.invocation, &cx.call.id, cause) {
+                        promoted_flag.store(true, Ordering::Release);
                         abandon.0 = None;
                         let name = id.to_string();
                         let artifact = format!("artifact://{artifact}");

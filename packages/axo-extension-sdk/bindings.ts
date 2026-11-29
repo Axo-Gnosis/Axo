@@ -609,10 +609,10 @@ export type ChoiceQuestion_Serialize = {
 	multi?: boolean,
 };
 
-/**  The `codemode` tool. Available only in builds with the `codemode` feature. */
+/**  The `codemode` tool. */
 export type CodemodeSettings = CodemodeSettings_Serialize | CodemodeSettings_Deserialize;
 
-/**  The `codemode` tool. Available only in builds with the `codemode` feature. */
+/**  The `codemode` tool. */
 export type CodemodeSettings_Deserialize = {
 	enabled?: boolean,
 	/**  Milliseconds before a foreground script becomes a background job; zero disables it. */
@@ -624,7 +624,7 @@ export type CodemodeSettings_Deserialize = {
 	maxOutputTokens?: number,
 };
 
-/**  The `codemode` tool. Available only in builds with the `codemode` feature. */
+/**  The `codemode` tool. */
 export type CodemodeSettings_Serialize = {
 	enabled: boolean,
 	/**  Milliseconds before a foreground script becomes a background job; zero disables it. */

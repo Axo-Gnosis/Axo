@@ -53,7 +53,6 @@ pub struct Axo {
     /// (process group or cgroup).
     supervisor: Arc<ProcessSupervisor>,
     /// Bounds the script VMs executing at once across every session.
-    #[cfg(feature = "codemode")]
     script_pool: crate::script::Pool,
     sessions: Arc<SessionTable>,
 }
@@ -102,7 +101,6 @@ pub struct AxoBuilder {
     cache_dir: Option<PathBuf>,
     streamer: Option<Arc<dyn Streamer>>,
     supervision: Option<Supervision>,
-    #[cfg(feature = "codemode")]
     script_pool: Option<crate::script::Pool>,
 }
 
@@ -164,7 +162,6 @@ impl AxoBuilder {
     /// Bounds how many `codemode` scripts execute at once across every session; a
     /// script waiting on a tool call holds no slot. Defaults to
     /// [`script::Pool::default`](crate::script::Pool).
-    #[cfg(feature = "codemode")]
     #[ext(skip = "host construction")]
     pub fn script_pool(mut self, pool: crate::script::Pool) -> Self {
         self.script_pool = Some(pool);
@@ -186,7 +183,6 @@ impl AxoBuilder {
             cache_dir: self.cache_dir,
             base_env,
             supervisor,
-            #[cfg(feature = "codemode")]
             script_pool: self.script_pool.unwrap_or_default(),
             sessions: Arc::new(SessionTable::default()),
         }
@@ -205,7 +201,6 @@ impl Axo {
             cache_dir: None,
             streamer: None,
             supervision: None,
-            #[cfg(feature = "codemode")]
             script_pool: None,
         }
     }
@@ -593,7 +588,6 @@ impl Axo {
                 models,
                 exec,
                 supervisor: self.supervisor.clone(),
-                #[cfg(feature = "codemode")]
                 script_pool: self.script_pool.clone(),
                 ask_enabled,
                 store: self.store.clone(),

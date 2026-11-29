@@ -1,5 +1,3 @@
-#![cfg(feature = "codemode")]
-
 use crate::common::{self, bash_options, journal, message_text, only, options, within};
 use std::{
     path::Path,
@@ -933,23 +931,23 @@ async fn clearing_stubs_an_old_script_and_its_result() {
 }
 
 #[tokio::test]
-async fn disabled_codemode_cannot_be_enabled_by_a_project_settings_file() {
+async fn codemode_is_on_by_default_and_a_project_can_disable_it() {
     let dir = tempfile::tempdir().unwrap();
     let host = common::host_with(
         dir.path(),
         json!([{"id": "m"}]),
-        json!({"codemode": {"enabled": false}}),
+        json!({}),
         vec![done(), done()],
     )
     .await;
     let session = host.axo.create_session(options(dir.path())).await.unwrap();
-    assert!(session.tools().iter().all(|tool| tool.name != "codemode"));
+    assert!(session.tools().iter().any(|tool| tool.name == "codemode"));
     prompt(&session, "Without project settings").await;
     session.shutdown().await;
 
     let mut options = options(dir.path());
     let path = options.cwd.join("settings.json");
-    std::fs::write(&path, r#"{"codemode": {"enabled": true}}"#).unwrap();
+    std::fs::write(&path, r#"{"codemode": {"enabled": false}}"#).unwrap();
     // The embedder supplies parsed project settings; axo owns the trust check.
     host.config.set_project(
         &options.cwd,
@@ -967,15 +965,249 @@ async fn disabled_codemode_cannot_be_enabled_by_a_project_settings_file() {
     prompt(&session, "With trusted project settings").await;
     let requests = host.api.requests();
     assert_eq!(requests.len(), 2);
-    for request in requests {
-        let system = current_system_message(request.transcript.messages()).unwrap();
-        assert!(system.tools_added.iter().any(|tool| tool.name == "read"));
-        assert!(
-            system
-                .tools_added
-                .iter()
-                .all(|tool| tool.name != "codemode")
-        );
+    // The tool and its system-prompt guideline come and go together.
+    let offered: Vec<(bool, bool)> = requests
+        .iter()
+        .map(|request| {
+            let system = current_system_message(request.transcript.messages()).unwrap();
+            (
+                system
+                    .tools_added
+                    .iter()
+                    .any(|tool| tool.name == "codemode"),
+                system.sections.as_ref().is_some_and(|sections| {
+                    sections
+                        .get("tools")
+                        .and_then(Option::as_deref)
+                        .is_some_and(|tools| tools.contains("Prefer codemode"))
+                }),
+            )
+        })
+        .collect();
+    assert_eq!(offered, [(true, true), (false, false)]);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn details_report_peak_in_flight_tool_counts_and_error_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(
+        dir.path(),
+        vec![
+            script(
+                "ok",
+                r#"
+await Promise.all([
+    tools.read({path: "a.txt"}),
+    tools.read({path: "b.txt"}),
+    tools.find({pattern: "*.txt"}),
+]);
+return "done";
+"#,
+            ),
+            script(
+                "err",
+                "const a = 1;\nconst b = 2;\nthrow new Error('boom');",
+            ),
+            done(),
+        ],
+    )
+    .await;
+    let options = options(dir.path());
+    std::fs::write(options.cwd.join("a.txt"), "a").unwrap();
+    std::fs::write(options.cwd.join("b.txt"), "b").unwrap();
+    let session = host.axo.create_session(options).await.unwrap();
+    prompt(&session, "Run scripts").await;
+
+    let lines = journal(&session);
+    let ok = success(&lines, "ok");
+    assert_eq!(ok["message"]["details"]["calls"], 3);
+    assert!(ok["message"]["details"]["peakInFlight"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        ok["message"]["details"]["toolCounts"],
+        json!({"find": 1, "read": 2})
+    );
+    assert!(ok["message"]["details"].get("errorLine").is_none());
+
+    let err = &lines[result(&lines, "err")];
+    assert_eq!(err["message"]["isError"], true);
+    assert_eq!(err["message"]["details"]["errorLine"], 3);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn foreground_print_streams_tool_execution_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(
+        dir.path(),
+        vec![
+            script("stream", "print('first-line'); return 'final-line';"),
+            done(),
+        ],
+    )
+    .await;
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    let mut events = session.attach(None).await.events;
+    let collected = tokio::spawn(async move {
+        let mut updates = Vec::new();
+        while let Ok(event) = events.recv().await {
+            if let axo::SessionEvent::Agent(axo_agent::AgentEvent::ToolExecutionUpdate {
+                call_id,
+                update,
+                ..
+            }) = &*event
+                && call_id == "stream"
+                && let Some(text) = update.content.first().and_then(axo_ai::UserBlock::as_text)
+            {
+                updates.push(text.to_owned());
+            }
+        }
+        updates
+    });
+    prompt(&session, "Stream output").await;
+    session.shutdown().await;
+    drop(session);
+    let updates = within(collected).await.unwrap();
+    assert!(
+        updates.iter().any(|u| u.contains("first-line")),
+        "expected streamed ToolExecutionUpdate containing first-line, got {updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn promoted_script_streams_live_job_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+
+    struct GateTool {
+        started: Arc<Notify>,
+        gate: Arc<Notify>,
     }
+    #[async_trait]
+    impl axo_agent::Tool for GateTool {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn description(&self) -> &str {
+            "Blocks until released"
+        }
+        fn parameters(&self) -> &Value {
+            static SCHEMA: std::sync::LazyLock<Value> =
+                std::sync::LazyLock::new(|| json!({"type": "object"}));
+            &SCHEMA
+        }
+        async fn execute(
+            &self,
+            _cx: axo_agent::ToolContext,
+        ) -> Result<axo_agent::ToolOutput, ToolError> {
+            self.started.notify_one();
+            self.gate.notified().await;
+            Ok(axo_agent::ToolOutput {
+                content: vec![axo_ai::UserBlock::Text {
+                    text: "released".into(),
+                }],
+                details: None,
+                structured_content: None,
+                is_error: false,
+                terminate: false,
+            })
+        }
+    }
+
+    let host = host(
+        dir.path(),
+        vec![
+            call(
+                "bg",
+                "codemode",
+                json!({
+                    "code": "print('before-gate'); await tools.gate({}); print('after-gate');",
+                    "async": true
+                }),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    let mut opts = options(dir.path());
+    let started_tool = started.clone();
+    let gate_tool = gate.clone();
+    opts.host.tools.push(axo::HostTool::direct(Arc::new(
+        move |_: &Arc<axo::SessionTools>| {
+            Arc::new(GateTool {
+                started: started_tool.clone(),
+                gate: gate_tool.clone(),
+            }) as Arc<dyn axo_agent::Tool>
+        },
+    )));
+    let session = host.axo.create_session(opts).await.unwrap();
+    prompt(&session, "Start async script").await;
+    within(started.notified()).await;
+
+    let bg_id = session
+        .jobs()
+        .into_iter()
+        .find(|j| j.call_id.as_deref() == Some("bg"))
+        .map(|j| j.id)
+        .expect("promoted script job");
+    let out = session.job_output(&bg_id).expect("live script job_output");
+    let mut progress = out.progress();
+    while progress.borrow().bytes < "before-gate\n".len() as u64 {
+        within(progress.changed()).await.unwrap();
+    }
+    let live_bytes = progress.borrow().bytes;
+    assert!(!progress.borrow().done);
+    let chunks = out.read_chunks(0..live_bytes).await.unwrap();
+    let text: String = chunks
+        .iter()
+        .map(|c| String::from_utf8_lossy(&c.bytes))
+        .collect();
+    assert!(text.contains("before-gate"), "live text was {text:?}");
+
+    gate.notify_one();
+    while !progress.borrow().done {
+        within(progress.changed()).await.unwrap();
+    }
+    let final_bytes = progress.borrow().bytes;
+    let tail = out.read(live_bytes..final_bytes).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&tail).contains("after-gate"),
+        "tail was {:?}",
+        String::from_utf8_lossy(&tail)
+    );
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_allowlist_naming_codemode_produces_no_diagnostic_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id": "m"}]),
+        json!({"codemode": {"enabled": false}}),
+        vec![done()],
+    )
+    .await;
+    let mut opts = options(dir.path());
+    let agents_dir = dir.path().join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("scout.md"),
+        "---\nname: scout\ndescription: Read-only scout\ntools:\n  - read\n  - codemode\n---\nExplore.\n",
+    )
+    .unwrap();
+    host.config.user.lock().unwrap().layer.agent_roots = vec![agents_dir];
+    opts.agent = Some("scout".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    assert!(
+        session
+            .diagnostics()
+            .iter()
+            .all(|d| !d.message.contains("codemode")),
+        "unexpected codemode diagnostic: {:?}",
+        session.diagnostics()
+    );
+    assert!(session.tools().iter().all(|t| t.name != "codemode"));
     session.shutdown().await;
 }

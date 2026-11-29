@@ -627,7 +627,7 @@ pub struct AskSettings {
     pub timeout_ms: Option<u64>,
 }
 
-/// The `codemode` tool. Available only in builds with the `codemode` feature.
+/// The `codemode` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CodemodeSettings {
@@ -644,7 +644,7 @@ pub struct CodemodeSettings {
 impl Default for CodemodeSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             promote_after_ms: 60_000,
             cpu_ms: 30_000,
             memory_mb: 256,
@@ -768,7 +768,6 @@ pub const USER_ONLY_KEYS: &[&str] = &[
     "cacheTtl",
     "cacheWarming",
     "extensions",
-    "codemode",
 ];
 
 #[expose]

@@ -120,6 +120,7 @@ pub struct ScriptEnd {
     /// Empty unless the script succeeded.
     pub store: StoreChanges,
     pub calls: u32,
+    pub peak_in_flight: u32,
     pub cpu: Duration,
 }
 

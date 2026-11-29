@@ -236,10 +236,11 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
         && let Some(allow) = &spec.tools
     {
         for name in allow {
-            if !tools
-                .iter()
-                .chain(&deferred)
-                .any(|tool| tool.name() == name)
+            if name != "codemode"
+                && !tools
+                    .iter()
+                    .chain(&deferred)
+                    .any(|tool| tool.name() == name)
             {
                 diagnostics.push(Diagnostic {
                     origin: spec.path.clone().map(DiagnosticOrigin::Path),

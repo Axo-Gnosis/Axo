@@ -38,6 +38,7 @@ pub use auth::store::FileCredentialStore;
 pub use auth::{Credential, CredentialSource, CredentialStore, ModelAuth};
 pub use error::Error;
 pub use event::{Accumulator, AssistantEvent};
+pub use json::parse_streaming;
 pub use model::{ApiKind, Compat, Cost, CostTier, InputKind, Model, ThinkingLevelMap};
 pub use models::config::ModelsConfig;
 pub use models::{Models, ModelsOptions, ProviderInfo, ProviderLayer, ProviderOrigin};
