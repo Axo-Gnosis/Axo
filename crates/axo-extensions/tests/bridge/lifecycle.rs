@@ -475,9 +475,22 @@ async fn connected_runner_without_hello_times_out_and_is_reaped() {
         .unwrap();
     host.script_startup("no-hello");
 
-    let first = tokio::time::timeout(std::time::Duration::from_secs(25), request(&host, "lab"))
-        .await
-        .expect("the runner handshake had no deadline");
+    // Once the runner has connected, jump the clock over the handshake deadline instead of
+    // sitting it out; time runs normally again for the reap and the restart.
+    let deadline = async {
+        wait_for("the silent runner to connect", || {
+            host.path("ctl/connected-no-hello").exists()
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(15)).await;
+        tokio::time::resume();
+    };
+    let (first, ()) = tokio::join!(
+        tokio::time::timeout(std::time::Duration::from_secs(25), request(&host, "lab")),
+        deadline
+    );
+    let first = first.expect("the runner handshake had no deadline");
     assert_unavailable(&first, "runner did not complete its handshake within 15 s");
     assert!(http.requests().is_empty());
     let pid = std::fs::read_to_string(host.path("ctl/connected-no-hello"))
