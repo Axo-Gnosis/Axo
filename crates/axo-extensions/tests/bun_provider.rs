@@ -6,7 +6,8 @@
 //! Needs `AXO_TEST_BUN=/absolute/path/to/bun`: unset prints an explicit skip, set but
 //! unusable fails. Process-group cases always run; `AXO_TEST_CGROUP=1` (inside a delegated
 //! cgroup v2) reruns them under `Supervision::Cgroup` with this binary as supervisor, routed
-//! through its `axo-supervisor` command line. Harness-less: libtest flags are ignored.
+//! through its `axo-supervisor` command line. Harness-less: `--list` reports one test, and
+//! only when `AXO_TEST_BUN` is set; other libtest flags are ignored.
 
 mod common;
 #[path = "bun_provider/host.rs"]
@@ -38,7 +39,12 @@ fn main() -> ExitCode {
     if args.next().is_some_and(|first| first == ROUTE) {
         return axo::exec::supervisor::run(args);
     }
-    let Some(bun) = std::env::var_os("AXO_TEST_BUN") else {
+    let bun = std::env::var_os("AXO_TEST_BUN");
+    // Listed only when it can run, so a list-then-run runner never reports the skip as a pass.
+    if common::listed(bun.is_some().then_some("bun_provider")) {
+        return ExitCode::SUCCESS;
+    }
+    let Some(bun) = bun else {
         println!(
             "bun_provider: SKIPPED, no real-process check ran (set AXO_TEST_BUN=/absolute/path/to/bun)"
         );

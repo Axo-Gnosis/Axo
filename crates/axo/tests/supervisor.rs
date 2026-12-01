@@ -24,7 +24,11 @@ fn main() -> ExitCode {
     if args.next().is_some_and(|first| first == ROUTE) {
         return axo::exec::supervisor::run(args);
     }
-    // Any other arguments are libtest flags, which a harness-less test ignores.
+    if common::listed("supervisor") {
+        return ExitCode::SUCCESS;
+    }
+    // The cases share process state and run in a fixed order, so a runner sees one test. Any
+    // other arguments are libtest flags, which a harness-less test ignores.
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
         unusable_root_fails_closed().await;

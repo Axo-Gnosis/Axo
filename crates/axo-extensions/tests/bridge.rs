@@ -3,7 +3,8 @@
 //! executable: invoked as `<exe> run <runner file>` with `AXO_EXTENSION_SOCKET` set, it
 //! routes to [`fake::runner`], a scripted Rust runner speaking the same wire protocol.
 //!
-//! Harness-less: arguments are substring filters; `--skip` is honored, other libtest flags
+//! Harness-less: arguments are substring filters and `--skip` is honored. `--list` reports
+//! the whole binary as one test, `bridge`, which `--exact bridge` runs; other libtest flags
 //! are ignored.
 
 /// `case!(name)` turns an `async fn name()` into a [`Case`].
@@ -49,6 +50,8 @@ use crate::common::{model_json, phase};
 const CONTROL: &str = "AXO_FAKE_CONTROL";
 /// Wall-clock bound per case, so a hang fails instead of stalling the suite.
 const CASE_LIMIT: Duration = Duration::from_secs(120);
+/// The single test `--list` reports.
+const LISTED: &str = "bridge";
 
 pub type CaseFuture = Pin<Box<dyn Future<Output = ()>>>;
 pub type Case = (&'static str, fn() -> CaseFuture);
@@ -65,11 +68,17 @@ fn main() -> ExitCode {
     {
         return fake::runner();
     }
+    // The cases run in sequence in one process, so a list-then-run runner sees one test.
+    if common::listed(Some(LISTED)) {
+        return ExitCode::SUCCESS;
+    }
     let (mut include, mut skip) = (Vec::new(), Vec::new());
+    let mut exact = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--skip" => skip.extend(args.next()),
+            "--exact" => exact = true,
             "--test-threads" | "--format" | "--color" | "--logfile" | "-Z" => {
                 args.next();
             }
@@ -81,6 +90,10 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+    // A runner starts the listed test as `--exact bridge`, which is every case, not a filter.
+    if exact {
+        include.retain(|filter| filter != LISTED);
     }
     let groups: [(&str, &[Case]); 4] = [
         ("manager", manager::CASES),

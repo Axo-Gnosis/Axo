@@ -24,6 +24,20 @@ use tokio::sync::{Notify, broadcast};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Answers a list-then-run runner (`cargo nextest`) on behalf of a harness-less binary. On
+/// `--list` it reports `test` as the binary's single test (nothing for the `--ignored` pass)
+/// and returns true, so `main` exits without running anything.
+pub fn listed(test: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|arg| arg == "--list") {
+        return false;
+    }
+    if !args.iter().any(|arg| arg == "--ignored") {
+        println!("{test}: test");
+    }
+    true
+}
+
 /// Holds the first append matching `stops` until released.
 pub struct WriteGate {
     pub stops: fn(&Entry) -> bool,

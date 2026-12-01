@@ -16,6 +16,20 @@ pub fn alive(pid: i32) -> bool {
     rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_ok()
 }
 
+/// Answers a list-then-run runner (`cargo nextest`) on behalf of a harness-less binary. On
+/// `--list` it reports `test` as the binary's single test (nothing when `test` is `None`, or
+/// for the `--ignored` pass) and returns true, so `main` exits without running anything.
+pub fn listed(test: Option<&str>) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|arg| arg == "--list") {
+        return false;
+    }
+    if let Some(test) = test.filter(|_| !args.iter().any(|arg| arg == "--ignored")) {
+        println!("{test}: test");
+    }
+    true
+}
+
 pub fn model_json(provider: &str, base_url: &str) -> Value {
     json!({
         "id": "m",
