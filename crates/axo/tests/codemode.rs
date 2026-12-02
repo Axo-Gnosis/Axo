@@ -443,7 +443,7 @@ async fn overlapping_scripts_cannot_commit_past_the_store_limit_together() {
     let ends = common::run_ends(&session);
     gate.0.notify_one();
     common::delivered(&session, &job).await;
-    common::until(|| common::run_ends(&session) > ends).await;
+    common::runs_ended(&session, ends + 1).await;
     let lines = journal(&session);
     let text = message_text(&lines[job_result(&lines, &job)]);
     assert!(

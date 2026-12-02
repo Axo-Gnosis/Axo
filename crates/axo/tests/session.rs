@@ -505,7 +505,7 @@ async fn stop_during_submission_holds_later_job_result() {
     let ends = common::run_ends(&session);
     session.resume_wakes();
     common::delivered(&session, "bg_1").await;
-    common::until(|| common::run_ends(&session) > ends).await;
+    common::runs_ended(&session, ends + 1).await;
     let attached = session.attach(None).await;
     assert_eq!(
         attached
@@ -1685,7 +1685,7 @@ mod keywords {
     use axo_ai::{Message, ScriptedTurn, UserBlock};
     use serde_json::{Value, json};
 
-    use crate::common::{self, Host, delivered, entry, options, request, until, within};
+    use crate::common::{self, Host, delivered, entry, options, request, within};
 
     const BLOCK: &str = "<keyword name=\"orchestrate\">\nDelegate.\n</keyword>";
 
@@ -1893,12 +1893,12 @@ mod keywords {
         };
         session.run_command(back()).await.unwrap();
         within(session.steer("now orchestrate")).await.unwrap();
-        until(|| common::run_ends(&session) == 2).await;
+        common::runs_ended(&session, 2).await;
         session.run_command(back()).await.unwrap();
         within(session.follow_up("orchestrate again"))
             .await
             .unwrap();
-        until(|| common::run_ends(&session) == 3).await;
+        common::runs_ended(&session, 3).await;
         let requests = host.api.requests();
         assert_eq!(requests.len(), 3);
         for (request, text) in requests[1..]

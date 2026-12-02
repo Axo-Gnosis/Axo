@@ -22,7 +22,9 @@ use axo_ai::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Generous on purpose: a passing test never waits for it, and a short one fails healthy
+/// tests whenever other builds share the machine.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Answers a list-then-run runner (`cargo nextest`) on behalf of a harness-less binary. On
 /// `--list` it reports `test` as the binary's single test (nothing for the `--ignored` pass)
@@ -392,7 +394,7 @@ pub fn dead(pid: u32) -> bool {
     }
 }
 
-/// Awaits `future`, failing the test after five seconds.
+/// Awaits `future`, failing the test after `TIMEOUT`.
 pub async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(TIMEOUT, future)
         .await
@@ -464,6 +466,13 @@ pub fn run_ends(session: &Session) -> usize {
         .iter()
         .filter(|line| line["type"] == "run_end")
         .count()
+}
+
+/// Waits until `count` runs have ended and the session is idle again. A run writes its
+/// `run_end` entry before it releases the session, so the entry alone does not mean the
+/// next submission or maintenance call is admitted.
+pub async fn runs_ended(session: &Session, count: usize) {
+    until(|| run_ends(session) >= count && !session.is_running()).await;
 }
 
 /// Runs until its call is cancelled.

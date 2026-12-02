@@ -13,7 +13,7 @@ use axo::{
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::testing::{RecordedRequest, reply_text, reply_tool_calls};
 use axo_ai::{AssistantBlock, Message, ScriptedTurn, Usage, UserBlock};
-use common::{delivered, entry, journal, only, options, request, run_ends, until, within};
+use common::{delivered, entry, journal, only, options, request, runs_ended, until, within};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 
@@ -1023,7 +1023,7 @@ async fn tree_usage_counts_descendants_and_child_compaction_once() {
 
     let child = parent.spawn(request("check")).await.unwrap();
     delivered(&parent, &child.job).await;
-    until(|| run_ends(&parent) == 1).await;
+    runs_ended(&parent, 1).await;
     let grand = child
         .session
         .spawn(SpawnRequest {
@@ -1034,8 +1034,8 @@ async fn tree_usage_counts_descendants_and_child_compaction_once() {
         .unwrap();
     assert_eq!(grand.session.spawn_link().unwrap().depth, 2);
     delivered(&child.session, &grand.job).await;
-    until(|| run_ends(&child.session) == 2).await;
-    until(|| run_ends(&parent) == 2).await;
+    runs_ended(&child.session, 2).await;
+    runs_ended(&parent, 2).await;
     within(child.session.compact(None)).await.unwrap();
 
     let parent_own = own_usage(&host.axo, parent.path()).await;
