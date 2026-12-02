@@ -20,6 +20,12 @@ mod session;
 mod store;
 mod wire_value;
 
+/// axo's extension guide wires up this crate, which `axo` cannot name, so its examples
+/// compile here.
+#[cfg(doctest)]
+#[doc = include_str!("../../axo/docs/extending.md")]
+mod extending_guide {}
+
 pub use lifecycle::{
     ForkReceipt, Forked, Lifecycle, LifecycleSession, SessionRequest, lifecycle_methods,
 };

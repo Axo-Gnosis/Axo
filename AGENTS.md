@@ -91,10 +91,10 @@ cargo fmt --check
 - **Fast iteration**: The dev shell compiles workspace crates incrementally and takes dependencies from `sccache`. While iterating, run the clippy command instead of the check command: clippy reports everything check does and the two share no work, so running both costs about twice as much. Keep `--workspace --all-features` on every command: a `-p <crate>` build resolves different features, so it is a separate build that starts from scratch the first time.
 - **Offline deterministic tests**: All `cargo test` suites must run offline without API keys or network access. Use `crates/*/examples/` for live model smoke runs.
 - **Doc & supervision gates**: `cargo test -p axo --test doc_identifiers` rejects backticked identifiers in README.md, AGENTS.md, and `crates/axo/docs/` that do not exist in source. Cgroup supervision tests run only with `$AXO_TEST_CGROUP=1` in a delegated cgroup. Real-Bun acceptance (`cargo test -p axo-extensions --test bun_provider`) runs only with `$AXO_TEST_BUN` set to an absolute Bun path.
-- **Extension gates:** `cargo test -p axo --test ext_surface` checks method decisions, registered blocks and a FREE decision for every reachable public free function. `cargo test -p axo-extensions --test bindings` checks the SDK bindings; `cargo test -p axo --test ext_reference` checks `crates/axo/docs/extension-api.md`. Regenerate both after a surface change:
+- **Extension gates:** `cargo test -p axo --test ext_surface` checks method decisions, registered blocks and a FREE decision for every reachable public free function. `cargo test -p axo-extensions --test bindings` checks the SDK bindings; `cargo test -p axo-extensions --test ext_reference` checks `crates/axo/docs/extension-api.md`. Regenerate both after a surface change:
 
   ```bash
   UPDATE_BINDINGS=1 cargo test -p axo-extensions --test bindings
-  UPDATE_BINDINGS=1 cargo test -p axo --test ext_reference
+  UPDATE_BINDINGS=1 cargo test -p axo-extensions --test ext_reference
   ```
 - **Reuse test harnesses**: Use `axo_ai::testing::ScriptedApi` (under `features = ["testing"]`) for mocked model turns and `crates/axo/tests/common/mod.rs` for session tests in `tempfile::tempdir()`. It provides session setup and journal assertions, cancellation helpers (Hang, `start_hanging`, `run_ends`), append-gating fixtures (GatedStore and WriteGate), and the in-memory `ConfigSource` fixture behind `Host::config`.

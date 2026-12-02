@@ -2034,7 +2034,7 @@ impl Persist for ToolEvents {
 
 /// Stopping a batch whose tools ignore cancellation still settles: unfinished calls
 /// are aborted and answered as such.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn cancel_aborts_parked_tools() {
     let tool = Arc::new(ParkedTool {
         started: Notify::new(),
@@ -2257,7 +2257,7 @@ impl Tool for ArmedTool {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hard_stop_finishes_armed_mutation_before_emitting_result() {
     let tool = Arc::new(ArmedTool {
         schema: json!({ "type": "object" }),
@@ -2833,7 +2833,7 @@ async fn nested_sequential_tools_never_overlap_but_parallel_ones_do() {
     assert_eq!(parallel.max_running.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nested_family_cancellation_hard_stops_and_recovers() {
     let parked = Arc::new(ParkedTool {
         started: Notify::new(),
@@ -2852,7 +2852,7 @@ async fn nested_family_cancellation_hard_stops_and_recovers() {
             let recovering = cx.calls.call("armed", JsonMap::new());
             parked.started.notified().await;
             armed.admitted.notified().await;
-            let stopped = std::time::Instant::now();
+            let stopped = tokio::time::Instant::now();
             cx.calls.cancel();
             armed.release.notify_one();
             let (hung, recovered) = tokio::time::timeout(Duration::from_secs(5), async {

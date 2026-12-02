@@ -101,9 +101,6 @@ mod markdown_doctests {
     #[doc = include_str!("../docs/sessions-and-compaction.md")]
     mod sessions_and_compaction {}
 
-    #[doc = include_str!("../docs/extending.md")]
-    mod extending {}
-
     #[doc = include_str!("../docs/extension-api.md")]
     mod extension_api {}
 }
