@@ -23,8 +23,8 @@ use crate::input::{Prepared, PromptInput, PromptPart, SavedFiles, prepare, rende
 use crate::jobs::child::TURN_BUDGET;
 use crate::jobs::{JOB_RESULT, JobHost};
 use crate::store::{
-    self, BRANCH_SUMMARY_TYPE, COMPACTION_SUMMARY_TYPE, Entry, SeqEntry, SubmissionKind,
-    SubmittedCustom,
+    self, BRANCH_SUMMARY_TYPE, COMPACTION_SUMMARY_TYPE, ChangeCause, Entry, SeqEntry,
+    SubmissionKind, SubmittedCustom,
 };
 use crate::tools::output::YIELD_NUDGE;
 
@@ -114,26 +114,45 @@ impl QueuedInput {
 }
 
 pub(super) fn queued_inputs(entries: &[SeqEntry], ids: Vec<String>) -> Vec<QueuedInput> {
-    if ids.is_empty() {
-        return Vec::new();
-    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    submissions(entries, &ids)
+        .into_iter()
+        .flatten()
+        .filter_map(QueuedInput::from_submission)
+        .collect()
+}
+
+/// The submission entry of each of `ids`, in `ids` order, found in one reverse pass.
+fn submissions<'a>(entries: &'a [SeqEntry], ids: &[&str]) -> Vec<Option<&'a Entry>> {
+    let mut slots = vec![None; ids.len()];
     let mut positions: HashMap<&str, usize> = ids
         .iter()
         .enumerate()
-        .map(|(index, id)| (id.as_str(), index))
+        .map(|(index, id)| (*id, index))
         .collect();
-    let mut slots = vec![None; ids.len()];
+    if positions.is_empty() {
+        return slots;
+    }
     for seq in entries.iter().rev() {
         if let Entry::Submission { submission_id, .. } = &seq.entry
             && let Some(index) = positions.remove(submission_id.as_str())
         {
-            slots[index] = QueuedInput::from_submission(&seq.entry);
+            slots[index] = Some(&seq.entry);
             if positions.is_empty() {
                 break;
             }
         }
     }
-    slots.into_iter().flatten().collect()
+    slots
+}
+
+/// The name and model selector of the first keyword that names a model.
+fn keyword_model<'a>(
+    keywords: impl IntoIterator<Item = &'a KeywordSpec>,
+) -> Option<(&'a str, &'a str)> {
+    keywords
+        .into_iter()
+        .find_map(|keyword| Some((keyword.name.as_str(), keyword.model.as_deref()?)))
 }
 
 /// Custom types the engine writes or reads with special meaning; a host message
@@ -327,8 +346,7 @@ impl SessionHooks {
             } else {
                 "follow-up run failed"
             };
-            // Rebuilding the prompt can call host tools; run it outside the activity lock.
-            let mut messages = self.run_input(delivery, None);
+            let mut messages = delivery;
             messages.extend(queued);
             spawn_run(agent, hooks, messages, failed);
         }
@@ -400,13 +418,66 @@ impl SessionHooks {
         matched
     }
 
+    /// Applies the model of each delivered submission's first model-naming keyword. A
+    /// selector that no longer resolves is logged and skipped.
+    pub(super) async fn apply_keywords(&self, input: &[QueuedMessage]) -> Result<(), Error> {
+        // Only typed input carries keywords; job results and other custom messages never do.
+        let ids: Vec<&str> = input
+            .iter()
+            .filter(|queued| matches!(queued.message, AgentMessage::Llm(Message::User(_))))
+            .filter_map(|queued| queued.id.as_deref())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<(&str, Vec<String>)> = self.journal.read(|view| {
+            ids.iter()
+                .zip(submissions(&view.entries, &ids))
+                .filter_map(|(id, entry)| match entry? {
+                    Entry::Submission { keywords, .. } if !keywords.is_empty() => {
+                        Some((*id, keywords.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        for (id, names) in names {
+            let found = {
+                let definitions = self.definitions.get();
+                let current = names.iter().filter_map(|name| {
+                    definitions
+                        .keywords
+                        .iter()
+                        .find(|keyword| &keyword.name == name)
+                        .map(|keyword| keyword.as_ref())
+                });
+                keyword_model(current)
+                    .map(|(name, selector)| (name.to_owned(), selector.to_owned()))
+            };
+            let Some((name, selector)) = found else {
+                continue;
+            };
+            let choice = match self.resolve_model(&selector) {
+                Ok(choice) => choice,
+                Err(error) => {
+                    warn!(%error, keyword = %name, "keyword model unavailable at delivery");
+                    continue;
+                }
+            };
+            let cause = ChangeCause::Keyword {
+                name,
+                submission_id: id.to_owned(),
+            };
+            self.select_choice(choice, Some(cause)).await?;
+        }
+        Ok(())
+    }
+
     /// The model selector of the first matched keyword that names one, resolved like
     /// `/model`'s; resolution errors return before anything is written.
     fn keyword_choice(&self, matched: &[Arc<KeywordSpec>]) -> Result<Option<ModelChoice>, Error> {
-        matched
-            .iter()
-            .find_map(|keyword| keyword.model.as_deref())
-            .map(|selector| self.resolve_model(selector))
+        keyword_model(matched.iter().map(AsRef::as_ref))
+            .map(|(_, selector)| self.resolve_model(selector))
             .transpose()
     }
 }
@@ -457,7 +528,7 @@ impl Session {
         }
         // Keywords match and their model resolves before any file work or write.
         let keywords = self.hooks.matched_keywords(&request.input.parts);
-        let choice = self.hooks.keyword_choice(&keywords)?;
+        self.hooks.keyword_choice(&keywords)?;
         self.hooks.preparing.fetch_add(1, Ordering::AcqRel);
         let preparing = Preparing(self.hooks.clone());
         let (Prepared { parts, saved }, content) =
@@ -515,16 +586,9 @@ impl Session {
                 }
                 false
             });
-            // A keyword's model applies like `/model`: recorded after the submission,
-            // before the run's first request.
-            if let Some(choice) = choice
-                && let Err(error) = hooks.select_choice(&agent, choice).await
-            {
-                hooks.release_or_deliver();
-                return Err(error);
-            }
             // Pending job results precede the user's message.
-            let messages = hooks.run_input(hooks.reserve_delivery(), Some(message));
+            let mut messages = hooks.reserve_delivery();
+            messages.push(message);
             let outcome = run_to_settle(agent, hooks, RunRequest::Prompt(messages)).await?;
             Ok(PromptResult::Settled {
                 submission,
@@ -688,7 +752,7 @@ impl Session {
                 timestamp: now_ms(),
             }),
         };
-        self.queue_message(kind, entry, queued, None, None).await
+        self.queue_message(kind, entry, queued, None).await
     }
 
     /// Lifts the pause a Stop or a failed run left and, on an idle session, starts a run
@@ -729,35 +793,32 @@ impl Session {
         } else {
             Vec::new()
         };
-        let choice = self.hooks.keyword_choice(&keywords)?;
+        // A keyword's model is applied when its message is delivered; resolve it now so a bad
+        // selector fails before anything is written.
+        self.hooks.keyword_choice(&keywords)?;
         let (Prepared { parts, saved }, content) = self.prepare(input.parts, &keywords).await?;
         let (entry, message) = submission(kind, parts, content, None, provenance, &keywords);
         let id = message.id.clone().expect("submission id");
-        self.queue_message(kind, entry, message, Some(saved), choice)
+        self.queue_message(kind, entry, message, Some(saved))
             .await?;
         Ok(id)
     }
 
-    /// Writes `entry`, applies a keyword's model `choice`, then queues `message`.
+    /// Writes `entry`, then queues `message`.
     async fn queue_message(
         &self,
         kind: SubmissionKind,
         entry: Entry,
         message: QueuedMessage,
         saved: Option<SavedFiles>,
-        choice: Option<ModelChoice>,
     ) -> Result<(), Error> {
         let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
         detached(async move {
-            // Awaits only the journal and the selection order, which never wait on the
-            // session.
+            // Awaits only the journal, which never waits on the session.
             let order = hooks.queue_order.lock().await;
             hooks.append(vec![entry]).await?;
             if let Some(saved) = saved {
                 saved.keep();
-            }
-            if let Some(choice) = choice {
-                hooks.select_choice(&agent, choice).await?;
             }
             // Only the user's (or host's) own input lifts an auto-pause; teammate mail
             // waits unread on a paused member until `resume_wakes` or user input.

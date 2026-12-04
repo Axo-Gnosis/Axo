@@ -443,6 +443,7 @@ mod tests {
             submission_id: None,
             admitted_jobs: std::mem::take(&mut receipts.admitted_jobs),
             delivered_jobs: Vec::new(),
+            setup: None,
         })
         .await
         .unwrap();

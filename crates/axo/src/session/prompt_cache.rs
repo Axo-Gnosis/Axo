@@ -85,7 +85,7 @@ impl SessionHooks {
     /// (just opened or resumed), the last assistant message's time with a 5-minute TTL;
     /// with no assistant message, cold. Other APIs are never cold.
     pub(super) fn cache_cold(&self) -> bool {
-        if self.model().api != ApiKind::AnthropicMessages {
+        if self.effective_model().api != ApiKind::AnthropicMessages {
             return false;
         }
         let mut expires = self.cache.expires_ms.load(Ordering::Acquire);

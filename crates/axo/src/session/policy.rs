@@ -252,19 +252,16 @@ impl ToolHooks for ModeGate {
 }
 
 impl SessionHooks {
-    /// Effective bash and write ceilings for children spawned with this mode.
+    /// Effective bash and write ceilings for children spawned under this persona and mode.
     pub(super) fn restrictions_with(
         &self,
+        agent: Option<&AgentSpec>,
         mode: Option<&ModeSpec>,
     ) -> (BashAccess, Option<WriteScope>) {
         let link = self.child.as_ref().map(|child| &child.link);
-        let agent = self
-            .agent_spec
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         restrictions(
             &self.tools,
-            agent.as_ref().or(link.map(|link| &link.spec)),
+            agent.or(link.map(|link| &link.spec)),
             mode,
             link,
         )
@@ -273,11 +270,7 @@ impl SessionHooks {
     pub(super) fn rescope(&self) {
         let link = self.child.as_ref().map(|child| &child.link);
         let mode = self.effective_mode();
-        let agent = self
-            .agent_spec
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let agent = self.effective_agent();
         let scope = ToolScope::assemble(&self.tools, agent, mode, link);
         let mut current = self.scope.lock().unwrap_or_else(PoisonError::into_inner);
         scope.install_tool_limits(&self.tools);

@@ -20,6 +20,7 @@ use super::prompt::{PromptState, SessionPrompt, ShapeBase, ToolBase, shape};
 use super::registrations::check_section_name;
 use super::resume::Resumption;
 use super::run::{LiveRun, RunRequest, run_to_settle};
+use super::setup::{Setup, SetupState};
 use super::spawn::SpawnTool;
 use super::team::{self, TeamSeat};
 use super::{
@@ -457,12 +458,18 @@ impl Session {
                 session_id: session_id.clone(),
                 shape_base: Mutex::new(shape_base),
                 promoted: Mutex::new(Vec::new()),
-                mode: Mutex::new(modes::ModeState {
-                    selected: selected_mode.clone(),
-                    yield_tool: modes::ModeYield::for_mode(selected_mode.as_ref(), this.clone()),
-                    effective: selected_mode,
-                }),
-                agent_spec: Mutex::new(root_agent.cloned()),
+                setup: Mutex::new(SetupState::new(
+                    Setup {
+                        agent: root_agent.cloned(),
+                        mode: selected_mode,
+                        selection: Selection {
+                            model: model.clone(),
+                            thinking,
+                            tier,
+                        },
+                    },
+                    this.clone(),
+                )),
                 scope,
                 path,
                 tools: session_tools.clone(),
@@ -471,11 +478,6 @@ impl Session {
                 shutdown: AtomicBool::new(false),
                 journal,
                 live: Mutex::new(LiveRun::default()),
-                selection: watch::Sender::new(Selection {
-                    model: model.clone(),
-                    thinking,
-                    tier,
-                }),
                 activity: ActivityState::new(events.clone()),
                 sides: watch::Sender::new(Vec::new()),
                 side_rules,
@@ -579,7 +581,7 @@ impl Session {
         session.hooks.prompt.take_pending();
 
         // Nothing else runs on the session yet: these writes go in order.
-        session.hooks.record_current_selection().await?;
+        session.hooks.record_current_selection(None).await?;
         session.hooks.sync_sections().await?;
         if recovery.is_some() {
             session.reconcile_jobs(unfinished).await?;
@@ -636,9 +638,7 @@ impl Session {
         if let Some(request) = request {
             let request = match request {
                 RunRequest::Prompt(messages) => {
-                    let mut input = session
-                        .hooks
-                        .run_input(session.hooks.reserve_delivery(), None);
+                    let mut input = session.hooks.reserve_delivery();
                     input.extend(messages);
                     RunRequest::Prompt(input)
                 }

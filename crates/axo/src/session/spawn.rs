@@ -390,9 +390,9 @@ impl SessionHooks {
         team: Option<SpawnTeam<'_>>,
     ) -> Result<Resolved, Error> {
         let settings = &self.inherited.config.settings;
-        let mode = match origin {
-            SpawnOrigin::Host => self.selected_mode(),
-            SpawnOrigin::Tool { .. } => self.effective_mode(),
+        let (persona, mode) = match origin {
+            SpawnOrigin::Host => (self.selected_agent(), self.selected_mode()),
+            SpawnOrigin::Tool { .. } => (self.effective_agent(), self.effective_mode()),
         };
         let limits = match &self.child {
             Some(child) => child.link.limits.clone(),
@@ -401,7 +401,7 @@ impl SessionHooks {
                 .map(|mode| mode.tools.clone())
                 .unwrap_or_default(),
         };
-        let (bash, writes) = self.restrictions_with(mode.as_deref());
+        let (bash, writes) = self.restrictions_with(persona.as_ref(), mode.as_deref());
         normalize(&mut spec, &settings.subagents);
         let select = |spec: &AgentSpec| -> Result<_, Error> {
             let cascade = settings.first_model(
@@ -855,7 +855,8 @@ fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistr
     let agent = child.agent.clone();
     let hooks = child.hooks.clone();
     tokio::spawn(async move {
-        let messages = hooks.run_input(hooks.reserve_delivery(), Some(message));
+        let mut messages = hooks.reserve_delivery();
+        messages.push(message);
         if let Err(error) = run_to_settle(agent, hooks.clone(), RunRequest::Prompt(messages)).await
         {
             let started = hooks

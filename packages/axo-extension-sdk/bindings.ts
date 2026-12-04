@@ -545,6 +545,28 @@ export type Catalog_Serialize = {
 };
 
 /**
+ *  Why a setup change was journaled. Absent means an explicit choice through the API or a
+ *  command.
+ */
+export type ChangeCause = 
+/**  The model selector of persona `name`. */
+{ type: "agent"; name: string } | 
+/**  Entering mode `name` applied its model selector. */
+{ type: "modeEntered"; name: string } | 
+/**  Leaving mode `name` restored the selection saved on entry. */
+{ type: "modeExited"; name: string } | 
+/**  Keyword `name` on submission `submission_id` named a model. */
+{ type: "keyword"; name: string; submissionId: string } | 
+/**  Adjusted to fit a model the user picked (thinking clamp, tier reset). */
+{ type: "model" } | 
+/**  The model registry's definition changed. */
+{ type: "registry" } | 
+/**  Re-recorded on the branch navigation moved to. */
+{ type: "navigation" } | 
+/**  A model tool call (`enter_mode`, an accepted `yield`). Only on `ModeChange`. */
+{ type: "tool"; callId: string };
+
+/**
  *  A `chat_template_kwargs`/`chat_template_args` value: a literal, or a variable the
  *  adapter fills from the requested thinking level.
  */
@@ -1203,27 +1225,35 @@ export type Entry_Deserialize =
 	admittedJobs?: string[],
 	/**  Jobs whose results this message delivered. */
 	deliveredJobs?: string[],
+	/**
+	 *  The persona and mode an assistant reply ran under; absent on other messages
+	 *  and in older files.
+	 */
+	setup?: ReplySetup_Deserialize | null,
 } & EntryBase_Deserialize | {
 	type: "thinking_level_change",
 } & {
 	thinkingLevel: ThinkingLevel,
-	automatic?: boolean,
 	serviceTier?: ServiceTier | null,
+	cause?: ChangeCause | null,
 } & EntryBase_Deserialize | {
 	type: "service_tier_change",
 } & {
 	serviceTier: ServiceTier,
+	cause?: ChangeCause | null,
 } & EntryBase_Deserialize | {
 	type: "model_change",
 } & {
 	provider: string,
 	modelId: string,
+	cause?: ChangeCause | null,
 } & EntryBase_Deserialize | 
 /**  The root persona's catalog name; `None` removes the persona. */
 {
 	type: "agent_change",
 } & {
 	agent?: string | null,
+	cause?: ChangeCause | null,
 } & EntryBase_Deserialize | 
 /**  The active mode and its saved selection; `None` removes the mode. */
 {
@@ -1231,6 +1261,7 @@ export type Entry_Deserialize =
 } & {
 	mode?: string | null,
 	restore?: ModeRestore_Deserialize | null,
+	cause?: ChangeCause | null,
 } & EntryBase_Deserialize | 
 /**  Usage outside the transcript (e.g. `cache_warm`); never in context. */
 {
@@ -1491,27 +1522,35 @@ export type Entry_Serialize =
 	admittedJobs?: string[],
 	/**  Jobs whose results this message delivered. */
 	deliveredJobs?: string[],
+	/**
+	 *  The persona and mode an assistant reply ran under; absent on other messages
+	 *  and in older files.
+	 */
+	setup?: ReplySetup_Serialize,
 } & EntryBase_Serialize | {
 	type: "thinking_level_change",
 } & {
 	thinkingLevel: ThinkingLevel,
-	automatic?: boolean,
 	serviceTier?: ServiceTier,
+	cause?: ChangeCause,
 } & EntryBase_Serialize | {
 	type: "service_tier_change",
 } & {
 	serviceTier: ServiceTier,
+	cause?: ChangeCause,
 } & EntryBase_Serialize | {
 	type: "model_change",
 } & {
 	provider: string,
 	modelId: string,
+	cause?: ChangeCause,
 } & EntryBase_Serialize | 
 /**  The root persona's catalog name; `None` removes the persona. */
 {
 	type: "agent_change",
 } & {
 	agent?: string,
+	cause?: ChangeCause,
 } & EntryBase_Serialize | 
 /**  The active mode and its saved selection; `None` removes the mode. */
 {
@@ -1519,6 +1558,7 @@ export type Entry_Serialize =
 } & {
 	mode?: string,
 	restore?: ModeRestore_Serialize,
+	cause?: ChangeCause,
 } & EntryBase_Serialize | 
 /**  Usage outside the transcript (e.g. `cache_warm`); never in context. */
 {
@@ -2456,12 +2496,8 @@ export type LiveSnapshot_Deserialize = {
 	usage: Usage_Deserialize,
 	/**  `usage` plus every descendant session's own recorded spend, maintenance included. */
 	treeUsage: Usage_Deserialize,
-	model: Model_Deserialize,
-	thinking: ThinkingLevel,
-	serviceTier: ServiceTier,
-	agent?: string | null,
-	mode?: string | null,
-	effectiveMode?: string | null,
+	/**  The selected setup and the one requests run with. */
+	setup: SetupSnapshot_Deserialize,
 	context?: ContextUsage | null,
 	autoPaused: boolean,
 	/**  Side requests being answered now. */
@@ -2496,12 +2532,8 @@ export type LiveSnapshot_Serialize = {
 	usage: Usage_Serialize,
 	/**  `usage` plus every descendant session's own recorded spend, maintenance included. */
 	treeUsage: Usage_Serialize,
-	model: Model_Serialize,
-	thinking: ThinkingLevel,
-	serviceTier: ServiceTier,
-	agent: string | null,
-	mode: string | null,
-	effectiveMode: string | null,
+	/**  The selected setup and the one requests run with. */
+	setup: SetupSnapshot_Serialize,
 	context: ContextUsage | null,
 	autoPaused: boolean,
 	/**  Side requests being answered now. */
@@ -3376,6 +3408,21 @@ export type ReasoningReplay =
 /**  Google `thoughtSignature` of a thought part. */
 { type: "googleThoughtSignature"; value: string };
 
+/**  The persona and mode an assistant reply ran under. */
+export type ReplySetup = ReplySetup_Serialize | ReplySetup_Deserialize;
+
+/**  The persona and mode an assistant reply ran under. */
+export type ReplySetup_Deserialize = {
+	agent?: string | null,
+	mode?: string | null,
+};
+
+/**  The persona and mode an assistant reply ran under. */
+export type ReplySetup_Serialize = {
+	agent?: string,
+	mode?: string,
+};
+
 /**  What axo knows about a request beyond the request itself. */
 export type RequestContext = RequestContext_Serialize | RequestContext_Deserialize;
 
@@ -3409,6 +3456,31 @@ export type RequestContext_Serialize = {
 	attempt: number,
 	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
 	credentialMetadata?: { [key in string]: string },
+};
+
+/**  The five values that shape one model request. */
+export type RequestSetup = RequestSetup_Serialize | RequestSetup_Deserialize;
+
+/**  The five values that shape one model request. */
+export type RequestSetup_Deserialize = {
+	/**  The root persona's name, or the child's spec name. */
+	agent?: string | null,
+	mode?: string | null,
+	model: Model_Deserialize,
+	thinking: ThinkingLevel,
+	/**  The chosen tier; the model applies it only where supported (`Model::effective_tier`). */
+	serviceTier: ServiceTier,
+};
+
+/**  The five values that shape one model request. */
+export type RequestSetup_Serialize = {
+	/**  The root persona's name, or the child's spec name. */
+	agent: string | null,
+	mode: string | null,
+	model: Model_Serialize,
+	thinking: ThinkingLevel,
+	/**  The chosen tier; the model applies it only where supported (`Model::effective_tier`). */
+	serviceTier: ServiceTier,
 };
 
 /**  How a pending mode result review ended. */
@@ -3681,12 +3753,6 @@ export type SessionDismissArgs = {
 	callId: string,
 };
 
-export type SessionEffectiveModeResult = SessionEffectiveModeResult_Serialize | SessionEffectiveModeResult_Deserialize;
-
-export type SessionEffectiveModeResult_Deserialize = ModeSpec_Deserialize | null;
-
-export type SessionEffectiveModeResult_Serialize = ModeSpec_Serialize | null;
-
 export type SessionEffectiveServiceTierResult = ServiceTier;
 
 export type SessionEntriesArgs = SessionEntriesArgs_Serialize | SessionEntriesArgs_Deserialize;
@@ -3710,7 +3776,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "mode" | "effectiveMode" | "modeResult" | "modeResultResolved" | "treeUsage" | "side";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "modeResult" | "modeResultResolved" | "treeUsage" | "side";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -3750,14 +3816,8 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 { type: "autoPaused"; value: {
 	paused: boolean,
 } } | 
-/**  The selected session mode changed. */
-{ type: "mode"; value: {
-	mode?: string | null,
-} } | 
-/**  The selected mode reached a request boundary. */
-{ type: "effectiveMode"; value: {
-	mode?: string | null,
-} } | 
+/**  The selected or effective setup changed. */
+{ type: "setup"; value: SetupSnapshot_Deserialize } | 
 /**  A mode result, optionally waiting for host review. */
 { type: "modeResult"; value: {
 	callId: string,
@@ -3818,14 +3878,8 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 { type: "autoPaused"; value: {
 	paused: boolean,
 } } | 
-/**  The selected session mode changed. */
-{ type: "mode"; value: {
-	mode: string | null,
-} } | 
-/**  The selected mode reached a request boundary. */
-{ type: "effectiveMode"; value: {
-	mode: string | null,
-} } | 
+/**  The selected or effective setup changed. */
+{ type: "setup"; value: SetupSnapshot_Serialize } | 
 /**  A mode result, optionally waiting for host review. */
 { type: "modeResult"; value: {
 	callId: string,
@@ -4193,6 +4247,12 @@ export type SessionSetThinkingArgs = {
 
 export type SessionSetThinkingResult = ThinkingLevel;
 
+export type SessionSetupResult = SessionSetupResult_Serialize | SessionSetupResult_Deserialize;
+
+export type SessionSetupResult_Deserialize = SetupSnapshot_Deserialize;
+
+export type SessionSetupResult_Serialize = SetupSnapshot_Serialize;
+
 export type SessionShakeArgs = {
 	mode: ShakeMode,
 };
@@ -4407,6 +4467,33 @@ export type Settings_Serialize = {
 	 *  User settings only.
 	 */
 	extensions: EnabledExtension_Serialize[],
+};
+
+/**
+ *  What was last picked, and what requests run with. They differ while a run has not yet
+ *  reached a request boundary since the pick, and for the moment an idle setter takes to
+ *  install its pick.
+ */
+export type SetupSnapshot = SetupSnapshot_Serialize | SetupSnapshot_Deserialize;
+
+/**
+ *  What was last picked, and what requests run with. They differ while a run has not yet
+ *  reached a request boundary since the pick, and for the moment an idle setter takes to
+ *  install its pick.
+ */
+export type SetupSnapshot_Deserialize = {
+	selected: RequestSetup_Deserialize,
+	effective: RequestSetup_Deserialize,
+};
+
+/**
+ *  What was last picked, and what requests run with. They differ while a run has not yet
+ *  reached a request boundary since the pick, and for the moment an idle setter takes to
+ *  install its pick.
+ */
+export type SetupSnapshot_Serialize = {
+	selected: RequestSetup_Serialize,
+	effective: RequestSetup_Serialize,
 };
 
 export type ShakeMode = "elide" | "images" | "thinking";
@@ -5712,7 +5799,7 @@ export interface Session {
    */
   spawnLink(signal?: AbortSignal): Promise<SessionSpawnLinkResult_Serialize>;
   /**
-   * The current root persona or the definition this child was spawned with.
+   * The selected root persona, or the definition this child was spawned with.
    */
   agent(signal?: AbortSignal): Promise<SessionAgentResult_Serialize>;
   /**
@@ -5816,9 +5903,9 @@ export interface Session {
   abort(signal?: AbortSignal): Promise<void>;
   // withheld: shutdown — lifecycle belongs to the host
   /**
-   * Switches the root persona from the next request, applying its model selector when
-   * present. Changing the system prompt and tools is cache-heavy on models without
-   * mid-conversation system-message and tool changes.
+   * Switches the root persona, applying its model selector when present: from the next
+   * request, immediately when no run is active. Changing the system prompt and tools is
+   * cache-heavy on models without mid-conversation system-message and tool changes.
    */
   setAgent(name?: SessionSetAgentArgs_Deserialize["name"], signal?: AbortSignal): Promise<void>;
   /**
@@ -5832,11 +5919,11 @@ export interface Session {
    */
   dismiss(callId: SessionDismissArgs["callId"], signal?: AbortSignal): Promise<void>;
   /**
-   * The currently selected model.
+   * The selected model.
    */
   model(signal?: AbortSignal): Promise<SessionModelResult_Serialize>;
   /**
-   * The thinking level applied to the current model.
+   * The thinking level applied to the selected model.
    */
   thinking(signal?: AbortSignal): Promise<SessionThinkingResult>;
   /**
@@ -5844,20 +5931,22 @@ export interface Session {
    */
   serviceTier(signal?: AbortSignal): Promise<SessionServiceTierResult>;
   /**
-   * The tier requests are sent with on the current model.
+   * The tier requests are sent with on the selected model.
    */
   effectiveServiceTier(signal?: AbortSignal): Promise<SessionEffectiveServiceTierResult>;
   /**
-   * Switches the model from the next request; the thinking level is clamped to it.
+   * Switches the model, clamping the thinking level to it: from the next request,
+   * immediately when no run is active.
    */
   setModel(model: SessionSetModelArgs_Deserialize["model"], signal?: AbortSignal): Promise<void>;
   /**
-   * Sets the thinking level from the next request, clamped to the model; returns the
-   * level applied.
+   * Sets the thinking level, clamped to the model, from the next request (immediately when
+   * no run is active); returns the level applied.
    */
   setThinking(level: SessionSetThinkingArgs["level"], signal?: AbortSignal): Promise<SessionSetThinkingResult>;
   /**
-   * Chooses the service tier from the next request; returns the tier the current model applies.
+   * Chooses the service tier from the next request (immediately when no run is active);
+   * returns the tier the selected model applies.
    */
   setServiceTier(tier: SessionSetServiceTierArgs["tier"], signal?: AbortSignal): Promise<SessionSetServiceTierResult>;
   /**
@@ -5988,7 +6077,8 @@ export interface Session {
    */
   navigate(target: SessionNavigateArgs_Deserialize["target"], options: SessionNavigateArgs_Deserialize["options"], signal?: AbortSignal): Promise<void>;
   /**
-   * Selects a root-session mode; instructions and limits take effect at the next request boundary.
+   * Selects a root-session mode; its instructions, limits and model apply from the next request,
+   * immediately when no run is active.
    */
   setMode(name?: SessionSetModeArgs_Deserialize["name"], signal?: AbortSignal): Promise<void>;
   /**
@@ -5996,9 +6086,9 @@ export interface Session {
    */
   mode(signal?: AbortSignal): Promise<SessionModeResult_Serialize>;
   /**
-   * The mode applied at the latest request boundary, not a pending selection.
+   * The selected setup and the one requests run with.
    */
-  effectiveMode(signal?: AbortSignal): Promise<SessionEffectiveModeResult_Serialize>;
+  setup(signal?: AbortSignal): Promise<SessionSetupResult_Serialize>;
   /**
    * Accepts a review, optionally replacing its value and continuation.
    * Invalid replacements leave the review pending.

@@ -6,13 +6,12 @@ use crate::common;
 use std::sync::Arc;
 
 use axo::{
-    Entry, KeywordSpec, PromptPart, PromptRequest, PromptResult, SeqEntry, Session, SessionEvent,
-    SubmissionKind,
+    Entry, PromptPart, PromptRequest, PromptResult, SeqEntry, Session, SessionEvent, SubmissionKind,
 };
 use axo_agent::{AgentEvent, AgentMessage, CancelReason, RunOutcome};
 use axo_ai::testing::reply_text;
 use axo_ai::{AssistantBlock, AssistantEvent, Message, ScriptedTurn};
-use common::{WriteGate, options, within};
+use common::{options, within};
 use serde_json::json;
 use tokio::task::JoinHandle;
 
@@ -89,33 +88,20 @@ async fn attach_mid_run_returns_missed_entries_live_state_and_next_entry() {
     );
 }
 
+/// Attaching right after a follow-up's submission is written sees it queued, or receives the
+/// `QueueChanged` that queues it; it is never lost in between.
 #[tokio::test]
-async fn attach_between_submission_and_enqueue_observes_queue_change() {
+async fn attach_after_a_follow_up_submission_sees_it_queued_or_the_queue_change() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = WriteGate::new(
-        |entry| matches!(entry, Entry::ModelChange { model_id, .. } if model_id == "second"),
-    );
-    let common::Host { axo, .. } = common::gated_host(
-        dir.path(),
-        json!([{"id":"m"},{"id":"second"}]),
-        &gate,
-        vec![ScriptedTurn::HangUntilCancel],
-    )
-    .await;
-    let mut opts = options(dir.path());
-    opts.host.definitions.keywords.push(KeywordSpec {
-        name: "switch".into(),
-        model: Some("test/second".into()),
-        ..Default::default()
-    });
-    let session = Arc::new(axo.create_session(opts).await.unwrap());
+    let common::Host { axo, .. } =
+        common::host(dir.path(), vec![ScriptedTurn::HangUntilCancel]).await;
+    let session = Arc::new(axo.create_session(options(dir.path())).await.unwrap());
     let run = start_hanging_prompt(&session).await;
     let mut probe = session.attach(None).await.events;
     let follow_up = tokio::spawn({
         let session = session.clone();
         async move { session.follow_up("switch").await }
     });
-    within(gate.entered.notified()).await;
     let (seq, id) = within(async {
         loop {
             if let SessionEvent::Entry(seq) = &*probe.recv().await.unwrap()
@@ -131,17 +117,16 @@ async fn attach_between_submission_and_enqueue_observes_queue_change() {
     })
     .await;
     let mut attach = within(session.attach(Some(seq))).await;
-    assert!(attach.live.queued.is_empty());
     assert!(attach.missed.is_empty());
-
-    gate.release.notify_one();
-    within(async {
-        while !matches!(
-            &*attach.events.recv().await.unwrap(),
-            SessionEvent::QueueChanged
-        ) {}
-    })
-    .await;
+    if attach.live.queued.is_empty() {
+        within(async {
+            while !matches!(
+                &*attach.events.recv().await.unwrap(),
+                SessionEvent::QueueChanged
+            ) {}
+        })
+        .await;
+    }
     let snapshot = within(session.attach(Some(seq))).await;
     assert!(matches!(snapshot.live.queued.as_slice(), [item] if item.submission_id == id));
     within(follow_up).await.unwrap().unwrap();

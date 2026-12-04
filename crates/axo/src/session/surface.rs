@@ -28,12 +28,7 @@ impl SessionHooks {
             .unwrap_or_else(PoisonError::into_inner)
             .deferred
             .clone();
-        if let Some(tool) = &self
-            .mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .yield_tool
-        {
+        if let Some(tool) = &self.setup().yield_tool {
             tools.retain(|entry| entry.name() != YIELD);
             tools.push(tool.clone());
         }
@@ -103,14 +98,7 @@ impl SessionHooks {
         if !mode_permits(mode.as_deref(), name) {
             return false;
         }
-        if name == YIELD
-            && self
-                .mode
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .yield_tool
-                .is_some()
-        {
+        if name == YIELD && self.setup().yield_tool.is_some() {
             return true;
         }
         let shape = self
@@ -152,67 +140,23 @@ impl SessionHooks {
             .collect();
     }
 
-    pub(super) async fn advance(&self) {
-        let _order = self.selection_order.lock().await;
-        let (mode_changed, selected) = {
-            let mut mode = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
-            let same = match (&mode.selected, &mode.effective) {
-                (Some(selected), Some(effective)) => Arc::ptr_eq(selected, effective),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                mode.effective = mode.selected.clone();
-                mode.yield_tool =
-                    super::modes::ModeYield::for_mode(mode.effective.as_ref(), self.this.clone());
-                let _ = self
-                    .events
-                    .send(Arc::new(super::SessionEvent::EffectiveMode {
-                        mode: mode.effective.as_ref().map(|spec| spec.name.clone()),
-                    }));
-            }
-            (!same, mode.selected.is_some())
-        };
-        if mode_changed {
-            self.rescope();
-        }
-        let reserve =
-            self.child.is_none() && (selected || !self.definitions.get().modes.is_empty());
-        let restaged = {
-            let mut base = self
-                .shape_base
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if base.tool_base.reserve_mode_tools == reserve {
-                false
-            } else {
-                Arc::make_mut(&mut base.tool_base).reserve_mode_tools = reserve;
-                true
-            }
-        };
-        if restaged {
-            self.restage();
-            self.prompt.rebuild();
-        }
+    /// Promotes the deferred tools the model requested that this model can add mid-run;
+    /// returns whether any was promoted.
+    pub(super) fn promote_requested(&self) -> bool {
         let requested = self.tools.deferred.take_requested();
-        let support = self.model().tool_support();
+        let support = self.effective_model().tool_support();
         let catalog = self.catalog();
-        let changed = {
-            let mut promoted = self.promoted.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = promoted.len();
-            for name in requested {
-                if promotable(&name, support)
-                    && !promoted.contains(&name)
-                    && catalog.iter().any(|tool| tool.name() == name)
-                {
-                    promoted.push(name);
-                }
+        let mut promoted = self.promoted.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = promoted.len();
+        for name in requested {
+            if promotable(&name, support)
+                && !promoted.contains(&name)
+                && catalog.iter().any(|tool| tool.name() == name)
+            {
+                promoted.push(name);
             }
-            promoted.len() != before
-        };
-        if changed || (mode_changed && !restaged) {
-            self.install_tools();
         }
+        promoted.len() != before
     }
 
     pub(super) async fn announce(&self) -> Result<bool, Error> {

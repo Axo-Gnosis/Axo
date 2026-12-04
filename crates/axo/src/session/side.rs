@@ -288,7 +288,7 @@ impl SessionHooks {
             .map(jsonschema::validator_for)
             .transpose()
             .map_err(|error| Error::InvalidInput(format!("Invalid output schema: {error}")))?;
-        let live = self.selection();
+        let live = self.effective_selection();
         let (model, thinking, tier, same) = match &request.model {
             None => (live.model, live.thinking, live.tier, true),
             Some(selector) => {

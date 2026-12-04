@@ -106,8 +106,12 @@ struct Recorder {
     wait_finish: bool,
     hook_failure: bool,
     prepare_failure: bool,
+    /// `prepare_turn` fails.
+    turn_failure: bool,
     replace_final: bool,
     switch_model: bool,
+    /// `prepare_turn` selects `prepared-model` before every continuing request.
+    select_in_prepare: bool,
     agent: OnceLock<Weak<Agent>>,
     entered: Notify,
     stream_started: Notify,
@@ -198,6 +202,28 @@ impl LoopHooks for Recorder {
 
     fn should_skip_tools(&self, response: &AssistantMessage, _model: &Model) -> bool {
         self.skip_tools && response.tool_calls().next().is_some()
+    }
+
+    async fn prepare_turn(
+        &self,
+        last: Option<TurnContext<'_>>,
+        input: &[QueuedMessage],
+        _cancel: &CancellationToken,
+    ) -> Result<Vec<AgentMessage>, HookError> {
+        self.push(format!("prepare_turn:{}", input.len()));
+        if self.select_in_prepare && last.is_some() {
+            let mut next = scripted_model();
+            next.id = "prepared-model".into();
+            self.agent.get().unwrap().upgrade().unwrap().set_selection(
+                Some(next),
+                ThinkingLevel::Off,
+                ServiceTier::Standard,
+            );
+        }
+        if self.turn_failure {
+            return Err(HookError("turn failed".into()));
+        }
+        Ok(Vec::new())
     }
 
     async fn prepare_request(
@@ -694,8 +720,10 @@ fn setup(
         wait_finish: false,
         hook_failure: false,
         prepare_failure: false,
+        turn_failure: false,
         replace_final: false,
         switch_model: false,
+        select_in_prepare: false,
         agent: OnceLock::new(),
         entered: Notify::new(),
         stream_started: Notify::new(),
@@ -1649,6 +1677,19 @@ async fn preparation_failure_does_not_manufacture_a_turn() {
 }
 
 #[tokio::test]
+async fn a_failed_prepare_turn_still_appends_its_input() {
+    let h = setup(vec![text("never")], Vec::new(), |rec| {
+        rec.turn_failure = true
+    });
+    assert_eq!(
+        h.prompt("go").await,
+        RunOutcome::Failed("turn failed".into())
+    );
+    assert!(h.api.requests().is_empty());
+    assert!(h.rec.names().contains(&"end:user:go".to_owned()));
+}
+
+#[tokio::test]
 async fn final_context_replacement_is_public_without_duplicate_messages() {
     let h = setup(vec![text("done")], Vec::new(), |rec| {
         rec.replace_final = true
@@ -1685,6 +1726,46 @@ async fn response_classification_uses_request_model_after_live_switch() {
         *h.rec.finished_models.lock().unwrap(),
         labels(&["scripted-model"])
     );
+}
+
+#[tokio::test]
+async fn prepare_turn_precedes_every_request_and_its_selection_is_used() {
+    let probe = Arc::new(Probe::default());
+    let h = setup(
+        vec![turn(&[("c1", "sleep", json!({}))]), text("done")],
+        vec![probe_tool("sleep", ExecutionMode::Parallel, &probe)],
+        |rec| rec.select_in_prepare = true,
+    );
+    assert_eq!(h.prompt("go").await, RunOutcome::Done);
+
+    let names = h.rec.names();
+    let turn_events: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            matches!(
+                *name,
+                "AgentStart" | "TurnStart" | "TurnEnd" | "end:user:go"
+            ) || name.starts_with("prepare_turn:")
+        })
+        .collect();
+    assert_eq!(
+        turn_events,
+        [
+            "AgentStart",
+            "prepare_turn:1",
+            "TurnStart",
+            "end:user:go",
+            "TurnEnd",
+            "prepare_turn:0",
+            "TurnStart",
+            "TurnEnd",
+        ],
+        "{names:?}"
+    );
+    let requests = h.api.requests();
+    assert_eq!(requests[0].model.id, "scripted-model");
+    assert_eq!(requests[1].model.id, "prepared-model");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

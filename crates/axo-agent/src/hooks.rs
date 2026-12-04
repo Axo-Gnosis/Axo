@@ -1,7 +1,7 @@
 //! The loop driver's lifecycle contract and the host's ordered tool-policy hooks.
 //! Every method has a no-op default.
 //!
-//! Failure contract: request preparation and turn finishing can fail the run.
+//! Failure contract: turn and request preparation and turn finishing can fail the run.
 //! A failing `before_tool_call` blocks the call; a failing `after_tool_call` is logged
 //! and the executed result is kept. Other hooks are infallible.
 
@@ -40,7 +40,7 @@ pub struct TurnFinish {
     pub messages: Option<Vec<AgentMessage>>,
 }
 
-/// A completed turn (pi `AgentTurnContext`, also `PrepareNextTurnContext`).
+/// A completed turn (pi `AgentTurnContext`).
 pub struct TurnContext<'a> {
     /// The assistant message that completed the turn.
     pub message: &'a AssistantMessage,
@@ -139,7 +139,9 @@ pub trait LoopHooks: Send + Sync {
     }
 
     /// Before every provider request, including the first; pending messages are already
-    /// appended. Returns replacement messages, or `None` to keep the transcript.
+    /// appended and the request's tools and selection are already sampled, so change the
+    /// selection in [`prepare_turn`](Self::prepare_turn) instead. Returns replacement
+    /// messages, or `None` to keep the transcript.
     async fn prepare_request(
         &self,
         _context: &AgentContext,
@@ -154,14 +156,19 @@ pub trait LoopHooks: Send + Sync {
         RequestCache::default()
     }
 
-    /// After `TurnEnd` when continuing. Returned messages are appended with normal
-    /// lifecycle events before the next request.
-    async fn prepare_next_turn(
+    /// Before every provider request, including a run's first; after `TurnEnd` when
+    /// continuing (`last`). `input` is what the loop appends next. Returned messages are
+    /// appended before `input` with normal lifecycle events. Tools and the selection are
+    /// sampled right after this returns, so what it installs is what the request uses.
+    /// `TurnStart` follows; `input` is appended even when this returns an error, and the
+    /// run then ends without a request.
+    async fn prepare_turn(
         &self,
-        _turn: TurnContext<'_>,
+        _last: Option<TurnContext<'_>>,
+        _input: &[QueuedMessage],
         _cancel: &CancellationToken,
-    ) -> Vec<AgentMessage> {
-        Vec::new()
+    ) -> Result<Vec<AgentMessage>, HookError> {
+        Ok(Vec::new())
     }
 
     /// After the persisted assistant and results, before `TurnEnd`.

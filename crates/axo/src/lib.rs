@@ -65,16 +65,17 @@ pub use session::{
     AcceptResultOptions, Activity, Attach, ChildHandle, ContextFilesInspection, ContextUsage, Fork,
     HostDelivery, HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind,
     NavigateOptions, PendingNestedCall, PendingResult, PromptInspection, PromptRequest,
-    PromptResult, QueuedInput, RecoveryPolicy, Registrations, ResultResolution, Session,
-    SessionEvent, SessionEventKind, SessionOptions, SessionToolInfo, ShakeMode, SideRequest,
-    SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
-    SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest, ToolPolicy, ToolScope,
+    PromptResult, QueuedInput, RecoveryPolicy, Registrations, RequestSetup, ResultResolution,
+    Session, SessionEvent, SessionEventKind, SessionOptions, SessionToolInfo, SetupSnapshot,
+    ShakeMode, SideRequest, SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook,
+    SpawnOrigin, SpawnRequest, SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest, ToolPolicy,
+    ToolScope,
 };
 pub use store::{
-    CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION, Header,
-    JsonlStore, ModeRestore, NameSource, ProjectedSource, Projection, RosterEntry, RunOutcome,
-    SeqEntry, SessionInfo, SessionStore, SessionWriter, SpawnLink, SubmissionKind, SubmittedCustom,
-    TIMESTAMP_FORMAT, TeamLink, TeamRef, project,
+    ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,
+    Header, JsonlStore, ModeRestore, NameSource, ProjectedSource, Projection, ReplySetup,
+    RosterEntry, RunOutcome, SeqEntry, SessionInfo, SessionStore, SessionWriter, SpawnLink,
+    SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink, TeamRef, project,
 };
 pub use tools::{
     Answer, AnswerValue, ArtifactSlot, AskBlock, BashRequest, ChoiceQuestion, CommandRequest,

@@ -8,7 +8,7 @@ use axo_ai::{Message, ServiceTier, ThinkingLevel, UserBlock};
 use axo_macros::expose;
 use serde_json::{Value, json};
 
-use super::entry::ModeRestore;
+use super::entry::{ChangeCause, ModeRestore};
 use super::{ContextReplacement, Entry, EntryId, SeqEntry};
 
 // pi `messages.ts:11-24`; baked into the summary message's content because
@@ -124,15 +124,15 @@ impl Projection {
             }
             Entry::ThinkingLevelChange {
                 thinking_level,
-                automatic,
                 service_tier,
+                cause,
                 ..
             } => {
                 self.thinking = Some(*thinking_level);
                 if let Some(tier) = service_tier {
                     self.tier = Some(*tier);
                 }
-                if !automatic {
+                if !matches!(cause, Some(ChangeCause::Registry)) {
                     self.mode_restore = None;
                 }
             }

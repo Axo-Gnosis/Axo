@@ -18,6 +18,7 @@ pub(crate) mod registrations;
 mod resume;
 mod run;
 pub(crate) mod selection;
+mod setup;
 pub(crate) mod side;
 pub(crate) mod spawn;
 mod start;
@@ -58,6 +59,8 @@ use self::prompt::{SessionPrompt, ShapeBase};
 pub(crate) use self::registrations::Layers;
 use self::run::{LiveRun, RunRequest, run_to_settle};
 use self::selection::Selection;
+use self::setup::SetupState;
+pub use self::setup::{RequestSetup, SetupSnapshot};
 pub use self::side::{LiveSide, SideRequest, SideResult, SideUpdate};
 pub use self::spawn::{
     ChildHandle, InlineSpec, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
@@ -194,8 +197,6 @@ struct SessionHooks {
     journal: Journal,
     /// The open run's live state; `persist` updates it without awaiting.
     live: Mutex<LiveRun>,
-    /// The live model, thinking level and chosen service tier.
-    selection: watch::Sender<Selection>,
     /// Who owns the session; `shutdown` waits on it going idle.
     activity: ActivityState,
     /// Side requests being answered; changed and announced under the watch write lock, so
@@ -223,8 +224,8 @@ struct SessionHooks {
     definitions: Arc<LiveDefinitions>,
     shape_base: Mutex<ShapeBase>,
     promoted: Mutex<Vec<String>>,
-    mode: Mutex<modes::ModeState>,
-    agent_spec: Mutex<Option<AgentSpec>>,
+    /// The selected and effective request setup.
+    setup: Mutex<SetupState>,
     scope: Arc<ScopeCell>,
     /// Holds queued input and finished job results until the user's next input or
     /// `resume_wakes`. A Stop latches when pressed; a run that fails latches when it settles.
@@ -367,11 +368,11 @@ impl SessionHooks {
     }
 
     fn context_usage(&self) -> Option<ContextUsage> {
-        self.context_usage_for(&self.journal.view().projection)
+        self.context_usage_for(&self.effective_model(), &self.journal.view().projection)
     }
 
-    fn context_usage_for(&self, projection: &Projection) -> Option<ContextUsage> {
-        let limits = Limits::resolve(&self.model(), &self.maintenance.settings).ok()?;
+    fn context_usage_for(&self, model: &Model, projection: &Projection) -> Option<ContextUsage> {
+        let limits = Limits::resolve(model, &self.maintenance.settings).ok()?;
         Some(ContextUsage {
             tokens: compaction::estimate(projection),
             window: limits.window,
@@ -381,8 +382,9 @@ impl SessionHooks {
     }
 
     fn emit_context(&self) {
+        let model = self.effective_model();
         self.journal.read(|view| {
-            if let Some(usage) = self.context_usage_for(&view.projection) {
+            if let Some(usage) = self.context_usage_for(&model, &view.projection) {
                 let _ = self.events.send(Arc::new(SessionEvent::Context(usage)));
             }
         });
@@ -494,14 +496,10 @@ impl Session {
         self.hooks.child.as_ref().map(|child| &child.link)
     }
 
-    /// The current root persona or the definition this child was spawned with.
+    /// The selected root persona, or the definition this child was spawned with.
     #[ext]
     pub fn agent(&self) -> Option<AgentSpec> {
-        self.hooks
-            .agent_spec
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.hooks.selected_agent()
     }
 
     /// The effective configuration for this session.
@@ -809,8 +807,8 @@ impl Session {
             Command::Shake { mode } => self.shake(mode).await,
             Command::Model { model } => {
                 let choice = self.hooks.resolve_model(&model)?;
-                let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
-                detached(async move { hooks.select_choice(&agent, choice).await }).await
+                let hooks = self.hooks.clone();
+                detached(async move { hooks.select_choice(choice, None).await }).await
             }
             Command::Thinking { level } => self.set_thinking(level).await.map(drop),
             Command::Tier { tier } => self.set_service_tier(tier).await.map(drop),
@@ -881,9 +879,9 @@ impl Session {
         self.hooks.tools.runner.jobs.shutdown().await;
     }
 
-    /// Switches the root persona from the next request, applying its model selector when
-    /// present. Changing the system prompt and tools is cache-heavy on models without
-    /// mid-conversation system-message and tool changes.
+    /// Switches the root persona, applying its model selector when present: from the next
+    /// request, immediately when no run is active. Changing the system prompt and tools is
+    /// cache-heavy on models without mid-conversation system-message and tool changes.
     #[ext]
     pub async fn set_agent(&self, name: Option<&str>) -> Result<(), Error> {
         self.reject_child()?;
@@ -906,7 +904,7 @@ impl Session {
                 Ok(spec)
             })
             .transpose()?;
-        let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
+        let hooks = self.hooks.clone();
         detached(async move {
             let _order = hooks.selection_order.lock().await;
             let choice = spec
@@ -914,50 +912,31 @@ impl Session {
                 .and_then(|spec| spec.model.as_deref())
                 .map(|selector| hooks.resolve_model(selector))
                 .transpose()?;
+            let name = spec.as_ref().map(|spec| spec.name.clone());
             let mut entries = vec![Entry::AgentChange {
                 base: journal::base(),
-                agent: spec.as_ref().map(|spec| spec.name.clone()),
+                agent: name.clone(),
+                cause: None,
             }];
-            let selection = choice.map(|choice| {
+            let target = choice.map(|choice| {
                 let current = hooks.selection();
                 let model = choice.model.unwrap_or_else(|| current.model.clone());
                 let target = hooks.target_selection(&current, model, choice.thinking, choice.tier);
-                entries.extend(target.entries_from(&current, true));
+                let cause = store::ChangeCause::Agent {
+                    name: name.clone().unwrap_or_default(),
+                };
+                let asked = (choice.thinking.is_some(), choice.tier.is_some());
+                entries.extend(target.entries_from(&current, true, Some(&cause), asked));
                 target
             });
             hooks.append(entries).await?;
-            if let Some(target) = selection {
-                let definition = hooks.registry_definition(&target.model);
-                hooks.apply_selection(
-                    &agent,
-                    Some((target.model, definition)),
-                    target.thinking,
-                    target.tier,
-                );
-            }
-            let (new_shape, nested) = hooks.reshape(spec.clone()).await;
-            *hooks
-                .prompt
-                .shape
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = new_shape;
-            hooks
-                .tools
-                .context
-                .reset(nested.root, nested.names, &nested.startup, &nested.seen);
-            hooks
-                .tools
-                .context
-                .restore(&hooks.journal.view().projection.messages);
-            hooks.install_tools();
-            *hooks
-                .agent_spec
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = spec;
-            hooks.prompt.rebuild();
-            hooks.emit_context();
-            hooks.rescope();
-            Ok(())
+            let changed = hooks.select(|setup| {
+                setup.agent = spec;
+                if let Some(target) = target {
+                    setup.selection = target;
+                }
+            });
+            hooks.latch_or_publish(changed).await
         })
         .await
     }

@@ -57,7 +57,6 @@ pub(super) async fn run_to_settle(
     hooks: Arc<SessionHooks>,
     request: RunRequest,
 ) -> Result<RunOutcome, Error> {
-    hooks.advance().await;
     // ponytail: a waiting child holds its slot while its own children queue; nested trees at maxConcurrent can deadlock — release the slot while in wait if maxDepth > 1 becomes common.
     // ponytail: only a team's first runs reserve slots together; later member runs queue one by one
     let _slot = if let Some(child) = &hooks.child {
@@ -282,6 +281,10 @@ impl SessionHooks {
         if closed.is_err() {
             self.set_auto_paused(true);
         }
+        // A change made during the run's last request becomes effective now.
+        if let Err(error) = self.latch().await {
+            warn!(%error, "setup latch after the run failed");
+        }
         self.release_or_deliver();
         closed?;
         result.map_err(Error::Agent)
@@ -328,9 +331,6 @@ impl LoopHooks for SessionHooks {
         if let Some(child) = &self.child {
             child.budget.request();
         }
-        self.follow_registry()
-            .await
-            .map_err(|error| HookError(error.to_string()))?;
         let compacted = self
             .automatic(CompactionReason::Threshold, cancel)
             .await
@@ -354,7 +354,7 @@ impl LoopHooks for SessionHooks {
         let result: Result<TurnFinish, Error> = async {
             let response = turn.message;
             self.check_live(cancel)?;
-            let model = self.model();
+            let model = self.effective_model();
             if !recovery::served_by(response, &model) {
                 let state = {
                     let view = self.journal.view();
@@ -470,14 +470,23 @@ impl LoopHooks for SessionHooks {
         Ok(result)
     }
 
-    async fn prepare_next_turn(
+    /// Applies delivered keywords, latches the selected setup, and returns pending system
+    /// diffs (on a run's first request, after refreshing the prompt to today's date).
+    async fn prepare_turn(
         &self,
-        turn: TurnContext<'_>,
+        last: Option<TurnContext<'_>>,
+        input: &[QueuedMessage],
         _cancel: &CancellationToken,
-    ) -> Vec<AgentMessage> {
-        self.advance().await;
+    ) -> Result<Vec<AgentMessage>, HookError> {
+        let hook_error = |error: Error| HookError(error.to_string());
+        self.apply_keywords(input).await.map_err(hook_error)?;
+        self.latch().await.map_err(hook_error)?;
+        if last.is_none() {
+            self.refresh_prompt(self.prompt.note());
+        }
         let mut messages = self.take_system();
-        if let Some(child) = &self.child
+        if let Some(turn) = &last
+            && let Some(child) = &self.child
             && child.budget.requests() == child.budget.limit
             && turn.message.tool_calls().next().is_some()
         {
@@ -499,11 +508,12 @@ impl LoopHooks for SessionHooks {
                 timestamp: axo_ai::now_ms(),
             }));
         }
-        if self
-            .child
-            .as_ref()
-            .and_then(|child| child.output.as_ref())
-            .is_some_and(|output| output.take_nudge())
+        if last.is_some()
+            && self
+                .child
+                .as_ref()
+                .and_then(|child| child.output.as_ref())
+                .is_some_and(|output| output.take_nudge())
         {
             messages.push(AgentMessage::Custom(axo_agent::CustomMessage {
                 custom_type: YIELD_NUDGE.into(),
@@ -515,7 +525,7 @@ impl LoopHooks for SessionHooks {
                 timestamp: axo_ai::now_ms(),
             }));
         }
-        messages
+        Ok(messages)
     }
 
     /// Finished job results, mail and quiet host messages reach each steering drain
@@ -643,6 +653,8 @@ impl Persist for SessionHooks {
                     submission_id: receipts.submission_id.take(),
                     admitted_jobs: std::mem::take(&mut receipts.admitted_jobs),
                     delivered_jobs: std::mem::take(&mut receipts.delivered_jobs),
+                    setup: matches!(message, AgentMessage::Llm(Message::Assistant(_)))
+                        .then(|| self.reply_setup()),
                 });
                 let appended = self.append(batch).await;
                 jobs.settle(receipts, appended.is_ok()).await;

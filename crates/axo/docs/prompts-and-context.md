@@ -287,7 +287,7 @@ Mode tools stay reserved for a root that has loaded mode definitions or a select
 
 ### Mode notices and call-time limits
 
-`Session::mode()` returns the selected mode; `Session::effective_mode()`, `LiveSnapshot::effective_mode`, and `SessionEvent::EffectiveMode` expose the boundary-effective mode. Selection alone does not start a run or change an in-flight tool batch's policies. At the next boundary it becomes effective for `ToolScope::mode` and model `spawn` through `SpawnContext::mode`. Host spawns apply the selected mode immediately.
+`Session::mode()` returns the selected mode; `Session::setup()`, `LiveSnapshot::setup`, and `SessionEvent::Setup` also expose the boundary-effective mode (see [Request setup for hosts](extending.md#request-setup-for-hosts)). Selection alone does not start a run or change an in-flight tool batch's policies. At the next boundary, or at once when no run is active, it becomes effective for `ToolScope::mode` and model `spawn` through `SpawnContext::mode`. Host spawns apply the selected mode immediately.
 
 Instructions enter context as a persisted `Entry::CustomMessage` of reserved type `mode_notice`, with `display: false` and `details: {"mode": "<name>"}` (null on exit), not as a replacement system section. Before each request, reconciliation compares the effective name with the most recent projected mode notice's name. It does not compare bodies or hashes. If compaction removes the notice, the next request reannounces an active mode; if the latest notice still names the effective mode, no duplicate is appended.
 
@@ -321,7 +321,7 @@ See [Root modes](sessions-and-compaction.md#root-modes) for branch/reopen behavi
 
 ## Keyword definitions
 
-A keyword fires when its name appears as a standalone prose word in text the user typed to a root session. Its body joins that user message the way a `/skill` expansion does, and its optional `model` is applied exactly as if the user had run `/model <selector>`.
+A keyword fires when its name appears as a standalone prose word in text the user typed to a root session. Its body joins that user message the way a `/skill` expansion does, and its optional `model` is applied as if the user had run `/model <selector>` when that message reaches the model.
 
 Hosts supply directories through `ConfigLayer::keyword_roots` and programmatic `KeywordSpec` values through `Definitions::keywords`; no `.agents/` keyword directory is discovered implicitly. Trusted project roots precede user roots, each in supplied order. Project roots require `ProjectAccess::Trust`; at `Read` they are ignored with a warning, and at `Ignore` or with `project.files.config: false` the project layer is not requested.
 
@@ -383,7 +383,7 @@ The blocks belong to the user message itself rather than a separate message, so 
 
 ### Keyword models
 
-The first matched keyword in text order that declares a `model` decides the selection; later keywords' models are ignored, though their bodies still join the message. The selector is resolved with `Settings::resolve_model` right after matching, before input preparation or any write (for `prompt_with`, after the duplicate `request_id` and `Error::Busy` checks): a resolution error (`Error::UnknownModelRole`, `Error::InvalidModelSelector`, `Error::ModelNotFound`, …) returns from the submitting call, as with `/model`, and nothing is saved, neither `Content` files nor journal entries. The resolved choice is then applied by the same path as `Session::run_command(Command::Model …)`, after the submission entry is journaled and before the prompt's run starts or the steer or follow-up is queued, so the model request for that message already uses it. A suffix-only selector changes only the thinking level, service tier, or both.
+The first matched keyword in text order that declares a `model` decides the selection; later keywords' models are ignored, though their bodies still join the message. The selector is resolved with `Settings::resolve_model` right after matching, before input preparation or any write (for `prompt_with`, after the duplicate `request_id` and `Error::Busy` checks): a resolution error (`Error::UnknownModelRole`, `Error::InvalidModelSelector`, `Error::ModelNotFound`, …) returns from the submitting call, as with `/model`, and nothing is saved, neither `Content` files nor journal entries. The model is applied when the message is delivered: at the request that carries it, by the same path as `Session::run_command(Command::Model …)`, journaled with `cause: Keyword { name, submission_id }`. Requests a run makes before a queued steer or follow-up arrives keep the earlier model. A selector that no longer resolves at delivery is logged and skipped. A suffix-only selector changes only the thinking level, service tier, or both.
 
 The change is persistent: like `/model`, it journals `Entry::ModelChange` for a model selection. For suffixes alone, it journals `Entry::ThinkingLevelChange` when the thinking level changes (including any accompanying tier change), or `Entry::ServiceTierChange` when only the tier changes. The selection stays in effect for later messages and inside a mode behaves exactly as `/model` would there. Recovery never reapplies a journaled selection.
 

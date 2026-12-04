@@ -413,8 +413,8 @@ async fn registry_clamp_preserves_mode_restore() {
     assert_eq!(session.model().id, "planner");
     assert_eq!(session.thinking(), ThinkingLevel::Off);
     let lines = journal(&session);
-    let clamp = common::only(&lines, "automatic clamp", |line| {
-        line["type"] == "thinking_level_change" && line["automatic"] == true
+    let clamp = common::only(&lines, "registry clamp", |line| {
+        line["type"] == "thinking_level_change" && line["cause"]["type"] == "registry"
     });
     assert_eq!(lines[clamp]["thinkingLevel"], "off");
     assert_eq!(
@@ -497,19 +497,35 @@ async fn mode_follows_navigation_and_survives_reopening() {
         })
         .expect("assistant conversation leaf");
     let entered_id = EntryId(conversation_leaf.entry.id().unwrap().to_owned());
-    assert_eq!(entered.live.mode.as_deref(), Some("plan"));
+    assert_eq!(entered.live.setup.selected.mode.as_deref(), Some("plan"));
     assert_eq!(session.mode().unwrap().name, "plan");
     within(session.navigate(Some(before), Default::default()))
         .await
         .unwrap();
     assert!(session.mode().is_none());
-    assert!(session.attach(None).await.live.mode.is_none());
+    assert!(
+        session
+            .attach(None)
+            .await
+            .live
+            .setup
+            .selected
+            .mode
+            .is_none()
+    );
     within(session.navigate(Some(entered_id), Default::default()))
         .await
         .unwrap();
     assert_eq!(session.mode().unwrap().name, "plan");
     assert_eq!(
-        session.attach(None).await.live.mode.as_deref(),
+        session
+            .attach(None)
+            .await
+            .live
+            .setup
+            .selected
+            .mode
+            .as_deref(),
         Some("plan")
     );
     let path = session.path().to_path_buf();
@@ -522,7 +538,14 @@ async fn mode_follows_navigation_and_survives_reopening() {
         .unwrap();
     assert_eq!(reopened.mode().unwrap().name, "plan");
     assert_eq!(
-        reopened.attach(None).await.live.mode.as_deref(),
+        reopened
+            .attach(None)
+            .await
+            .live
+            .setup
+            .selected
+            .mode
+            .as_deref(),
         Some("plan")
     );
     reopened.shutdown().await;
@@ -1026,7 +1049,7 @@ async fn pending_review_survives_reopening_and_records_its_outcome() {
             next_mode_result(&mut attached.events).await;
             attached = reopened.attach(None).await;
         }
-        assert_eq!(attached.live.mode.as_deref(), Some("plan"));
+        assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
         assert_eq!(attached.live.pending_results.len(), 1);
         assert_eq!(attached.live.pending_results[0].call_id, "final");
         assert_eq!(
@@ -1108,7 +1131,7 @@ async fn reviewed_result_can_be_revised_then_accepted_with_a_continuation() {
         )
     );
     let attached = session.attach(None).await;
-    assert_eq!(attached.live.mode.as_deref(), Some("plan"));
+    assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
     assert_eq!(attached.live.pending_results.len(), 1);
     let pending = &attached.live.pending_results[0];
     assert_eq!(pending.call_id, "draft");
@@ -1616,7 +1639,7 @@ async fn deferred_enter_mode_advertises_only_model_invocable_modes_and_announces
     assert_eq!(schema["properties"]["mode"]["enum"], json!(["plan"]));
     common::tool_text(&attached.missed, "enter-plan");
     assert_eq!(session.mode().unwrap().name, "plan");
-    assert_eq!(attached.live.mode.as_deref(), Some("plan"));
+    assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
     let requests = host.api.requests();
     assert_eq!(requests.len(), 3);
     assert!(

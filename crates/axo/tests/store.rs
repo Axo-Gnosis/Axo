@@ -31,6 +31,7 @@ fn user_entry(id: &str, parent: Option<&str>, text: &str) -> Entry {
         submission_id: None,
         admitted_jobs: Vec::new(),
         delivered_jobs: Vec::new(),
+        setup: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn assistant_entry(id: &str, parent: &str, text: &str) -> Entry {
         submission_id: None,
         admitted_jobs: Vec::new(),
         delivered_jobs: Vec::new(),
+        setup: None,
     }
 }
 
@@ -94,8 +96,8 @@ fn branched_tree() -> Vec<SeqEntry> {
         Entry::ThinkingLevelChange {
             base: base("think", Some("aA")),
             thinking_level: ThinkingLevel::High,
-            automatic: false,
             service_tier: None,
+            cause: None,
         },
         user_entry("uX", Some("think"), "omitted question"),
         assistant_entry("aX", "uX", "kept answer"),

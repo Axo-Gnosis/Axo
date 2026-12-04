@@ -284,6 +284,43 @@ pub struct ModeRestore {
     pub service_tier: ServiceTier,
 }
 
+/// Why a setup change was journaled. Absent means an explicit choice through the API or a
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChangeCause {
+    /// The model selector of persona `name`.
+    Agent { name: String },
+    /// Entering mode `name` applied its model selector.
+    ModeEntered { name: String },
+    /// Leaving mode `name` restored the selection saved on entry.
+    ModeExited { name: String },
+    /// Keyword `name` on submission `submission_id` named a model.
+    Keyword { name: String, submission_id: String },
+    /// Adjusted to fit a model the user picked (thinking clamp, tier reset).
+    Model,
+    /// The model registry's definition changed.
+    Registry,
+    /// Re-recorded on the branch navigation moved to.
+    Navigation,
+    /// A model tool call (`enter_mode`, an accepted `yield`). Only on `ModeChange`.
+    Tool { call_id: String },
+}
+
+/// The persona and mode an assistant reply ran under.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplySetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
 /// One line after the header.
 ///
 /// A line whose `type` is unknown, or a known type whose fields do not parse,
@@ -309,26 +346,34 @@ pub enum Entry {
         /// Jobs whose results this message delivered.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         delivered_jobs: Vec<String>,
+        /// The persona and mode an assistant reply ran under; absent on other messages
+        /// and in older files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<ReplySetup>,
     },
     ThinkingLevelChange {
         #[serde(flatten)]
         base: EntryBase,
         thinking_level: ThinkingLevel,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        automatic: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<ServiceTier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<ChangeCause>,
     },
     ServiceTierChange {
         #[serde(flatten)]
         base: EntryBase,
         service_tier: ServiceTier,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<ChangeCause>,
     },
     ModelChange {
         #[serde(flatten)]
         base: EntryBase,
         provider: String,
         model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<ChangeCause>,
     },
     /// The root persona's catalog name; `None` removes the persona.
     AgentChange {
@@ -336,6 +381,8 @@ pub enum Entry {
         base: EntryBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<ChangeCause>,
     },
     /// The active mode and its saved selection; `None` removes the mode.
     ModeChange {
@@ -345,6 +392,8 @@ pub enum Entry {
         mode: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore: Option<ModeRestore>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<ChangeCause>,
     },
     /// Usage outside the transcript (e.g. `cache_warm`); never in context.
     Usage {

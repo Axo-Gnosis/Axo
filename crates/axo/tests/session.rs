@@ -1004,6 +1004,7 @@ async fn navigation_history(
                 submission_id: None,
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
+                setup: None,
             })
             .await
             .unwrap();
@@ -1517,9 +1518,9 @@ async fn personas_restore_from_the_journal_and_switch_the_next_request_shape() {
         "switching away restores base tools"
     );
     let snapshot = reopened.attach(None).await.live;
-    assert_eq!(snapshot.agent.as_deref(), Some("b"));
-    assert_eq!(snapshot.model.id, reopened.model().id);
-    assert_eq!(snapshot.thinking, reopened.thinking());
+    assert_eq!(snapshot.setup.selected.agent.as_deref(), Some("b"));
+    assert_eq!(snapshot.setup.selected.model.id, reopened.model().id);
+    assert_eq!(snapshot.setup.selected.thinking, reopened.thinking());
     let initial_tools = requests[0]
         .transcript
         .messages()
@@ -1988,11 +1989,8 @@ mod keywords {
                 .unwrap();
             common::start_hanging(session.prompt("first"), || host.api.requests().len() == 1).await;
             within(session.steer("orchestrate later")).await.unwrap();
-            entry(
-                &session,
-                |entry| matches!(entry, Entry::ModelChange { model_id, .. } if model_id == "c"),
-            )
-            .await;
+            // The keyword's model waits for the steer's delivery.
+            assert!(conduct_changes(&common::journal(&session)).is_empty());
             session.abort();
             entry(&session, |entry| {
                 matches!(

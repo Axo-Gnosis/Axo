@@ -12,7 +12,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | --- | --- | --- |
 | path |  | The session file. With lazy creation it exists only after the first submission. |
 | spawnLink |  | The spawn link of a child session; None for root sessions and forks. |
-| agent |  | The current root persona or the definition this child was spawned with. |
+| agent |  | The selected root persona, or the definition this child was spawned with. |
 | config |  | The effective configuration for this session. |
 | setInfo | name?, icon?, source | Sets the file-wide session name and icon together. Newlines in the name become spaces; a blank name or icon clears it. The icon is a host-defined name axo stores unread. source records who chose them; axo stores it and enforces nothing, so a host that generates titles checks name_source first. May be called while a run is active; this entry contributes no context message. |
 | name |  | The latest session name in file order, independent of the selected branch. |
@@ -33,16 +33,16 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | keywordMatches | text | The keywords that would fire in text typed as a message right now, as byte ranges into text. A leading /command token is skipped, as on submission. |
 | runCommand | command | Runs a command under its policy: model/thinking/tier, modes and registered commands alongside a turn, compact/shake/navigate only when idle (Error::Busy otherwise). |
 | abort |  | Stops the active run (CancelReason::User). Stopping an active run holds queued input and job results until the user's next input or resume_wakes; input sent after the Stop starts the next run once this one settles. An idle Stop changes nothing. |
-| setAgent | name? | Switches the root persona from the next request, applying its model selector when present. Changing the system prompt and tools is cache-heavy on models without mid-conversation system-message and tool changes. |
+| setAgent | name? | Switches the root persona, applying its model selector when present: from the next request, immediately when no run is active. Changing the system prompt and tools is cache-heavy on models without mid-conversation system-message and tool changes. |
 | answer | callId, answers | Settles the pending question of tool call call_id. A submission that does not fit the document returns Error::InvalidInput and leaves the question pending. |
 | dismiss | callId | Dismisses a pending question or mode result. A dismissed question returns a result telling the model to continue without answers. A dismissed mode result cancels the run. |
-| model |  | The currently selected model. |
-| thinking |  | The thinking level applied to the current model. |
+| model |  | The selected model. |
+| thinking |  | The thinking level applied to the selected model. |
 | serviceTier |  | The chosen service tier; it applies only on models that support it. |
-| effectiveServiceTier |  | The tier requests are sent with on the current model. |
-| setModel | model | Switches the model from the next request; the thinking level is clamped to it. |
-| setThinking | level | Sets the thinking level from the next request, clamped to the model; returns the level applied. |
-| setServiceTier | tier | Chooses the service tier from the next request; returns the tier the current model applies. |
+| effectiveServiceTier |  | The tier requests are sent with on the selected model. |
+| setModel | model | Switches the model, clamping the thinking level to it: from the next request, immediately when no run is active. |
+| setThinking | level | Sets the thinking level, clamped to the model, from the next request (immediately when no run is active); returns the level applied. |
+| setServiceTier | tier | Chooses the service tier from the next request (immediately when no run is active); returns the tier the selected model applies. |
 | contextUsage |  | The current estimated context size and effective compaction limits. |
 | isRunning |  | Whether a run, maintenance or navigation currently owns the session. Observing idle does not reserve it against future submissions or background wakes. |
 | treeUsage |  | This session's own recorded spend plus every descendant's, maintenance included; SessionEvent::TreeUsage reports changes. |
@@ -68,9 +68,9 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | compact | focus? | Summarizes eligible history without submitting an ordinary user turn; focus tells the summary what to prioritize (blank focus counts as none). |
 | shake | mode | Removes eligible blocks into recoverable session artifacts, without model calls. |
 | navigate | target?, options | Moves the session's position to target (None = before the first entry). Without options.summarize this appends a leaf entry; with it, the abandoned branch is summarized first (steered by options.focus) and a branch_summary entry at target replaces the leaf. The next prompt continues from there with the live model and thinking level, recorded on the branch when it implies others. |
-| setMode | name? | Selects a root-session mode; instructions and limits take effect at the next request boundary. |
+| setMode | name? | Selects a root-session mode; its instructions, limits and model apply from the next request, immediately when no run is active. |
 | mode |  | The selected mode, including a selection waiting for the next request boundary. |
-| effectiveMode |  | The mode applied at the latest request boundary, not a pending selection. |
+| setup |  | The selected setup and the one requests run with. |
 | acceptResult | callId, options | Accepts a review, optionally replacing its value and continuation. Invalid replacements leave the review pending. |
 | reviseResult | callId, feedback | Keeps the mode active and asks the model to revise its result. |
 | renderSkill | name, args | Renders a discovered skill with command arguments, including skills hidden from the model. |

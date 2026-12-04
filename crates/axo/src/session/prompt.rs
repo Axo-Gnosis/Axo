@@ -15,7 +15,7 @@ use crate::tools::kill::KILL;
 use crate::tools::output::YIELD;
 use crate::tools::send::SEND;
 use crate::tools::{self, HostTool, Hosted};
-use axo_agent::{AgentMessage, QueuedMessage, Tool};
+use axo_agent::{AgentMessage, Tool};
 use axo_ai::{Message, SystemMessage, ToolSpec, now_ms};
 use axo_macros::expose;
 use tokio_util::sync::CancellationToken;
@@ -362,7 +362,7 @@ impl SessionPrompt {
     }
 
     /// The exec-environment note of the last build.
-    fn note(&self) -> Option<String> {
+    pub(super) fn note(&self) -> Option<String> {
         self.state().note.clone()
     }
 
@@ -480,8 +480,8 @@ impl SessionHooks {
         });
         let reserve_mode_tools = self.child.is_none()
             && (!resolved.modes.is_empty() || {
-                let mode = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
-                mode.selected.is_some() || mode.effective.is_some()
+                let setup = self.setup();
+                setup.selected.mode.is_some() || setup.effective.mode.is_some()
             });
         {
             let mut base = self
@@ -524,11 +524,7 @@ impl SessionHooks {
             .unwrap_or_else(PoisonError::into_inner)
             .tool_base
             .clone();
-        let spec = self
-            .agent_spec
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let spec = self.effective_agent();
         let shaped = shape_tools(&base, spec.as_ref());
         for diagnostic in &shaped.diagnostics {
             tracing::warn!("{diagnostic}");
@@ -552,21 +548,6 @@ impl SessionHooks {
     /// system diff.
     pub(super) fn refresh_prompt(&self, note: Option<String>) {
         self.prompt.refresh(note);
-    }
-
-    /// The opening messages of a run: the prompt refreshed to today's date (exec-env note
-    /// kept), pending system diffs, then `delivery`, then `input`.
-    pub(super) fn run_input(
-        &self,
-        delivery: Vec<QueuedMessage>,
-        input: Option<QueuedMessage>,
-    ) -> Vec<QueuedMessage> {
-        self.refresh_prompt(self.prompt.note());
-        let mut messages: Vec<QueuedMessage> =
-            self.take_system().into_iter().map(Into::into).collect();
-        messages.extend(delivery);
-        messages.extend(input);
-        messages
     }
 
     /// Reconciles the selected transcript with the latest prompt and tool definitions.
@@ -612,6 +593,7 @@ impl SessionHooks {
             submission_id: None,
             admitted_jobs: Vec::new(),
             delivered_jobs: Vec::new(),
+            setup: None,
         }])
         .await?;
         Ok(())

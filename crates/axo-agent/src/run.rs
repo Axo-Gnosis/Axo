@@ -276,17 +276,13 @@ impl Run<'_> {
     async fn run(&mut self, start: RunStart) -> Result<RunOutcome, Error> {
         let agent = self.agent;
         self.emit(&AgentEvent::AgentStart).await?;
-        self.emit(&AgentEvent::TurnStart).await?;
 
         let mut resume: Option<Response> = None;
         let mut pending = Vec::new();
         match start {
             RunStart::Prompt(messages) => {
-                let messages = messages.into_iter().map(input).collect();
-                for (message, origin) in declare_tool_changes(&self.context, messages) {
-                    self.add_message(message, origin).await?;
-                }
-                pending = self.drain_queue(true).await;
+                pending = messages;
+                pending.extend(self.drain_queue(true).await);
             }
             RunStart::RecoverResponse {
                 response,
@@ -320,6 +316,11 @@ impl Run<'_> {
                 }
             }
         }
+        // A resumed response's turn starts here; every requested turn starts after
+        // `prepare_turn`.
+        if resume.is_some() {
+            self.emit(&AgentEvent::TurnStart).await?;
+        }
 
         let mut last_turn: Option<Response> = None;
         loop {
@@ -331,49 +332,50 @@ impl Run<'_> {
             } = match resume.take() {
                 Some(resumed) => resumed,
                 None => {
-                    if self.cancel.is_cancelled() {
+                    if last_turn.is_some() && self.cancel.is_cancelled() {
                         return self.finish_aborted().await;
                     }
-                    let mut prepared = Vec::new();
-                    if let Some(Response {
-                        message,
-                        model,
-                        results: tool_results,
-                        ..
-                    }) = &last_turn
-                    {
-                        let messages = agent
-                            .hooks
-                            .prepare_next_turn(
-                                TurnContext {
-                                    message,
-                                    model,
-                                    tool_results,
-                                    context: &self.context,
-                                },
-                                &self.cancel,
-                            )
-                            .await;
-                        if self.cancel.is_cancelled() {
-                            return self.finish_aborted().await;
-                        }
-                        prepared = messages
-                            .into_iter()
-                            .map(|message| (message, MessageOrigin::Run))
-                            .collect();
-                        if pending.is_empty() {
-                            pending = self.drain_queue(true).await;
-                        }
-                        self.emit(&AgentEvent::TurnStart).await?;
-                    }
-                    {
+                    let last = last_turn.as_ref().map(
+                        |Response {
+                             message,
+                             model,
+                             results,
+                             ..
+                         }| TurnContext {
+                            message,
+                            model,
+                            tool_results: results,
+                            context: &self.context,
+                        },
+                    );
+                    let prepared = agent.hooks.prepare_turn(last, &pending, &self.cancel).await;
+                    // What `prepare_turn` installed is what this request uses.
+                    let selection = {
                         let state = agent.lock();
                         self.context.tools = state.tools.clone();
                         self.context.deferred = state.deferred.clone();
-                    }
+                        (state.model.clone(), state.thinking, state.service_tier)
+                    };
+                    self.emit(&AgentEvent::TurnStart).await?;
+                    // Input the hook has seen is always appended; cancellation is checked
+                    // again after it is.
+                    let (prepared, failed) = match prepared {
+                        Ok(messages) => (messages, None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    };
+                    let mut prepared: Vec<_> = prepared
+                        .into_iter()
+                        .map(|message| (message, MessageOrigin::Run))
+                        .collect();
                     prepared.extend(pending.drain(..).map(input));
                     for (message, origin) in declare_tool_changes(&self.context, prepared) {
                         self.add_message(message, origin).await?;
+                    }
+                    if let Some(error) = failed {
+                        if self.cancel.is_cancelled() {
+                            return self.finish_aborted().await;
+                        }
+                        return self.finish(RunOutcome::Failed(error.0)).await;
                     }
                     if self.cancel.is_cancelled() {
                         return self.finish_aborted().await;
@@ -391,7 +393,7 @@ impl Run<'_> {
                     if self.cancel.is_cancelled() {
                         return self.finish_aborted().await;
                     }
-                    let Some((message, model)) = self.stream_turn().await? else {
+                    let Some((message, model)) = self.stream_turn(selection).await? else {
                         return self.finish_aborted().await;
                     };
                     Response {
@@ -545,14 +547,16 @@ impl Run<'_> {
 
     /// Streams one assistant response (pi `streamAssistantResponse`) and adds it to the
     /// transcript, unless the run is shutting down.
-    async fn stream_turn(&mut self) -> Result<Option<(AssistantMessage, Model)>, Error> {
+    async fn stream_turn(
+        &mut self,
+        (model, thinking, service_tier): (Model, ThinkingLevel, ServiceTier),
+    ) -> Result<Option<(AssistantMessage, Model)>, Error> {
         let agent = self.agent;
         let messages = agent.hooks.convert_to_llm(self.context.messages.clone());
         if self.cancel.is_cancelled() {
             return Ok(None);
         }
         let transcript = Transcript::new(messages);
-        let (model, thinking, service_tier) = self.model();
         let cache = agent.hooks.request_cache(&model);
         let options = SimpleStreamOptions {
             thinking,

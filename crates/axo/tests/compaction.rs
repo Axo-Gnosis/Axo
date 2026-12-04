@@ -122,6 +122,7 @@ async fn seed_with_options(
                 submission_id: None,
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
+                setup: None,
             })
             .await
             .unwrap();
@@ -1364,6 +1365,7 @@ async fn compaction_retains_an_oversized_call_result_group_as_a_unit() {
                 submission_id: None,
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
+                setup: None,
             })
             .await
             .unwrap();

@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use axo_agent::{Replay, Tool, ToolContext, ToolError, ToolOutput};
@@ -8,20 +8,17 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 use tracing::warn;
 
-use super::{ResultResolution, Selection, Session, SessionEvent, SessionHooks, detached, journal};
+use super::{
+    ResultResolution, Selection, Session, SessionEvent, SessionHooks, SetupSnapshot, detached,
+    journal,
+};
 use crate::context::modes::ModeSpec;
 use crate::error::Error;
-use crate::store::{Entry, ModeRestore};
+use crate::store::{ChangeCause, Entry, ModeRestore};
 use crate::tools::output::{YIELD, tool_schema, wrapped, yielded_value};
 use crate::tools::pending::Pending;
 
 pub(crate) const MODE_NOTICE: &str = "mode_notice";
-
-pub(super) struct ModeState {
-    pub selected: Option<Arc<ModeSpec>>,
-    pub effective: Option<Arc<ModeSpec>>,
-    pub yield_tool: Option<Arc<dyn Tool>>,
-}
 
 /// Mode state at the position navigation is leaving.
 pub(super) struct ModeOrigin {
@@ -30,22 +27,6 @@ pub(super) struct ModeOrigin {
 }
 
 impl SessionHooks {
-    pub(super) fn effective_mode(&self) -> Option<Arc<ModeSpec>> {
-        self.mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .effective
-            .clone()
-    }
-
-    pub(super) fn selected_mode(&self) -> Option<Arc<ModeSpec>> {
-        self.mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .selected
-            .clone()
-    }
-
     pub(super) fn mode_origin(&self) -> ModeOrigin {
         ModeOrigin {
             mode: self.selected_mode(),
@@ -63,7 +44,8 @@ impl SessionHooks {
     }
 
     /// Follows the current position's mode after navigation. Crossing into or out of a mode
-    /// switches the model as entering or leaving it would, then records the live selection.
+    /// switches the model as entering or leaving it would, then records the selection. The
+    /// caller latches afterwards.
     pub(super) async fn rebase_mode(&self, origin: ModeOrigin) -> Result<(), Error> {
         let left = origin.mode;
         let target = {
@@ -87,12 +69,13 @@ impl SessionHooks {
                         warn!(%error, "mode model unavailable after navigation");
                         (base, None)
                     });
-            self.switch_live(&current, selection.clone());
+            self.select(|setup| setup.selection = selection.clone());
             Some((selection, restore))
         } else {
             None
         };
-        self.record_current_selection().await?;
+        self.record_current_selection(Some(ChangeCause::Navigation))
+            .await?;
         if let (Some(spec), Some((selection, restore))) = (&target, switched) {
             let _order = self.selection_order.lock().await;
             let live = self.selection();
@@ -105,91 +88,107 @@ impl SessionHooks {
                     base: journal::base(),
                     mode: Some(spec.name.clone()),
                     restore,
+                    cause: Some(ChangeCause::Navigation),
                 }])
                 .await?;
             }
         }
-        let mut state = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
-        let changed = state.selected.as_ref().map(|spec| &spec.name)
-            != target.as_ref().map(|spec| &spec.name);
-        state.selected = target;
-        if changed {
-            let _ = self.events.send(Arc::new(SessionEvent::Mode {
-                mode: state.selected.as_ref().map(|spec| spec.name.clone()),
-            }));
-        }
+        self.select(|setup| setup.mode = target);
         Ok(())
     }
 
-    pub(super) async fn select_mode(&self, spec: Option<Arc<ModeSpec>>) -> Result<(), Error> {
+    pub(super) async fn select_mode(
+        &self,
+        spec: Option<Arc<ModeSpec>>,
+        cause: Option<ChangeCause>,
+    ) -> Result<(), Error> {
         let _order = self.selection_order.lock().await;
-        self.select_mode_locked(spec).await
+        self.select_mode_locked(spec, cause).await
     }
 
-    async fn leave_mode(&self, expected: &Arc<ModeSpec>) -> Result<(), ToolError> {
+    async fn leave_mode(
+        &self,
+        expected: &Arc<ModeSpec>,
+        cause: Option<ChangeCause>,
+    ) -> Result<(), ToolError> {
         let _order = self.selection_order.lock().await;
         if !self
-            .mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .selected
-            .as_ref()
-            .is_some_and(|mode| Arc::ptr_eq(mode, expected))
+            .selected_mode()
+            .is_some_and(|mode| Arc::ptr_eq(&mode, expected))
         {
             return Err(ToolError(
                 "yield is unavailable: its mode is no longer active".into(),
             ));
         }
-        self.select_mode_locked(None)
+        self.select_mode_locked(None, cause)
             .await
             .map_err(|error| ToolError(error.to_string()))
     }
 
-    // Caller holds selection_order through the journal write and live-state update.
-    async fn select_mode_locked(&self, spec: Option<Arc<ModeSpec>>) -> Result<(), Error> {
+    // Caller holds selection_order through the journal write and the selection.
+    async fn select_mode_locked(
+        &self,
+        spec: Option<Arc<ModeSpec>>,
+        cause: Option<ChangeCause>,
+    ) -> Result<(), Error> {
         let name = spec.as_ref().map(|spec| spec.name.clone());
-        let restore = {
+        let (restore, left) = {
             let view = self.journal.view();
             if view.projection.mode == name {
                 return Ok(());
             }
-            view.projection.mode_restore.clone()
+            (
+                view.projection.mode_restore.clone(),
+                view.projection.mode.clone(),
+            )
         };
         let current = self.selection();
         let base = self.restore_base(restore, &current);
         let (target, restore) = self.mode_target(spec.as_deref(), &base)?;
-        let mut entries = target.entries_from(&current, false);
+        let selection_cause = match &name {
+            Some(name) => ChangeCause::ModeEntered { name: name.clone() },
+            None => ChangeCause::ModeExited {
+                name: left.unwrap_or_default(),
+            },
+        };
+        let mut entries =
+            target.entries_from(&current, false, Some(&selection_cause), (true, true));
         entries.push(Entry::ModeChange {
             base: journal::base(),
-            mode: name.clone(),
+            mode: name,
             restore,
+            cause,
         });
         self.append(entries).await?;
-        self.switch_live(&current, target);
-        self.mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .selected = spec;
-        let _ = self
-            .events
-            .send(Arc::new(SessionEvent::Mode { mode: name }));
+        let changed = self.select(|setup| {
+            setup.selection = target;
+            setup.mode = spec;
+        });
         self.results.supersede();
-        Ok(())
+        self.latch_or_publish(changed).await
     }
 
     /// The selection a mode change starts from: the one recorded on entering the left mode,
-    /// else the live one.
+    /// else the live one. Restoring the selected model keeps its current copy, which a host
+    /// may have supplied.
     fn restore_base(&self, restore: Option<ModeRestore>, current: &Selection) -> Selection {
         restore
             .and_then(|restore| {
-                self.inherited
-                    .models
-                    .find(&format!("{}/{}", restore.provider, restore.model_id))
-                    .map(|model| Selection {
-                        model: model.clone(),
-                        thinking: restore.thinking_level,
-                        tier: restore.service_tier,
-                    })
+                let model = if restore.provider == current.model.provider
+                    && restore.model_id == current.model.id
+                {
+                    current.model.clone()
+                } else {
+                    self.inherited
+                        .models
+                        .find(&format!("{}/{}", restore.provider, restore.model_id))?
+                        .clone()
+                };
+                Some(Selection {
+                    model,
+                    thinking: restore.thinking_level,
+                    tier: restore.service_tier,
+                })
             })
             .unwrap_or_else(|| current.clone())
     }
@@ -206,8 +205,14 @@ impl SessionHooks {
             .map(|selector| self.resolve_model(selector))
             .transpose()?;
         let (model, thinking, tier) = match choice {
+            // The base's own model keeps its copy, which a host may have supplied.
             Some(choice) => (
-                choice.model.unwrap_or_else(|| base.model.clone()),
+                choice
+                    .model
+                    .filter(|model| {
+                        model.provider != base.model.provider || model.id != base.model.id
+                    })
+                    .unwrap_or_else(|| base.model.clone()),
                 choice.thinking,
                 choice.tier,
             ),
@@ -299,7 +304,8 @@ impl SessionHooks {
 
 #[expose(block = SESSION_MODES, object = "session")]
 impl Session {
-    /// Selects a root-session mode; instructions and limits take effect at the next request boundary.
+    /// Selects a root-session mode; its instructions, limits and model apply from the next request,
+    /// immediately when no run is active.
     #[ext]
     pub async fn set_mode(&self, name: Option<&str>) -> Result<(), Error> {
         self.reject_child()?;
@@ -316,7 +322,7 @@ impl Session {
             })
             .transpose()?;
         let hooks = self.hooks.clone();
-        detached(async move { hooks.select_mode(spec).await }).await
+        detached(async move { hooks.select_mode(spec, None).await }).await
     }
 
     /// The selected mode, including a selection waiting for the next request boundary.
@@ -325,10 +331,10 @@ impl Session {
         self.hooks.selected_mode()
     }
 
-    /// The mode applied at the latest request boundary, not a pending selection.
+    /// The selected setup and the one requests run with.
     #[ext]
-    pub fn effective_mode(&self) -> Option<Arc<ModeSpec>> {
-        self.hooks.effective_mode()
+    pub fn setup(&self) -> SetupSnapshot {
+        self.hooks.setup_snapshot()
     }
 
     /// Accepts a review, optionally replacing its value and continuation.
@@ -537,13 +543,15 @@ impl Tool for ModeYield {
         // so a replacement mode cannot supersede reviews before this one is registered.
         let order = hooks.selection_order.lock().await;
         let active = {
-            let state = hooks.mode.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = hooks.setup();
             state
                 .effective
+                .mode
                 .as_ref()
                 .is_some_and(|mode| Arc::ptr_eq(mode, &self.mode))
                 && state
                     .selected
+                    .mode
                     .as_ref()
                     .is_some_and(|mode| Arc::ptr_eq(mode, &self.mode))
         };
@@ -643,7 +651,10 @@ impl Tool for ModeYield {
             None
         };
         let mode = self.mode.clone();
-        detached(async move { hooks.leave_mode(&mode).await }).await?;
+        let cause = Some(ChangeCause::Tool {
+            call_id: cx.call.id.clone(),
+        });
+        detached(async move { hooks.leave_mode(&mode, cause).await }).await?;
         let next = message.or_else(|| spec.then.clone());
         let mut text = format!("Result accepted. Mode \"{}\" has ended.", self.mode.name);
         if accepted != result {
@@ -745,7 +756,10 @@ impl Tool for EnterModeTool {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| ToolError("Session closed".into()))?;
-        detached(async move { hooks.select_mode(Some(spec)).await })
+        let cause = Some(ChangeCause::Tool {
+            call_id: cx.call.id.clone(),
+        });
+        detached(async move { hooks.select_mode(Some(spec), cause).await })
             .await
             .map_err(|error| ToolError(error.to_string()))?;
         Ok(ToolOutput {

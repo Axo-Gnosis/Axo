@@ -256,7 +256,7 @@ impl SessionHooks {
     ) -> Result<Result<(compaction::summary::GeneratedSummary, Model), (Error, bool)>, Error> {
         let Selection {
             model, thinking, ..
-        } = self.selection();
+        } = self.effective_selection();
         let context = compaction::summary::SummaryContext {
             streamer: self.inherited.streamer.as_ref(),
             model: &model,
@@ -350,7 +350,7 @@ impl SessionHooks {
             let mode = ElisionMode::Clearing {
                 limits,
                 goal: ClearGoal::Below(limits.clearing_target()),
-                gemini: self.model().api == ApiKind::GoogleGenerativeAi,
+                gemini: self.effective_model().api == ApiKind::GoogleGenerativeAi,
             };
             if self.elide(mode, cancel).await? {
                 return Ok(true);
@@ -471,7 +471,7 @@ impl SessionHooks {
         if !self.maintenance.settings.enabled {
             return Ok(false);
         }
-        let model = self.model();
+        let model = self.effective_model();
         let limits = Limits::resolve(&model, &self.maintenance.settings)?;
         if reason == CompactionReason::Threshold {
             let estimate = compaction::estimate(&self.journal.view().projection);
@@ -539,7 +539,7 @@ impl SessionHooks {
         focus: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let limits = Limits::resolve(&self.model(), &self.maintenance.settings)?;
+        let limits = Limits::resolve(&self.effective_model(), &self.maintenance.settings)?;
         let (prepared, revision, from_id) = {
             let view = self.journal.view();
             if let Some(target) = &target
@@ -617,6 +617,7 @@ impl SessionHooks {
             return Err(error);
         }
         self.rebase_mode(origin).await?;
+        self.latch().await?;
         self.take_system();
         self.rebase_promoted();
         self.install_tools();
@@ -635,7 +636,8 @@ impl SessionHooks {
             async {
                 match operation {
                     MaintenanceOperation::Compact { focus } => {
-                        let limits = Limits::resolve(&self.model(), &self.maintenance.settings)?;
+                        let limits =
+                            Limits::resolve(&self.effective_model(), &self.maintenance.settings)?;
                         self.compact_inner(
                             CompactionReason::Manual,
                             limits,
@@ -745,6 +747,7 @@ impl Session {
                 }])
                 .await?;
             hooks.rebase_mode(origin).await?;
+            hooks.latch().await?;
             // Pending diffs were relative to the old position; they are recomputed below.
             hooks.take_system();
             hooks.rebase_promoted();

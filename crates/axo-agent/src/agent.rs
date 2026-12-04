@@ -253,6 +253,11 @@ impl Agent {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether a run is registered; false between runs and for nested calls outside one.
+    pub fn is_running(&self) -> bool {
+        self.lock().run.is_some()
+    }
+
     /// The last completed request, kept only when `RequestCache::keep_warm`; `None` while a
     /// request streams or after the transcript or selection changed.
     pub fn last_request(&self) -> watch::Receiver<Option<Arc<SentRequest>>> {
@@ -497,8 +502,9 @@ impl Agent {
         }
     }
 
-    /// Installs the next request's selection under the same lock used to sample it; a
-    /// different one drops [`Agent::last_request`].
+    /// Installs the next request's selection; sampled together with the tool list after
+    /// [`LoopHooks::prepare_turn`](crate::LoopHooks::prepare_turn). A different one drops
+    /// [`Agent::last_request`].
     pub fn set_selection(&self, model: Option<Model>, thinking: ThinkingLevel, tier: ServiceTier) {
         let mut state = self.lock();
         let changed = model.as_ref().is_some_and(|model| *model != state.model)

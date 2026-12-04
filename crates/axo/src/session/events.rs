@@ -3,14 +3,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use axo_agent::{AgentEvent, AgentMessage};
-use axo_ai::{Accumulator, AssistantMessage, Model, ServiceTier, ThinkingLevel, ToolCall, Usage};
+use axo_ai::{Accumulator, AssistantMessage, ToolCall, Usage};
 use axo_macros::expose;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
 use super::delivery::queued_inputs;
 use super::side::{LiveSide, SideUpdate};
-use super::{Activity, MaintenanceKind, PendingResult, QueuedInput, Session, entries_usage};
+use super::{
+    Activity, MaintenanceKind, PendingResult, QueuedInput, Session, SetupSnapshot, entries_usage,
+};
 use crate::jobs::JobInfo;
 use crate::store::SeqEntry;
 use crate::tools::AskBlock;
@@ -67,14 +69,8 @@ pub enum SessionEvent {
     AutoPaused {
         paused: bool,
     },
-    /// The selected session mode changed.
-    Mode {
-        mode: Option<String>,
-    },
-    /// The selected mode reached a request boundary.
-    EffectiveMode {
-        mode: Option<String>,
-    },
+    /// The selected or effective setup changed.
+    Setup(SetupSnapshot),
     /// A mode result, optionally waiting for host review.
     ModeResult {
         call_id: String,
@@ -117,8 +113,7 @@ pub enum SessionEventKind {
     JobGone,
     Context,
     AutoPaused,
-    Mode,
-    EffectiveMode,
+    Setup,
     ModeResult,
     ModeResultResolved,
     TreeUsage,
@@ -144,8 +139,7 @@ impl SessionEvent {
             Self::JobGone { .. } => SessionEventKind::JobGone,
             Self::Context(_) => SessionEventKind::Context,
             Self::AutoPaused { .. } => SessionEventKind::AutoPaused,
-            Self::Mode { .. } => SessionEventKind::Mode,
-            Self::EffectiveMode { .. } => SessionEventKind::EffectiveMode,
+            Self::Setup(_) => SessionEventKind::Setup,
             Self::ModeResult { .. } => SessionEventKind::ModeResult,
             Self::ModeResultResolved { .. } => SessionEventKind::ModeResultResolved,
             Self::TreeUsage { .. } => SessionEventKind::TreeUsage,
@@ -228,12 +222,8 @@ pub struct LiveSnapshot {
     pub usage: Usage,
     /// `usage` plus every descendant session's own recorded spend, maintenance included.
     pub tree_usage: Usage,
-    pub model: Model,
-    pub thinking: ThinkingLevel,
-    pub service_tier: ServiceTier,
-    pub agent: Option<String>,
-    pub mode: Option<String>,
-    pub effective_mode: Option<String>,
+    /// The selected setup and the one requests run with.
+    pub setup: SetupSnapshot,
     pub context: Option<ContextUsage>,
     pub auto_paused: bool,
     /// Side requests being answered now.
@@ -274,18 +264,15 @@ impl Session {
     #[ext(skip = "returns a live receiver; use entries, live and subscribe")]
     pub async fn attach(&self, from: Option<u64>) -> Attach {
         // Entries publish under the journal lock, live updates relay under the live lock,
-        // job rows announce under the registry lock, tree totals emit under `last_tree` and
-        // side requests announce under their watch lock: subscribing inside all five splits
-        // every event into before (in the snapshot) or after (received).
+        // setup changes publish under the setup lock, job rows announce under the registry
+        // lock, tree totals emit under `last_tree` and side requests announce under their
+        // watch lock: subscribing inside all six splits every event into before (in the
+        // snapshot) or after (received).
         let activity = self.hooks.activity.borrow();
         let sides = self.hooks.sides.borrow();
         self.hooks.journal.read(|view| {
             let live = self.hooks.live();
-            let mode = self
-                .hooks
-                .mode
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let setup = self.hooks.setup();
             let queued = queued_inputs(&view.entries, self.agent.queued_ids());
             let _tree = self
                 .hooks
@@ -302,20 +289,16 @@ impl Session {
             let start = from.map_or(0, |seq| {
                 view.entries.partition_point(|entry| entry.seq <= seq)
             });
-            let selection = self.hooks.selection();
             Attach {
                 missed: view.entries[start..].to_vec(),
                 live: LiveSnapshot {
                     run_id: live.run_id.clone(),
                     maintenance: activity.maintenance,
                     running: activity.running,
-                    model: selection.model,
-                    thinking: selection.thinking,
-                    service_tier: selection.tier,
-                    agent: self.agent().map(|spec| spec.name),
-                    mode: mode.selected.as_ref().map(|mode| mode.name.clone()),
-                    effective_mode: mode.effective.as_ref().map(|mode| mode.name.clone()),
-                    context: self.hooks.context_usage_for(&view.projection),
+                    setup: setup.snapshot(),
+                    context: self
+                        .hooks
+                        .context_usage_for(&setup.effective.selection.model, &view.projection),
                     auto_paused: self.hooks.auto_paused.load(Ordering::Acquire),
                     streaming: live.streaming.as_ref().and_then(Accumulator::snapshot),
                     streaming_tool_args: live

@@ -1,4 +1,4 @@
-use crate::common::{self, bash_options, journal, message_text, only, options, within};
+use crate::common::{self, Gated, bash_options, journal, message_text, only, options, within};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -1155,43 +1155,7 @@ async fn foreground_print_flushes_throttled_trailing_line_while_awaiting_tool() 
 #[tokio::test]
 async fn promoted_script_streams_live_job_output() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = Arc::new(Notify::new());
-    let started = Arc::new(Notify::new());
-
-    struct GateTool {
-        started: Arc<Notify>,
-        gate: Arc<Notify>,
-    }
-    #[async_trait]
-    impl axo_agent::Tool for GateTool {
-        fn name(&self) -> &str {
-            "gate"
-        }
-        fn description(&self) -> &str {
-            "Blocks until released"
-        }
-        fn parameters(&self) -> &Value {
-            static SCHEMA: std::sync::LazyLock<Value> =
-                std::sync::LazyLock::new(|| json!({"type": "object"}));
-            &SCHEMA
-        }
-        async fn execute(
-            &self,
-            _cx: axo_agent::ToolContext,
-        ) -> Result<axo_agent::ToolOutput, ToolError> {
-            self.started.notify_one();
-            self.gate.notified().await;
-            Ok(axo_agent::ToolOutput {
-                content: vec![axo_ai::UserBlock::Text {
-                    text: "released".into(),
-                }],
-                details: None,
-                structured_content: None,
-                is_error: false,
-                terminate: false,
-            })
-        }
-    }
+    let gated = Gated::new();
 
     let host = host(
         dir.path(),
@@ -1209,19 +1173,10 @@ async fn promoted_script_streams_live_job_output() {
     )
     .await;
     let mut opts = options(dir.path());
-    let started_tool = started.clone();
-    let gate_tool = gate.clone();
-    opts.host.tools.push(axo::HostTool::direct(Arc::new(
-        move |_: &Arc<axo::SessionTools>| {
-            Arc::new(GateTool {
-                started: started_tool.clone(),
-                gate: gate_tool.clone(),
-            }) as Arc<dyn axo_agent::Tool>
-        },
-    )));
+    opts.host.tools.push(gated.tool());
     let session = host.axo.create_session(opts).await.unwrap();
     prompt(&session, "Start async script").await;
-    within(started.notified()).await;
+    within(gated.started.notified()).await;
 
     let bg_id = session
         .jobs()
@@ -1243,7 +1198,7 @@ async fn promoted_script_streams_live_job_output() {
         .collect();
     assert!(text.contains("before-gate"), "live text was {text:?}");
 
-    gate.notify_one();
+    gated.release.notify_one();
     while !progress.borrow().done {
         within(progress.changed()).await.unwrap();
     }

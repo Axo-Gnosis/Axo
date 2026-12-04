@@ -230,7 +230,7 @@ impl Session {
         policy: RecoveryPolicy,
     ) -> Result<Option<Resumption>, Error> {
         let log = self.hooks.journal.view();
-        let model = self.hooks.model();
+        let model = self.hooks.effective_model();
         let tools = self.hooks.declared_tools();
         let catalog = self.hooks.catalog();
         let replay_of = |call: &ToolCall| {
@@ -369,6 +369,7 @@ impl Session {
                             submission_id: None,
                             admitted_jobs,
                             delivered_jobs: Vec::new(),
+                            setup: None,
                         }
                     })
                     .collect();

@@ -517,6 +517,7 @@ mod tests {
                 submission_id: submission_id.map(str::to_owned),
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
+                setup: None,
             })
         }
 

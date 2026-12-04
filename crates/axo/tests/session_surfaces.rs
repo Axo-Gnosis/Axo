@@ -42,30 +42,45 @@ async fn activity_and_effective_mode_follow_ownership_and_boundaries() {
         let attached = session.attach(None).await;
         assert!(session.is_running());
         assert!(attached.live.running);
-        assert_eq!(attached.live.mode.as_deref(), Some("plan"));
-        assert!(attached.live.effective_mode.is_none());
-        assert!(session.effective_mode().is_none());
+        assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
+        assert!(attached.live.setup.effective.mode.is_none());
+        assert!(session.setup().effective.mode.is_none());
     })
     .await;
     session.abort();
     within(run).await.unwrap().unwrap();
     assert!(!session.is_running());
+    // A run that ends catches up before it releases the session.
     within(async {
+        let mut latched = false;
         loop {
-            if matches!(&*events.recv().await.unwrap(), SessionEvent::Activity(state) if !state.running) { break; }
+            match &*events.recv().await.unwrap() {
+                SessionEvent::Setup(setup) if setup.effective.mode.as_deref() == Some("plan") => {
+                    latched = true;
+                }
+                SessionEvent::Activity(state) if !state.running => break,
+                _ => {}
+            }
         }
-    }).await;
-    session.prompt("continue").await.unwrap();
-    assert_eq!(session.effective_mode().unwrap().name, "plan");
+        assert!(
+            latched,
+            "the effective mode changed before the session went idle"
+        );
+    })
+    .await;
+    assert_eq!(session.setup().effective.mode.as_deref(), Some("plan"));
     assert_eq!(
-        session.attach(None).await.live.effective_mode.as_deref(),
+        session
+            .attach(None)
+            .await
+            .live
+            .setup
+            .effective
+            .mode
+            .as_deref(),
         Some("plan")
     );
-    within(async {
-        loop {
-            if matches!(&*events.recv().await.unwrap(), SessionEvent::EffectiveMode { mode } if mode.as_deref() == Some("plan")) { break; }
-        }
-    }).await;
+    session.prompt("continue").await.unwrap();
     let mut maintenance_events = session.attach(None).await.events;
     session.shake(axo::ShakeMode::Elide).await.unwrap();
     let mut maintenance_states = Vec::new();

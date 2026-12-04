@@ -499,3 +499,54 @@ impl Tool for Hang {
         Err(ToolError("Operation aborted".into()))
     }
 }
+
+/// Blocks until released; notifies `started` when it begins.
+struct Gate {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for Gate {
+    fn name(&self) -> &str {
+        "gate"
+    }
+    fn description(&self) -> &str {
+        "Blocks until released."
+    }
+    fn parameters(&self) -> &Value {
+        static SCHEMA: LazyLock<Value> = LazyLock::new(|| json!({"type": "object"}));
+        &SCHEMA
+    }
+    async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(ToolOutput::default())
+    }
+}
+
+/// A `gate` tool that blocks each call until `release` is notified; `started` is
+/// notified as a call begins.
+pub struct Gated {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+impl Gated {
+    pub fn new() -> Self {
+        Self {
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn tool(&self) -> axo::HostTool {
+        let (started, release) = (self.started.clone(), self.release.clone());
+        axo::HostTool::direct(Arc::new(move |_: &Arc<axo::SessionTools>| {
+            Arc::new(Gate {
+                started: started.clone(),
+                release: release.clone(),
+            }) as Arc<dyn Tool>
+        }))
+    }
+}
