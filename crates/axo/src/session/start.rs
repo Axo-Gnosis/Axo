@@ -242,8 +242,15 @@ impl Session {
             definitions.clone(),
             inherited.docs,
         )?;
-        let (summary_prompts, summary_diagnostics) =
+        let (summary_prompts, mut prompt_diagnostics) =
             compaction::summary::SummaryPrompts::load(&config.prompts, &inherited.harness_name);
+        let side_rules = crate::context::prompt::required_prompt(
+            &config.prompts,
+            "SIDE",
+            "side",
+            include_str!("../../prompts/SIDE.md"),
+            &mut prompt_diagnostics,
+        );
         let runner = crate::jobs::command::CommandRunner {
             jobs: jobs.clone(),
             artifacts: schemes.artifacts().clone(),
@@ -406,7 +413,7 @@ impl Session {
                 &resolved.modes,
                 &resolved.skills,
             ))
-            .chain(summary_diagnostics)
+            .chain(prompt_diagnostics)
             .chain(section_diagnostics)
             .chain(inherited.definition_diagnostics.iter().cloned())
             .chain(merge_diagnostics)
@@ -470,6 +477,8 @@ impl Session {
                     tier,
                 }),
                 activity: ActivityState::new(events.clone()),
+                sides: watch::Sender::new(Vec::new()),
+                side_rules,
                 queue_order: tokio::sync::Mutex::new(()),
                 quiet: Mutex::new(Vec::new()),
                 selection_order: tokio::sync::Mutex::new(()),

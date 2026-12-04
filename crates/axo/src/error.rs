@@ -90,6 +90,12 @@ pub enum Error {
     Compaction(String),
     #[error("Maintenance aborted")]
     MaintenanceAborted,
+    /// A side request was rejected: invalid response, schema mismatch, or a context too
+    /// large for the model.
+    #[error("{0}")]
+    Side(String),
+    #[error("Side request aborted")]
+    SideAborted,
     #[error("Session context changed during maintenance")]
     ContextChanged,
     #[error("Invalid session history: {0}")]
@@ -140,6 +146,8 @@ pub enum ErrorCode {
     Busy,
     Compaction,
     MaintenanceAborted,
+    Side,
+    SideAborted,
     ContextChanged,
     InvalidHistory,
     NoPendingQuestion,
@@ -147,6 +155,20 @@ pub enum ErrorCode {
     NotQueued,
     SessionBusy,
     EntryNotFound,
+}
+
+impl Error {
+    /// A terminal provider error; `fallback` is used when the provider gave no message.
+    pub(crate) fn completion(message: axo_ai::AssistantMessage, fallback: &str) -> Self {
+        Self::Completion {
+            message: message.error_message.unwrap_or_else(|| fallback.to_owned()),
+            details: Some(Box::new(CompletionDetails {
+                failure: message.failure,
+                usage: message.usage,
+                stop_reason: message.stop_reason,
+            })),
+        }
+    }
 }
 
 #[expose]
@@ -179,6 +201,8 @@ impl Error {
             Self::Busy => ErrorCode::Busy,
             Self::Compaction(_) => ErrorCode::Compaction,
             Self::MaintenanceAborted => ErrorCode::MaintenanceAborted,
+            Self::Side(_) => ErrorCode::Side,
+            Self::SideAborted => ErrorCode::SideAborted,
             Self::ContextChanged => ErrorCode::ContextChanged,
             Self::InvalidHistory(_) => ErrorCode::InvalidHistory,
             Self::NoPendingQuestion(_) => ErrorCode::NoPendingQuestion,

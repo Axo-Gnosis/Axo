@@ -7,7 +7,7 @@ use axo_agent::ToolError;
 use serde_json::Value;
 
 use super::{Scheme, SchemeContext, SchemeUrl, Target};
-use crate::compaction::summary::{ToolDetail, lowered, render_conversation};
+use crate::context::conversation::{ToolDetail, lowered, render_conversation};
 use crate::jobs::child::{last_result, latest_text, turns};
 use crate::jobs::{JobId, JobKind, JobRegistry, JobStatus, Namespace};
 use crate::session::children::SessionTable;

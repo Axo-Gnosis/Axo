@@ -1310,6 +1310,30 @@ export type Entry_Deserialize =
 	type: "session_info",
 } & {
 	name?: string | null,
+	/**  Host-defined icon name; axo never interprets it. */
+	icon?: string | null,
+	/**  Who set this name and icon; absent in files written before it was recorded. */
+	source?: NameSource | null,
+} & EntryBase_Deserialize | 
+/**  One side request's exchange (`Session::side`); never in context. */
+{
+	type: "side",
+} & {
+	/**  The request id its events carried. */
+	sideId: string,
+	prompt: string,
+	text: string,
+	/**  The schema-checked answer of a request with an output schema. */
+	value?: Value | null,
+	/**  The `side` entry this one replies to. */
+	replyTo?: EntryId | null,
+	/**  The host's purpose label (`title`, `btw`, ...). */
+	label?: string | null,
+	/**  The last entry in the journal when the context was read. */
+	askedAt?: EntryId | null,
+	provider: string,
+	model: string,
+	usage: Usage_Deserialize,
 } & EntryBase_Deserialize | 
 /**
  *  A navigation: the position moves to `base.parent_id` (`None` = before
@@ -1574,6 +1598,30 @@ export type Entry_Serialize =
 	type: "session_info",
 } & {
 	name?: string,
+	/**  Host-defined icon name; axo never interprets it. */
+	icon?: string,
+	/**  Who set this name and icon; absent in files written before it was recorded. */
+	source?: NameSource,
+} & EntryBase_Serialize | 
+/**  One side request's exchange (`Session::side`); never in context. */
+{
+	type: "side",
+} & {
+	/**  The request id its events carried. */
+	sideId: string,
+	prompt: string,
+	text: string,
+	/**  The schema-checked answer of a request with an output schema. */
+	value?: Value,
+	/**  The `side` entry this one replies to. */
+	replyTo?: EntryId,
+	/**  The host's purpose label (`title`, `btw`, ...). */
+	label?: string,
+	/**  The last entry in the journal when the context was read. */
+	askedAt?: EntryId,
+	provider: string,
+	model: string,
+	usage: Usage_Serialize,
 } & EntryBase_Serialize | 
 /**
  *  A navigation: the position moves to `base.parent_id` (`None` = before
@@ -1706,7 +1754,7 @@ export type Entry_Serialize =
 } & EntryBase_Serialize | RawEntry;
 
 /**  Machine-readable category of an [`Error`]. */
-export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "scheme" | "no_model" | "model_not_found" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
+export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "scheme" | "no_model" | "model_not_found" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
 
 /**  Whether a host tool is declared directly or discovered through `tool://`. */
 export type Exposure = "direct" | "deferred";
@@ -2351,6 +2399,33 @@ export type LineDiff_Serialize = {
 	patchTruncated?: boolean,
 };
 
+/**  A side request that is being answered now. */
+export type LiveSide = LiveSide_Serialize | LiveSide_Deserialize;
+
+/**  A side request that is being answered now. */
+export type LiveSide_Deserialize = {
+	id: string,
+	prompt: string,
+	replyTo?: EntryId | null,
+	label?: string | null,
+	/**  `provider/id` of the answering model. */
+	model: string,
+	/**  Answer text streamed so far; empty for requests with an output schema. */
+	text: string,
+};
+
+/**  A side request that is being answered now. */
+export type LiveSide_Serialize = {
+	id: string,
+	prompt: string,
+	replyTo: EntryId | null,
+	label: string | null,
+	/**  `provider/id` of the answering model. */
+	model: string,
+	/**  Answer text streamed so far; empty for requests with an output schema. */
+	text: string,
+};
+
 export type LiveSnapshot = LiveSnapshot_Serialize | LiveSnapshot_Deserialize;
 
 export type LiveSnapshot_Deserialize = {
@@ -2389,6 +2464,8 @@ export type LiveSnapshot_Deserialize = {
 	effectiveMode?: string | null,
 	context?: ContextUsage | null,
 	autoPaused: boolean,
+	/**  Side requests being answered now. */
+	sides: LiveSide_Deserialize[],
 };
 
 export type LiveSnapshot_Serialize = {
@@ -2427,6 +2504,8 @@ export type LiveSnapshot_Serialize = {
 	effectiveMode: string | null,
 	context: ContextUsage | null,
 	autoPaused: boolean,
+	/**  Side requests being answered now. */
+	sides: LiveSide_Serialize[],
 };
 
 /**  A tool path located without applying plain-filesystem fallback rules. */
@@ -2792,6 +2871,13 @@ export type ModelsFindResult_Deserialize = Model_Deserialize | null;
 export type ModelsFindResult_Serialize = Model_Serialize | null;
 
 export type ModelsProvidersResult = ProviderInfo[];
+
+/**  Who set a session's name and icon. */
+export type NameSource = 
+/**  Typed or picked by the user. */
+"user" | 
+/**  Written by a model. */
+"generated";
 
 export type NavigateOptions = NavigateOptions_Serialize | NavigateOptions_Deserialize;
 
@@ -3509,6 +3595,12 @@ export type SessionBackgroundArgs = {
 
 export type SessionBackgroundResult = boolean;
 
+export type SessionCancelSideArgs = {
+	id: string,
+};
+
+export type SessionCancelSideResult = boolean;
+
 export type SessionCommandChunksArgs = {
 	callId: string,
 	offset: number,
@@ -3618,7 +3710,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "mode" | "effectiveMode" | "modeResult" | "modeResultResolved" | "treeUsage";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "mode" | "effectiveMode" | "modeResult" | "modeResultResolved" | "treeUsage" | "side";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -3681,6 +3773,11 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 /**  The session's whole-tree spend changed: its own entries plus every descendant's. */
 { type: "treeUsage"; value: {
 	usage: Usage_Deserialize,
+} } | 
+/**  A side request started, streamed, restarted or ended. */
+{ type: "side"; value: {
+	id: string,
+	update: SideUpdate_Deserialize,
 } };
 
 export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serialize } | 
@@ -3744,6 +3841,11 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 /**  The session's whole-tree spend changed: its own entries plus every descendant's. */
 { type: "treeUsage"; value: {
 	usage: Usage_Serialize,
+} } | 
+/**  A side request started, streamed, restarted or ended. */
+{ type: "side"; value: {
+	id: string,
+	update: SideUpdate_Serialize,
 } };
 
 export type SessionFileLedgerResult = { [key in string]: string };
@@ -3758,10 +3860,22 @@ export type SessionFollowUpArgs_Serialize = {
 	input: PromptInput_Serialize,
 };
 
-/**  One listed session, built from its header line and file metadata. */
+export type SessionIconResult = SessionIconResult_Serialize | SessionIconResult_Deserialize;
+
+export type SessionIconResult_Deserialize = string | null;
+
+export type SessionIconResult_Serialize = string | null;
+
+/**
+ *  One listed session, built from its header line, its latest `session_info` entry and
+ *  file metadata.
+ */
 export type SessionInfo = SessionInfo_Serialize | SessionInfo_Deserialize;
 
-/**  One listed session, built from its header line and file metadata. */
+/**
+ *  One listed session, built from its header line, its latest `session_info` entry and
+ *  file metadata.
+ */
 export type SessionInfo_Deserialize = {
 	path: string,
 	id: string,
@@ -3769,11 +3883,17 @@ export type SessionInfo_Deserialize = {
 	cwd: string,
 	parentSession?: string | null,
 	spawn?: SpawnLink_Deserialize | null,
+	name?: string | null,
+	icon?: string | null,
+	source?: NameSource | null,
 	/**  File modification time in Unix milliseconds. */
 	modifiedAt: number,
 };
 
-/**  One listed session, built from its header line and file metadata. */
+/**
+ *  One listed session, built from its header line, its latest `session_info` entry and
+ *  file metadata.
+ */
 export type SessionInfo_Serialize = {
 	path: string,
 	id: string,
@@ -3781,6 +3901,9 @@ export type SessionInfo_Serialize = {
 	cwd: string,
 	parentSession: string | null,
 	spawn: SpawnLink_Serialize | null,
+	name: string | null,
+	icon: string | null,
+	source: NameSource | null,
 	/**  File modification time in Unix milliseconds. */
 	modifiedAt: number,
 };
@@ -3870,6 +3993,12 @@ export type SessionNameResult = SessionNameResult_Serialize | SessionNameResult_
 export type SessionNameResult_Deserialize = string | null;
 
 export type SessionNameResult_Serialize = string | null;
+
+export type SessionNameSourceResult = SessionNameSourceResult_Serialize | SessionNameSourceResult_Deserialize;
+
+export type SessionNameSourceResult_Deserialize = NameSource | null;
+
+export type SessionNameSourceResult_Serialize = NameSource | null;
 
 export type SessionNavigateArgs = SessionNavigateArgs_Serialize | SessionNavigateArgs_Deserialize;
 
@@ -4012,6 +4141,26 @@ export type SessionSetAgentArgs_Serialize = {
 	name: string | null,
 };
 
+export type SessionSetInfoArgs = SessionSetInfoArgs_Serialize | SessionSetInfoArgs_Deserialize;
+
+export type SessionSetInfoArgs_Deserialize = {
+	name?: string | null,
+	icon?: string | null,
+	source: NameSource,
+};
+
+export type SessionSetInfoArgs_Serialize = {
+	name: string | null,
+	icon: string | null,
+	source: NameSource,
+};
+
+export type SessionSetInfoResult = SessionSetInfoResult_Serialize | SessionSetInfoResult_Deserialize;
+
+export type SessionSetInfoResult_Deserialize = SeqEntry_Deserialize;
+
+export type SessionSetInfoResult_Serialize = SeqEntry_Serialize;
+
 export type SessionSetModeArgs = SessionSetModeArgs_Serialize | SessionSetModeArgs_Deserialize;
 
 export type SessionSetModeArgs_Deserialize = {
@@ -4032,22 +4181,6 @@ export type SessionSetModelArgs_Serialize = {
 	model: Model_Serialize,
 };
 
-export type SessionSetNameArgs = SessionSetNameArgs_Serialize | SessionSetNameArgs_Deserialize;
-
-export type SessionSetNameArgs_Deserialize = {
-	name?: string | null,
-};
-
-export type SessionSetNameArgs_Serialize = {
-	name: string | null,
-};
-
-export type SessionSetNameResult = SessionSetNameResult_Serialize | SessionSetNameResult_Deserialize;
-
-export type SessionSetNameResult_Deserialize = SeqEntry_Deserialize;
-
-export type SessionSetNameResult_Serialize = SeqEntry_Serialize;
-
 export type SessionSetServiceTierArgs = {
 	tier: ServiceTier,
 };
@@ -4063,6 +4196,22 @@ export type SessionSetThinkingResult = ThinkingLevel;
 export type SessionShakeArgs = {
 	mode: ShakeMode,
 };
+
+export type SessionSideArgs = SessionSideArgs_Serialize | SessionSideArgs_Deserialize;
+
+export type SessionSideArgs_Deserialize = {
+	request: SideRequest_Deserialize,
+};
+
+export type SessionSideArgs_Serialize = {
+	request: SideRequest_Serialize,
+};
+
+export type SessionSideResult = SessionSideResult_Serialize | SessionSideResult_Deserialize;
+
+export type SessionSideResult_Deserialize = SideResult_Deserialize;
+
+export type SessionSideResult_Serialize = SideResult_Serialize;
 
 export type SessionSkillsResult = SessionSkillsResult_Serialize | SessionSkillsResult_Deserialize;
 
@@ -4307,6 +4456,129 @@ export type ShellUnit_Serialize = {
 	/**  The equivalent tool call, as `read {json}` / `grep {json}`, when one tool call returns the same content. */
 	equivalent: string | null,
 };
+
+/**  One model request about a session, answered from its context and kept out of it. */
+export type SideRequest = SideRequest_Serialize | SideRequest_Deserialize;
+
+/**  One model request about a session, answered from its context and kept out of it. */
+export type SideRequest_Deserialize = {
+	/**  Names the request in events and `Session::cancel_side`; a UUIDv7 when absent. */
+	id?: string | null,
+	/**  The instruction or question. */
+	prompt: string,
+	/**
+	 *  A model selector as `/model` takes it. Absent, or naming the session's live model,
+	 *  sends the session's own request plus the prompt, which reuses its prompt cache.
+	 *  Another model gets the conversation serialized as text.
+	 */
+	model?: string | null,
+	/**  A JSON Schema the answer must match; the checked value is `SideResult::value`. */
+	output?: Value | null,
+	/**  The `side` entry this request continues. */
+	replyTo?: EntryId | null,
+	/**
+	 *  A purpose label (`title`, `btw`, ...) saved on the entry, the events and the usage
+	 *  kind; trimmed, blank counts as none.
+	 */
+	label?: string | null,
+	/**
+	 *  Output cap when another model answers. Ignored on the session's own model, where
+	 *  it would change the thinking budget and miss the prompt cache.
+	 */
+	maxTokens?: number | null,
+	/**
+	 *  Token budget for the conversation excerpt another model sees: the first user
+	 *  message plus the most recent messages. 8000 when absent; ignored on the session's
+	 *  own model, which always gets the whole context.
+	 */
+	contextTokens?: number | null,
+	/**  Save the exchange as a `side` entry. `false` records only its usage. */
+	record?: boolean,
+};
+
+/**  One model request about a session, answered from its context and kept out of it. */
+export type SideRequest_Serialize = {
+	/**  Names the request in events and `Session::cancel_side`; a UUIDv7 when absent. */
+	id: string | null,
+	/**  The instruction or question. */
+	prompt: string,
+	/**
+	 *  A model selector as `/model` takes it. Absent, or naming the session's live model,
+	 *  sends the session's own request plus the prompt, which reuses its prompt cache.
+	 *  Another model gets the conversation serialized as text.
+	 */
+	model: string | null,
+	/**  A JSON Schema the answer must match; the checked value is `SideResult::value`. */
+	output: Value | null,
+	/**  The `side` entry this request continues. */
+	replyTo: EntryId | null,
+	/**
+	 *  A purpose label (`title`, `btw`, ...) saved on the entry, the events and the usage
+	 *  kind; trimmed, blank counts as none.
+	 */
+	label: string | null,
+	/**
+	 *  Output cap when another model answers. Ignored on the session's own model, where
+	 *  it would change the thinking budget and miss the prompt cache.
+	 */
+	maxTokens: number | null,
+	/**
+	 *  Token budget for the conversation excerpt another model sees: the first user
+	 *  message plus the most recent messages. 8000 when absent; ignored on the session's
+	 *  own model, which always gets the whole context.
+	 */
+	contextTokens: number | null,
+	/**  Save the exchange as a `side` entry. `false` records only its usage. */
+	record: boolean,
+};
+
+/**  A side request's answer. */
+export type SideResult = SideResult_Serialize | SideResult_Deserialize;
+
+/**  A side request's answer. */
+export type SideResult_Deserialize = {
+	id: string,
+	text: string,
+	/**  The schema-checked answer of a request with an output schema. */
+	value?: Value | null,
+	/**  Every attempt's usage. */
+	usage: Usage_Deserialize,
+	/**  The saved `side` entry; `None` with `record: false`. */
+	entry?: SeqEntry_Deserialize | null,
+};
+
+/**  A side request's answer. */
+export type SideResult_Serialize = {
+	id: string,
+	text: string,
+	/**  The schema-checked answer of a request with an output schema. */
+	value: Value | null,
+	/**  Every attempt's usage. */
+	usage: Usage_Serialize,
+	/**  The saved `side` entry; `None` with `record: false`. */
+	entry: SeqEntry_Serialize | null,
+};
+
+/**  One step of a side request, carried by `SessionEvent::Side`. */
+export type SideUpdate = SideUpdate_Serialize | SideUpdate_Deserialize;
+
+/**  One step of a side request, carried by `SessionEvent::Side`. */
+export type SideUpdate_Deserialize = { type: "start"; prompt: string; replyTo?: EntryId | null; label?: string | null; model: string } | 
+/**  More answer text. Not sent for requests with an output schema. */
+{ type: "delta"; text: string } | 
+/**  The request is being sent again; discard the text received so far. */
+{ type: "restart" } | 
+/**  `entry_id` names the saved `side` entry of a recorded success. */
+{ type: "end"; entryId?: EntryId | null; error?: string | null; aborted: boolean };
+
+/**  One step of a side request, carried by `SessionEvent::Side`. */
+export type SideUpdate_Serialize = { type: "start"; prompt: string; replyTo: EntryId | null; label: string | null; model: string } | 
+/**  More answer text. Not sent for requests with an output schema. */
+{ type: "delta"; text: string } | 
+/**  The request is being sent again; discard the text received so far. */
+{ type: "restart" } | 
+/**  `entry_id` names the saved `side` entry of a recorded success. */
+{ type: "end"; entryId: EntryId | null; error: string | null; aborted: boolean };
 
 /**  One discovered skill. */
 export type Skill = Skill_Serialize | Skill_Deserialize;
@@ -5448,14 +5720,25 @@ export interface Session {
    */
   config(signal?: AbortSignal): Promise<SessionConfigResult_Serialize>;
   /**
-   * Sets the file-wide session name; newlines become spaces and blank names clear it.
-   * May be called while a run is active; this entry contributes no context message.
+   * Sets the file-wide session name and icon together. Newlines in the name become
+   * spaces; a blank name or icon clears it. The icon is a host-defined name axo stores
+   * unread. `source` records who chose them; axo stores it and enforces nothing, so a
+   * host that generates titles checks `name_source` first. May be called while a run is
+   * active; this entry contributes no context message.
    */
-  setName(name?: SessionSetNameArgs_Deserialize["name"], signal?: AbortSignal): Promise<SessionSetNameResult_Serialize>;
+  setInfo(name: SessionSetInfoArgs_Deserialize["name"], icon: SessionSetInfoArgs_Deserialize["icon"], source: SessionSetInfoArgs_Deserialize["source"], signal?: AbortSignal): Promise<SessionSetInfoResult_Serialize>;
   /**
    * The latest session name in file order, independent of the selected branch.
    */
   name(signal?: AbortSignal): Promise<SessionNameResult_Serialize>;
+  /**
+   * The latest session icon in file order, independent of the selected branch.
+   */
+  icon(signal?: AbortSignal): Promise<SessionIconResult_Serialize>;
+  /**
+   * Who set the latest name and icon; `None` when unset or unrecorded.
+   */
+  nameSource(signal?: AbortSignal): Promise<SessionNameSourceResult_Serialize>;
   // withheld: appendCustom — namespaced per caller; see the wire method
   // withheld: custom — namespaced per caller; see the wire method
   /**
@@ -5759,6 +6042,16 @@ export interface Session {
    * The receipt identifies the saved submission or parent result message.
    */
   send(to: SessionSendArgs["to"], message: SessionSendArgs["message"], steer: SessionSendArgs["steer"], signal?: AbortSignal): Promise<SessionSendResult>;
+  /**
+   * Asks the model one thing about this session without adding to its conversation.
+   * Works while a run is active and never interrupts it. Dropping the future, `shutdown`
+   * or dropping the session cancels the request; its usage is still recorded.
+   */
+  side(request: SessionSideArgs_Deserialize["request"], signal?: AbortSignal): Promise<SessionSideResult_Serialize>;
+  /**
+   * Cancels a running side request, reporting whether one had this id.
+   */
+  cancelSide(id: SessionCancelSideArgs["id"], signal?: AbortSignal): Promise<SessionCancelSideResult>;
   // withheld: invoke — the dispatcher itself
 }
 

@@ -14,6 +14,7 @@ mod host;
 mod input;
 mod jobs;
 mod models;
+mod oneshot;
 mod recovery;
 pub mod schemes;
 pub mod script;
@@ -62,17 +63,17 @@ pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_schem
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
     AcceptResultOptions, Activity, Attach, ChildHandle, ContextFilesInspection, ContextUsage, Fork,
-    HostDelivery, HostMessage, InlineSpec, LiveSnapshot, MaintenanceKind, NavigateOptions,
-    PendingNestedCall, PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput,
-    RecoveryPolicy, Registrations, ResultResolution, Session, SessionEvent, SessionEventKind,
-    SessionOptions, SessionToolInfo, ShakeMode, SpawnContext, SpawnDecision, SpawnHook,
-    SpawnOrigin, SpawnRequest, SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest, ToolPolicy,
-    ToolScope,
+    HostDelivery, HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind,
+    NavigateOptions, PendingNestedCall, PendingResult, PromptInspection, PromptRequest,
+    PromptResult, QueuedInput, RecoveryPolicy, Registrations, ResultResolution, Session,
+    SessionEvent, SessionEventKind, SessionOptions, SessionToolInfo, ShakeMode, SideRequest,
+    SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
+    SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest, ToolPolicy, ToolScope,
 };
 pub use store::{
     CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION, Header,
-    JsonlStore, ModeRestore, ProjectedSource, Projection, RosterEntry, RunOutcome, SeqEntry,
-    SessionInfo, SessionStore, SessionWriter, SpawnLink, SubmissionKind, SubmittedCustom,
+    JsonlStore, ModeRestore, NameSource, ProjectedSource, Projection, RosterEntry, RunOutcome,
+    SeqEntry, SessionInfo, SessionStore, SessionWriter, SpawnLink, SubmissionKind, SubmittedCustom,
     TIMESTAMP_FORMAT, TeamLink, TeamRef, project,
 };
 pub use tools::{

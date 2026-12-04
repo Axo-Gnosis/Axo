@@ -19,7 +19,7 @@ use crate::store::{self, Entry, EntryBase, EntryId, Projection, SeqEntry, Sessio
 pub(crate) struct View {
     pub(crate) entries: Vec<SeqEntry>,
     pub(crate) projection: Projection,
-    /// Bumped by every entry except `submission`, `usage`, `model_change`,
+    /// Bumped by every entry except `submission`, `usage`, `side`, `model_change`,
     /// `thinking_level_change`, `service_tier_change`, `agent_change` and `mode_change`,
     /// so work prepared from one view commits only while the transcript it read is unchanged.
     pub(crate) revision: u64,
@@ -296,6 +296,7 @@ async fn commit(
                     Entry::Submission { .. }
                         | Entry::SubmissionWithdrawn { .. }
                         | Entry::Usage { .. }
+                        | Entry::Side { .. }
                         | Entry::ModelChange { .. }
                         | Entry::AgentChange { .. }
                         | Entry::ModeChange { .. }

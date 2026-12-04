@@ -7,7 +7,7 @@
 axo reads the ecosystem files itself; everything else arrives from the host, in whatever names, locations, and formats the host chooses (see [`configuration.md`](configuration.md#configuration-source-axoconfigsource)):
 
 - **Context files (`AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.agents/AGENTS.md`, plus any path enabled in `settings.contextFiles`):** Add persona, architecture notes, and coding rules at the repository root or in subdirectories (loaded on demand when `read`, `write`, or `edit` touches that subtree). User-wide files come from the host as `UserConfig::context_files`, and `~/.agents/AGENTS.md` with `homeAgentsDir: true`. See [`prompts-and-context.md`](prompts-and-context.md#context-files-cratesaxosrccontextfilesrs).
-- **Prompt overrides (`ConfigLayer::prompts`):** The user and project layers may override `SYSTEM`, `WORK`, `PROSE`, or the summarizer prompts (`SUMMARY`, `COMPACTION`, `COMPACTION_UPDATE`, `COMPACTION_SPLIT_TURN`, `BRANCH_SUMMARY`); the project's override wins per name. An empty `SYSTEM`, `WORK`, or `PROSE` override disables that prompt section, an empty summarizer override keeps the bundled prompt with a `Diagnostic`, and a name outside `PROMPT_NAMES` is an `Error::Config`.
+- **Prompt overrides (`ConfigLayer::prompts`):** The user and project layers may override `SYSTEM`, `WORK`, `PROSE`, the summarizer prompts (`SUMMARY`, `COMPACTION`, `COMPACTION_UPDATE`, `COMPACTION_SPLIT_TURN`, `BRANCH_SUMMARY`), or the side-request rules (`SIDE`); the project's override wins per name. An empty `SYSTEM`, `WORK`, or `PROSE` override disables that prompt section, an empty summarizer or `SIDE` override keeps the bundled prompt with a `Diagnostic`, and a name outside `PROMPT_NAMES` is an `Error::Config`.
 - **Skills (`.agents/skills/<name>/SKILL.md`, host skill roots, and `~/.agents/skills/<name>/SKILL.md`):** Package task instructions and reference files that the model reads on demand from `<available_skills>` or the user invokes inline with `/<name> [args]`. Roots are searched in order: project `.agents/skills`, allowed project `ConfigLayer::skill_roots`, user `ConfigLayer::skill_roots`, then `~/.agents/skills` (only with `homeAgentsDir: true`). Project skills require `Read` or `Trust` and the user's `project.files.skills`; explicit project roots also require acquisition through `project.files.config`. Optional `argument-hint` frontmatter is the placeholder apps show after `/<name>`; a skill named like a built-in command gets a warning diagnostic and is left out of the command catalog. See [`prompts-and-context.md`](prompts-and-context.md#skills-cratesaxosrccontextskillsrs).
 - **Custom providers and model patches (`axo_ai::ModelsConfig`):** The host's `ModelsConfig` registers OpenAI- or Anthropic-compatible endpoints, custom headers, literal or `$ENV` API keys, and per-model overrides (`contextWindow`, `maxTokens`, `reasoning`, `thinkingLevelMap`, `serviceTiers`, `cost`, `compat`). Config values starting with `!` are rejected; hosts resolve command-based secrets before passing configuration. See [`configuration.md`](configuration.md#models-axo_aimodelsconfig--credentials).
 - **Agent definitions:** Supply `*.md` files with YAML frontmatter in `ConfigLayer::agent_roots` (project roots require `Trust`), or `AgentSpec` values through `Definitions::agents`. Select a root persona with `SessionOptions::agent`; its body, tool allowlist, context-file switches, and section removals configure the session. See [Agent definitions](prompts-and-context.md#agent-definitions).
@@ -187,8 +187,10 @@ Local commands (`bash`, dev-shell capture, and host tools using `SessionTools::s
 | `set_model` | `async fn set_model(&self, model: Model) -> Result<(), Error>` | On a model change, appends `Entry::ModelChange`, plus `ThinkingLevelChange` if thinking is clamped and `ServiceTierChange` if the tier resets. Once written, the selection applies to the next request; allowed during maintenance, which it never invalidates |
 | `set_thinking` | `async fn set_thinking(&self, level: ThinkingLevel) -> Result<ThinkingLevel, Error>` | Clamps `level` to the current model, appends `Entry::ThinkingLevelChange` when changed (applied once written), and returns the applied level |
 | `set_service_tier` | `async fn set_service_tier(&self, tier: ServiceTier) -> Result<ServiceTier, Error>` | Appends `Entry::ServiceTierChange` when the choice changes, then applies it from the next request. Returns the tier the current model applies |
-| `set_name` | `async fn set_name(&self, name: Option<String>) -> Result<SeqEntry, Error>` | Appends `Entry::SessionInfo` at the current position; replaces newlines with spaces, trims, and treats an empty name as `None`. May run at any time; adds no model-context messages |
-| `name` | `fn name(&self) -> Option<String>` | Returns the latest session name in file order, globally rather than scoped to the current branch |
+| `set_info` | `async fn set_info(&self, name: Option<String>, icon: Option<String>, source: NameSource) -> Result<SeqEntry, Error>` | Appends one `Entry::SessionInfo` holding the name and icon together (a whole replace: a rename that should keep the icon passes the current one back). Replaces newlines in the name with spaces, trims both, and treats blank values as `None`. The icon is a host-defined name axo stores unread. `source` (`User` or `Generated`) records who chose them; axo records it and enforces nothing, so a host that generates titles checks `name_source` before writing. May run at any time; adds no model-context messages |
+| `name` / `icon` / `name_source` | `fn name(&self) -> Option<String>`<br>`fn icon(&self) -> Option<String>`<br>`fn name_source(&self) -> Option<NameSource>` | The latest session name, icon and their source in file order, globally rather than scoped to the current branch. `name_source` is `None` when unset or written before axo recorded it |
+| `side` | `async fn side(&self, request: SideRequest) -> Result<SideResult, Error>` | Asks the model one thing about the session without adding to its conversation; works during a run and on any session. See [Side requests](#side-requests) |
+| `cancel_side` | `fn cancel_side(&self, id: &str) -> bool` | Cancels a running side request, reporting whether one had this id |
 | `append_custom` | `async fn append_custom(&self, custom_type: &str, data: Option<Value>) -> Result<SeqEntry, Error>` | Appends `Entry::Custom` at the current position. May run at any time; adds no model-context messages. Rejects an empty `custom_type` with `Error::InvalidInput` |
 | `custom` | `fn custom(&self, custom_type: &str) -> Option<Value>` | Returns the latest data of that type on the current root-to-leaf path (branch-scoped), or `None` if absent or the latest entry has no data |
 | `script_store` | `fn script_store(&self) -> BTreeMap<String, Value>` | The `codemode` script store on the current branch, as the next script would `load` it: every `Entry::ScriptStore` on the root-to-leaf path folded in order |
@@ -426,6 +428,57 @@ A submission that breaks a rule returns `Error::InvalidInput` naming the questio
 
 `SessionEvent::Context` refreshes this state after assistant responses, context rewrites, and model or persona changes. Use the snapshot as the initial value and subsequent events as replacements. `LiveSnapshot::auto_paused` and `SessionEvent::AutoPaused { paused }` similarly expose whether automatic continuation is paused; this is separate from whether a run is currently active, and from whether jobs are running. A Stop during a run sets the pause when pressed, and a run that fails (error, interruption, persist or journal failure) sets it when it settles; user input, a host `Steer` / `FollowUp`, or `Session::resume_wakes` clears it, while incoming teammate mail stays queued unread without clearing it (see [Queued input for hosts](#queued-input-for-hosts) and [Background Job Durability](sessions-and-compaction.md#background-job-durability)).
 
+### Side requests
+
+`Session::side(SideRequest)` sends one model request that sees the session's context and returns text or schema-checked JSON. The exchange never enters the model's context, the call works while a run is active without interrupting it, and any session (root, fork or child) takes one. Hosts build titles, `/btw` questions or commit-message suggestions on it; axo ships no prompt, trigger or vocabulary for any of them.
+
+`SideRequest` fields (wire camelCase; unknown fields are rejected):
+
+| Field | Meaning |
+| :--- | :--- |
+| `id` | Names the request in events and `cancel_side`; a UUIDv7 when absent. A duplicate of a running id is `Error::InvalidInput` |
+| `prompt` | The instruction or question; blank is `Error::InvalidInput` |
+| `model` | A model selector as `/model` takes it. Absent, or naming the live model, picks **live** mode; any other model picks **separate** mode |
+| `output` | A JSON Schema the answer must match; an invalid schema is `Error::InvalidInput`. The checked value is `SideResult::value` |
+| `reply_to` | The `side` entry this request continues, making a thread. An id that is not a `side` entry is `Error::EntryNotFound` |
+| `label` | A purpose label (`title`, `btw`, ...) saved on the entry and events and in the usage kind; blank counts as none |
+| `max_tokens` | Output cap, separate mode only |
+| `context_tokens` | Excerpt budget for separate mode; 8000 when absent |
+| `record` | `true` (default) saves a `side` entry; `false` records only its usage |
+
+The resolved model picks the mode:
+
+| | **Live** (the session's live model) | **Separate** (any other model) |
+| :--- | :--- | :--- |
+| Transcript | The session's own request (its projected messages, system prompt and tools included), then the thread, then the prompt. The side rules, in `<side-request>`, open the first user message after the session's request: the oldest replayed thread prompt, or the prompt itself when there is no thread. Earlier thread turns thus stay byte-identical, so a follow-up reads the cache the previous side request wrote | The side rules as the system prompt, then one user message holding a `<conversation>` excerpt plus the first prompt, then the rest of the thread. The excerpt is the first user message plus the most recent messages within `context_tokens`, with a count of the omitted ones |
+| `max_tokens` | Ignored: it clamps the thinking budget, which changes the cache key | The request's, if any |
+| Thinking / tier | The session's live values unless the selector carries a suffix | The selector's suffixes, else the defaults |
+| Cache | The session's `session_id` and cache retention, so the request reads the session's prompt cache | A fresh `session_id` and no cache write |
+| `tool_choice` | Unset (changing it invalidates the cached messages); tools stay attached and the rules forbid using them | Unset; the transcript has no tools |
+
+The answer pipeline: transient provider errors retry under `retry` settings; the reply's text is the answer and tool calls in it are discarded, never run and never re-sent with different settings (a re-send would miss the cache). Blank text with a tool call fails as "the model tried to call a tool", other blank text as empty, and a `Length` stop as cut off. With `output`, an optional code fence is stripped and the JSON is parsed and validated; on a mismatch the request is sent once more with the bad reply and the validation errors appended, and a second mismatch fails. `SideResult::usage` sums every attempt.
+
+| Outcome | Journal |
+| :--- | :--- |
+| Success, `record: true` | `Entry::Side` (carries the usage) |
+| Success, `record: false` | `Entry::Usage { kind, note: None }` |
+| Failure or abort | `Entry::Usage { kind, note: Some(error) }` |
+
+`Entry::Usage` rows are written only when the request reported non-zero usage. A failed or aborted request is live-only: its prompt, partial text and error reach the host through `SideUpdate` and the `side` error, and the file keeps only the usage row, so a host that wants to redraw a failed question after reopen keeps it itself. A `side` entry or usage row written before the session's first prompt is buffered with the other pre-file entries and reaches disk when that prompt creates the file.
+
+`kind` is `side`, or `side:<label>` when labelled (the label is trimmed; a blank one counts as none). The side rules are the `SIDE` prompt, which hosts may override (see [Prompts and context](prompts-and-context.md)). A `side` entry does not move the journal revision, so it never invalidates a compaction in preparation.
+
+Threads rebase: every request rebuilds the session's context as it is now and replays the thread's stored prompts and answers (the newest 20 exchanges) after it. `reply_to` may name a `side` entry on any branch of the file, like the session name. `side` entries sit on the entry path like any other entry: `fork` copies the `side` entries on the fork path with their ids. A `reply_to` link to a `side` entry on another branch is not copied, and a thread replayed in the fork ends at the first missing link.
+
+While a request runs, `SessionEvent::Side { id, update }` reports `SideUpdate::Start { prompt, reply_to, label, model }`, `Delta { text }` (not for requests with `output`), `Restart` (the request is being sent again: discard the streamed text), and `End { entry_id, error, aborted }`. `LiveSnapshot::sides` lists the running requests as `LiveSide` values with the text streamed so far.
+
+Cancellation: `cancel_side`, dropping the `side` future, `shutdown`, or dropping the session cancels a request, which ends with `Error::SideAborted` and still records its usage. A cancel that arrives while the answer is already being saved does not undo it; the request ends as a success. A request started after `shutdown` fails with `Error::SideAborted`. `abort` (the user's Stop) leaves side requests running. Failures are `Error::Side` (invalid or empty response, schema mismatch, a context too large for the model), `Error::SideAborted`, or `Error::Completion` for a provider error retries did not clear.
+
+Two host recipes:
+
+- **Title and icon.** Skip when `name_source()` is `Some(NameSource::User)`. Call `side` with `model: "@fast"` (a small model sees only the excerpt), `label: "title"`, `record: false`, and an `output` schema such as `{ title: string (maxLength 60), iconKeywords: string[] }`. Match the keywords against the host's icon pack tags, check `name_source()` again, then `set_info(title, icon, NameSource::Generated)`.
+- **`/btw`.** Call `side` with no `model`, so it reads the session's prompt cache; continue the thread with `reply_to` naming the previous answer's entry. Render live answers from `SessionEvent::Side` and saved ones from `Entry::Side`.
+
 ### `SessionEvent`
 
 Emitted by `attach().events` (`broadcast::Receiver<Arc<SessionEvent>>`; every receiver shares one allocation per event, so match through the `Arc`):
@@ -450,10 +503,11 @@ Emitted by `attach().events` (`broadcast::Receiver<Arc<SessionEvent>>`; every re
 | `EffectiveMode` | `mode: Option<String>` | Mode now governing request-boundary instructions and tool limits, distinct from the selected `Mode` |
 | `ModeResult` | `call_id: String`, `mode: String`, `result: Value`, `awaiting_review: bool` | Valid mode result; only `awaiting_review: true` requires a host decision and appears in the pending snapshot |
 | `ModeResultResolved` | `call_id: String`, `outcome: ResultResolution` | Review removed after a decision (`Accepted`, `Revised`, `Dismissed`), superseding mode change (`Superseded`), queued steer (`Steered`), or cancellation (`Withdrawn`); remove its UI item. The tool's persisted result may follow later |
+| `Side` | `id: String`, `update: SideUpdate` | A side request started, streamed text, restarted, or ended; see [Side requests](#side-requests) |
 
 `SessionEvent::kind()` returns the `SessionEventKind` tag without serializing the payload, for filtering. The tag serializes in camelCase.
 
-Events arrive in one total order per session. `attach` subscribes while holding the journal, live, mode, job-registry, and tree-usage locks, then captures pending questions and results. State-valued events such as `Job`, `Context`, `AutoPaused`, and `TreeUsage` may repeat a value the snapshot already holds. Pending-review events can overlap their snapshot: upsert `ModeResult` by call id and remove on `ModeResultResolved`; reattach after broadcast lag to rebuild live state.
+Events arrive in one total order per session. `attach` subscribes while holding the journal, live, mode, job-registry, tree-usage, and side-request locks, then captures pending questions and results. State-valued events such as `Job`, `Context`, `AutoPaused`, and `TreeUsage` may repeat a value the snapshot already holds. Pending-review events can overlap their snapshot: upsert `ModeResult` by call id and remove on `ModeResultResolved`. Side requests do not overlap their snapshot: seed from `LiveSnapshot::sides`, then apply events in order: `Start` adds a row, `Delta` appends its text, `Restart` clears the text, `End` removes the row. Reattach after broadcast lag to rebuild live state.
 
 `AgentEvent::ToolExecutionStart`, `ToolExecutionUpdate`, and `ToolExecutionEnd` have `parent_call_id: Option<String>` (wire `parentCallId`), set to the model-issued call id for nested calls. The end event also reports `invocation: Option<ToolInvocationId>` and `duration_ms: Option<u64>` (wire `durationMs`) when the call ran; synthetic results may omit them. Nested events can interleave with loop events, but each call starts before its updates and end. On attach, use `LiveSnapshot::pending_nested_calls` (each `PendingNestedCall` holds the parent id and `call`), separate from `pending_tool_calls`. Finished nested calls are journaled as `Entry::NestedToolCall`, not as transcript messages. A nested end event's `result` carries `content`, `details`, and `is_error` but never `structured_content`: the typed value reaches only the calling tool (`Calls::call`) and in-process `ToolHooks`, not events or extension tool policies. The end event is sent even when its journal append fails, so a nested call never stays pending.
 

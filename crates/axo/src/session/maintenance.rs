@@ -214,7 +214,21 @@ impl SessionHooks {
         usage: Usage,
         note: Option<String>,
     ) -> Result<(), Error> {
-        if usage == Usage::default() || self.shutdown.load(Ordering::Acquire) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.record_usage(kind, model, usage, note).await
+    }
+
+    /// Appends a `usage` entry for non-zero `usage`, even during shutdown.
+    pub(super) async fn record_usage(
+        &self,
+        kind: &str,
+        model: &Model,
+        usage: Usage,
+        note: Option<String>,
+    ) -> Result<(), Error> {
+        if usage == Usage::default() {
             return Ok(());
         }
         self.append(vec![Entry::Usage {

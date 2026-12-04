@@ -1,7 +1,7 @@
 //! The default [`SessionStore`]: one JSONL file per session under
 //! `<root>/--<encoded cwd>--/` (pi `session-manager.ts:589-594`, `1079-1080`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -14,7 +14,7 @@ use axo_ai::Message;
 use axo_macros::expose;
 use serde_json::Value;
 
-use super::{Entry, Header, SeqEntry, SessionInfo, SessionStore, SessionWriter};
+use super::{Entry, Header, NameSource, SeqEntry, SessionInfo, SessionStore, SessionWriter};
 use crate::error::Error;
 
 const MAX_CHECKPOINTS: usize = 32;
@@ -47,9 +47,21 @@ struct PageCheckpoint {
     offset: u64,
 }
 
+/// Where a listing last stopped scanning one session file for `session_info`.
+#[derive(Clone, Default)]
+struct InfoScan {
+    identity: (u64, u64),
+    /// Byte offset after the last complete line scanned.
+    offset: u64,
+    name: Option<String>,
+    icon: Option<String>,
+    source: Option<NameSource>,
+}
+
 pub struct JsonlStore {
     root: PathBuf,
     checkpoints: Arc<Mutex<VecDeque<PageCheckpoint>>>,
+    infos: Arc<Mutex<HashMap<PathBuf, InfoScan>>>,
 }
 
 #[expose]
@@ -60,6 +72,7 @@ impl JsonlStore {
         Self {
             root,
             checkpoints: Arc::default(),
+            infos: Arc::default(),
         }
     }
 
@@ -163,6 +176,53 @@ fn header_line(path: &Path, file: File) -> Result<Header, Error> {
         .read_line(&mut line)
         .map_err(|err| io_error(path, err))?;
     parse_header(path, line.strip_suffix('\n').unwrap_or(&line).as_bytes())
+}
+
+/// The header, and the latest `session_info` name and icon, continuing from `known`
+/// when it describes this same file.
+// ponytail: the first listing in a process reads every file whole; persist a sidecar index if cold listings get slow
+fn header_and_info(
+    path: &Path,
+    file: File,
+    identity: (u64, u64),
+    len: u64,
+    known: Option<InfoScan>,
+) -> Result<(Header, InfoScan), Error> {
+    let io = |err| io_error(path, err);
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let header_len = reader.read_until(b'\n', &mut line).map_err(io)? as u64;
+    let header = parse_header(path, line.strip_suffix(b"\n").unwrap_or(&line))?;
+    let mut scan = match known {
+        Some(known)
+            if known.identity == identity && known.offset >= header_len && known.offset <= len =>
+        {
+            reader.seek(SeekFrom::Start(known.offset)).map_err(io)?;
+            known
+        }
+        _ => InfoScan {
+            identity,
+            offset: header_len,
+            ..InfoScan::default()
+        },
+    };
+    loop {
+        line.clear();
+        let bytes = reader.read_until(b'\n', &mut line).map_err(io)?;
+        // Stop before a line still being written; the next listing rereads it.
+        if bytes == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        scan.offset += bytes as u64;
+        if line.windows(14).any(|window| window == b"\"session_info\"")
+            && let Ok(Entry::SessionInfo {
+                name, icon, source, ..
+            }) = serde_json::from_slice::<Entry>(&line)
+        {
+            (scan.name, scan.icon, scan.source) = (name, icon, source);
+        }
+    }
+    Ok((header, scan))
 }
 
 #[async_trait]
@@ -330,6 +390,7 @@ impl SessionStore for JsonlStore {
 
     async fn list(&self, cwd: &Path) -> Result<Vec<SessionInfo>, Error> {
         let dir = self.session_dir(cwd);
+        let infos = Arc::clone(&self.infos);
         blocking(&dir.clone(), move || {
             let read_dir = match fs::read_dir(&dir) {
                 Ok(read_dir) => read_dir,
@@ -337,11 +398,13 @@ impl SessionStore for JsonlStore {
                 Err(err) => return Err(io_error(&dir, err)),
             };
             let mut sessions = Vec::new();
+            let mut seen = HashSet::new();
             for dir_entry in read_dir {
                 let path = dir_entry.map_err(|err| io_error(&dir, err))?.path();
                 if path.extension().is_none_or(|ext| ext != "jsonl") {
                     continue;
                 }
+                seen.insert(path.clone());
                 let info = File::open(&path)
                     .map_err(|err| io_error(&path, err))
                     .and_then(|file| {
@@ -357,10 +420,22 @@ impl SessionStore for JsonlStore {
                                 ),
                             )
                         })?;
-                        Ok((key, modified_at, header_line(&path, file)?))
+                        let known = infos
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get(&path)
+                            .cloned();
+                        let identity = (meta.dev(), meta.ino());
+                        let (header, scan) =
+                            header_and_info(&path, file, identity, meta.len(), known)?;
+                        infos
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(path.clone(), scan.clone());
+                        Ok((key, modified_at, header, scan))
                     });
                 match info {
-                    Ok((key, modified_at, header)) => sessions.push((
+                    Ok((key, modified_at, header, scan)) => sessions.push((
                         key,
                         SessionInfo {
                             path,
@@ -369,12 +444,20 @@ impl SessionStore for JsonlStore {
                             cwd: header.cwd,
                             parent_session: header.parent_session,
                             spawn: header.spawn,
+                            name: scan.name,
+                            icon: scan.icon,
+                            source: scan.source,
                             modified_at,
                         },
                     )),
                     Err(err) => tracing::warn!(path = %path.display(), %err, "skipping unreadable session file"),
                 }
             }
+            // Forget files deleted or moved out of this directory since the last listing.
+            infos
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|path, _| path.parent() != Some(dir.as_path()) || seen.contains(path));
             sessions.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
             Ok(sessions.into_iter().map(|(_, info)| info).collect())
         })

@@ -447,6 +447,36 @@ pub enum Entry {
         base: EntryBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Host-defined icon name; axo never interprets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        /// Who set this name and icon; absent in files written before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<NameSource>,
+    },
+    /// One side request's exchange (`Session::side`); never in context.
+    Side {
+        #[serde(flatten)]
+        base: EntryBase,
+        /// The request id its events carried.
+        side_id: String,
+        prompt: String,
+        text: String,
+        /// The schema-checked answer of a request with an output schema.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Value>,
+        /// The `side` entry this one replies to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<EntryId>,
+        /// The host's purpose label (`title`, `btw`, ...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// The last entry in the journal when the context was read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_at: Option<EntryId>,
+        provider: String,
+        model: String,
+        usage: Usage,
     },
     /// A navigation: the position moves to `base.parent_id` (`None` = before
     /// the first entry). Produces no message.
@@ -615,7 +645,7 @@ impl Entry {
                 message: AgentMessage::Llm(Message::Assistant(message)),
                 ..
             } => Some(&message.usage),
-            Self::Usage { usage, .. } => Some(usage),
+            Self::Usage { usage, .. } | Self::Side { usage, .. } => Some(usage),
             Self::Compaction { usage, .. } | Self::BranchSummary { usage, .. } => usage.as_ref(),
             _ => None,
         }
@@ -673,6 +703,7 @@ impl Entry {
             | Entry::ContextEdit { base, .. }
             | Entry::Label { base, .. }
             | Entry::SessionInfo { base, .. }
+            | Entry::Side { base, .. }
             | Entry::Leaf { base }
             | Entry::RunStart { base, .. }
             | Entry::RunEnd { base, .. }
@@ -705,6 +736,7 @@ impl Entry {
             | Entry::ContextEdit { base, .. }
             | Entry::Label { base, .. }
             | Entry::SessionInfo { base, .. }
+            | Entry::Side { base, .. }
             | Entry::Leaf { base }
             | Entry::RunStart { base, .. }
             | Entry::RunEnd { base, .. }
@@ -757,6 +789,16 @@ pub enum RunOutcome {
     Interrupted,
 }
 
+/// Who set a session's name and icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSource {
+    /// Typed or picked by the user.
+    User,
+    /// Written by a model.
+    Generated,
+}
+
 /// What started a compaction checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
@@ -796,7 +838,8 @@ pub struct SeqEntry {
     pub entry: Entry,
 }
 
-/// One listed session, built from its header line and file metadata.
+/// One listed session, built from its header line, its latest `session_info` entry and
+/// file metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -806,6 +849,9 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
     pub parent_session: Option<PathBuf>,
     pub spawn: Option<SpawnLink>,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub source: Option<NameSource>,
     /// File modification time in Unix milliseconds.
     pub modified_at: i64,
 }

@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigSource;
 use crate::ext::Caller;
-use crate::{Axo, CompletionDetails, EffectiveConfig, Error, ProjectAccess};
+use crate::{Axo, EffectiveConfig, Error, ProjectAccess};
 
 /// A single model request, independent of any session.
 #[derive(Debug, Clone, Deserialize, specta::Type)]
@@ -149,16 +149,7 @@ async fn collect_completion(
         match event {
             AssistantEvent::Done { message, .. } => return Ok(message),
             AssistantEvent::Error { message, .. } => {
-                return Err(Error::Completion {
-                    message: message
-                        .error_message
-                        .unwrap_or_else(|| "completion failed".into()),
-                    details: Some(Box::new(CompletionDetails {
-                        failure: message.failure,
-                        usage: message.usage,
-                        stop_reason: message.stop_reason,
-                    })),
-                });
+                return Err(Error::completion(message, "completion failed"));
             }
             _ => {}
         }

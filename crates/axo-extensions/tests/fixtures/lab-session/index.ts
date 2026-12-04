@@ -120,7 +120,7 @@ const activate: Extension = ({ dataDir, host, models, session: getSession }) => 
       const id = page.entries.at(-1)?.entry.id;
       if (typeof id !== "string") throw new Error("no entry ID to fork at");
       const receipt = await host.forkSession(session.id, id);
-      await getSession(receipt.session).setName("forked");
+      await getSession(receipt.session).setInfo("forked", undefined, "user");
       await session.post({ customType: "lab", text: receipt.session, display: true, delivery: "quiet" });
     },
     async "plan-task"(args, session) {

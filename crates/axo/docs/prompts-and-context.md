@@ -78,7 +78,7 @@ Host section names in `SessionOptions::host.sections` and `SessionOptions::layer
 
 ## Prompt Overrides (`EffectiveConfig::prompts`)
 
-axo discovers no prompt-override files of its own (agent definition bodies are separate, below). The host supplies overrides through `ConfigSource` as `ConfigLayer::prompts`, keyed by a `PROMPT_NAMES` entry (`SYSTEM`, `WORK`, `PROSE`, `SUMMARY`, `COMPACTION`, `COMPACTION_UPDATE`, `COMPACTION_SPLIT_TURN`, `BRANCH_SUMMARY`), each a `PromptOverride { origin, text }`:
+axo discovers no prompt-override files of its own (agent definition bodies are separate, below). The host supplies overrides through `ConfigSource` as `ConfigLayer::prompts`, keyed by a `PROMPT_NAMES` entry (`SYSTEM`, `WORK`, `PROSE`, `SUMMARY`, `COMPACTION`, `COMPACTION_UPDATE`, `COMPACTION_SPLIT_TURN`, `BRANCH_SUMMARY`, `SIDE`), each a `PromptOverride { origin, text }`:
 - `EffectiveConfig::resolve` trims every text and applies the user layer's overrides, then the project layer's when project access is `Read` or `Trust` and the user's `project.files.config` is `true`; the project wins per name. Under `Ignore`, or with `project.files.config: false`, the project layer is never requested.
 - A key outside `PROMPT_NAMES` fails session start with `Error::Config` naming that override's `origin`.
 - A missing key means no override. An unreadable prompt is the host's error to report from `ConfigSource`; axo never sees a file.
@@ -104,7 +104,15 @@ Taken from the session's override snapshot when a session starts (`crates/axo/sr
 | `COMPACTION_SPLIT_TURN` | `crates/axo/prompts/COMPACTION_SPLIT_TURN.md` | Summarizing the prefix of a split turn |
 | `BRANCH_SUMMARY` | `crates/axo/prompts/BRANCH_SUMMARY.md` | Summarizing an abandoned branch during `Session::navigate` with `summarize: true` |
 
-If a summarizer override is empty or whitespace-only, `SummaryPrompts::load` records a `Diagnostic` whose `origin` is `DiagnosticOrigin::Host` with the override's origin label (`"empty summary prompt ignored; using the bundled prompt"`) and keeps the bundled prompt. Diagnostics about files axo read (context files, skills, the docs directory) carry `DiagnosticOrigin::Path` instead; `origin` is `None` when the problem has no location.
+### Side-request rules (`SIDE`)
+
+| Name | Bundled default | Used for |
+| :--- | :--- | :--- |
+| `SIDE` | `crates/axo/prompts/SIDE.md` | The rules every side request (`Session::side`) carries: the system prompt in separate mode, and inside `<side-request>` in live mode |
+
+axo also appends a fixed instruction carrying the JSON Schema to a request with `output`, and, on a schema mismatch, a fixed repair message; neither is overridable. See [Side requests](extending.md#side-requests).
+
+If a summarizer or `SIDE` override is empty or whitespace-only, the session records a `Diagnostic` whose `origin` is `DiagnosticOrigin::Host` with the override's origin label (`"empty summary prompt ignored; using the bundled prompt"`, or `"empty side prompt ignored; using the bundled prompt"`) and keeps the bundled prompt. Diagnostics about files axo read (context files, skills, the docs directory) carry `DiagnosticOrigin::Path` instead; `origin` is `None` when the problem has no location.
 
 ## Context Files (`crates/axo/src/context/files.rs`)
 

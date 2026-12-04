@@ -5,19 +5,17 @@ use std::sync::Arc;
 use axo_agent::AgentMessage;
 use axo_ai::estimate::{estimate_message_tokens, estimate_text_tokens};
 use axo_ai::{
-    Accumulator, CacheRetention, Message, Model, SimpleStreamOptions, StopReason, Streamer,
-    SystemMessage, TextBlock, ThinkingLevel, ToolChoice, Transcript, Usage, UserBlock, UserMessage,
-    is_context_overflow, now_ms,
+    CacheRetention, Message, Model, SimpleStreamOptions, StopReason, Streamer, SystemMessage,
+    TextBlock, ThinkingLevel, ToolChoice, Transcript, Usage,
 };
-use futures::StreamExt;
 use indexmap::IndexMap;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{PromptOverride, RetrySettings, SummaryRequest};
-use crate::context::prompt::escape_wrappers;
-use crate::context::{Diagnostic, DiagnosticOrigin, lower_messages};
-use crate::recovery::retry_delay;
-use crate::tools::truncate::truncate_line;
+use crate::context::Diagnostic;
+use crate::context::conversation::{lowered, serialize, user};
+use crate::context::prompt::{escape_wrappers, required_prompt};
+use crate::oneshot::{Failure, OneShot};
 use crate::{Error, SessionEvent};
 
 const TOO_LARGE: &str = "Separate compaction cannot fit this model's context window. Rewind to an earlier point in the session and compact there.";
@@ -59,16 +57,8 @@ impl SummaryPrompts {
         name: &str,
     ) -> (Self, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
-        let mut load = |name: &str, bundled: &str| match prompts.get(name) {
-            Some(prompt) if !prompt.text.is_empty() => prompt.text.clone(),
-            Some(prompt) => {
-                diagnostics.push(Diagnostic {
-                    origin: Some(DiagnosticOrigin::Host(prompt.origin.clone())),
-                    message: "empty summary prompt ignored; using the bundled prompt".into(),
-                });
-                bundled.trim().to_owned()
-            }
-            None => bundled.trim().to_owned(),
+        let mut load = |name: &str, bundled: &str| {
+            required_prompt(prompts, name, "summary", bundled, &mut diagnostics)
         };
         let prompts = Self {
             rules: load(
@@ -153,127 +143,6 @@ impl SummaryFailure {
             ..Self::new("Maintenance aborted", true)
         }
     }
-}
-
-fn user(text: String) -> Message {
-    Message::User(UserMessage {
-        content: vec![UserBlock::Text { text }],
-        timestamp: now_ms(),
-    })
-}
-
-pub(crate) fn lowered(messages: &[AgentMessage]) -> Vec<Message> {
-    Transcript::new(lower_messages(messages.to_vec())).into_messages()
-}
-
-fn content_text(content: &[UserBlock]) -> String {
-    content
-        .iter()
-        .filter_map(UserBlock::as_text)
-        .collect::<Vec<_>>()
-        .join("")
-}
-
-fn tool_text(text: &str) -> String {
-    let units = text.encode_utf16().count();
-    if units <= 2000 {
-        return text.to_owned();
-    }
-    // Rust strings cannot end in half a surrogate pair. Keep the entire prefix below
-    // pi's UTF-16 ceiling and report the exact omitted UTF-16 character count.
-    let mut kept = 0;
-    let end = text
-        .char_indices()
-        .find_map(|(offset, ch)| {
-            if kept + ch.len_utf16() > 2000 {
-                Some(offset)
-            } else {
-                kept += ch.len_utf16();
-                None
-            }
-        })
-        .unwrap_or(text.len());
-    format!(
-        "{}\n\n[... {} more characters truncated]",
-        &text[..end],
-        units - kept
-    )
-}
-
-/// How a rendered conversation shows tool calls and results.
-#[derive(Clone, Copy)]
-pub(crate) enum ToolDetail {
-    /// Summarizer input: each call's rendered `name(args)` and each result capped at 2000 UTF-16 units (`tool_text`).
-    Capped,
-    /// `agent://…/transcript`: each call and each result cut to one line of at most 200 chars.
-    OneLine,
-}
-
-fn serialize(messages: &[Message]) -> String {
-    escape_wrappers(&render_conversation(messages, ToolDetail::Capped)).into_owned()
-}
-
-/// `[User]: …`, `[Assistant]: …`, `[Assistant tool calls]: a(k=v); b(…)`, `[Tool result]: …`,
-/// joined by blank lines; system messages skipped.
-pub(crate) fn render_conversation(messages: &[Message], detail: ToolDetail) -> String {
-    let mut parts = Vec::new();
-    for message in messages {
-        match message {
-            Message::User(message) => {
-                let text = content_text(&message.content);
-                if !text.is_empty() {
-                    parts.push(format!("[User]: {text}"));
-                }
-            }
-            Message::Assistant(message) => {
-                let text = message.text();
-                if !text.is_empty() {
-                    parts.push(format!("[Assistant]: {text}"));
-                }
-                let calls: Vec<_> = message
-                    .tool_calls()
-                    .map(|call| {
-                        let args = call
-                            .arguments
-                            .iter()
-                            .map(|(key, value)| format!("{key}={value}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let text = format!("{}({args})", call.name);
-                        match detail {
-                            ToolDetail::Capped => tool_text(&text),
-                            ToolDetail::OneLine => truncate_line(&text, 200).0.into_owned(),
-                        }
-                    })
-                    .collect();
-                if !calls.is_empty() {
-                    parts.push(format!("[Assistant tool calls]: {}", calls.join("; ")));
-                }
-            }
-            Message::ToolResult(message) => {
-                let text = content_text(&message.content);
-                if !text.is_empty() {
-                    let text = match detail {
-                        ToolDetail::Capped => tool_text(&text),
-                        ToolDetail::OneLine => {
-                            let mut lines = text.lines();
-                            let mut first = truncate_line(lines.next().unwrap_or_default(), 200)
-                                .0
-                                .into_owned();
-                            let remaining = lines.count();
-                            if remaining > 0 {
-                                first.push_str(&format!(" [+{remaining} lines]"));
-                            }
-                            first
-                        }
-                    };
-                    parts.push(format!("[Tool result]: {text}"));
-                }
-            }
-            Message::System(_) => {}
-        }
-    }
-    parts.join("\n\n")
 }
 
 /// One summarizer request: the rules as its system prompt, then the serialized messages.
@@ -366,86 +235,52 @@ async fn request(
         ..Default::default()
     };
     let mut usage = Usage::default();
-    let result = async {
-        let mut retry = 0;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(SummaryFailure::aborted());
-            }
-            let mut stream = context.streamer.stream(
-                context.model,
-                transcript.clone(),
-                options.clone(),
-                cancel.clone(),
-            );
-            let mut accumulator = Accumulator::new();
-            let mut terminal = None;
-            let mut cancelled = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    event = stream.next() => {
-                        let Some(event) = event else { break; };
-                        terminal = match &event {
-                            axo_ai::AssistantEvent::Done { reason, .. }
-                            | axo_ai::AssistantEvent::Error { reason, .. } => Some(*reason),
-                            _ => None,
-                        };
-                        accumulator.apply(&event);
-                        if terminal.is_some() { break; }
-                    }
-                    _ = cancel.cancelled() => { cancelled = true; break; }
-                }
-            }
-            let message = accumulator.into_message();
-            if let Some(message) = &message {
-                usage += &message.usage;
-            }
-            if cancelled || cancel.is_cancelled() {
-                return Err(SummaryFailure::aborted());
-            }
-            let mut message = message.filter(|_| terminal.is_some()).ok_or_else(|| {
+    let oneshot = OneShot {
+        streamer: context.streamer,
+        model: context.model,
+        retry: &context.retry,
+    };
+    let sent = oneshot
+        .send(
+            &transcript,
+            &options,
+            cancel,
+            &mut usage,
+            &mut |_| {},
+            &mut |retrying| {
+                let _ = context.events.send(Arc::new(SessionEvent::Retry {
+                    attempt: retrying.attempt,
+                    delay_ms: retrying.delay.as_millis() as u64,
+                    max_retries: context.retry.max_retries,
+                    error: retrying.message.error_message.clone(),
+                    failure: retrying.message.failure.clone(),
+                }));
+            },
+        )
+        .await;
+    let result = sent
+        .map_err(|failure| match failure {
+            Failure::Aborted => SummaryFailure::aborted(),
+            Failure::Unfinished => {
                 SummaryFailure::new("Summary stream ended without a terminal response", false)
-            })?;
-            message.stop_reason = terminal.expect("terminal response checked");
-            if message.stop_reason == StopReason::Aborted {
-                return Err(SummaryFailure::aborted());
             }
-            if is_context_overflow(&message, context.model.context_window) {
-                return Err(SummaryFailure::new(
-                    if live {
-                        "Live summary exceeded the model context window"
-                    } else {
-                        TOO_LARGE
-                    },
-                    !live,
-                ));
-            }
-            if message.stop_reason == StopReason::Error {
-                if let Some(delay) = retry_delay(&context.retry, &message, retry) {
-                    let _ = context.events.send(Arc::new(SessionEvent::Retry {
-                        attempt: retry + 1,
-                        delay_ms: delay.as_millis() as u64,
-                        max_retries: context.retry.max_retries,
-                        error: message.error_message.clone(),
-                        failure: message.failure.clone(),
-                    }));
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err(SummaryFailure::aborted()),
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                    retry += 1;
-                    continue;
-                }
-                let diagnostic = message
+            Failure::Overflow => SummaryFailure::new(
+                if live {
+                    "Live summary exceeded the model context window"
+                } else {
+                    TOO_LARGE
+                },
+                !live,
+            ),
+            Failure::Provider(message) => SummaryFailure::new(
+                message
                     .error_message
                     .as_deref()
-                    .unwrap_or("Summary request failed");
-                return Err(SummaryFailure::new(
-                    diagnostic,
-                    axo_ai::is_fatal_error(&message),
-                ));
-            }
+                    .unwrap_or("Summary request failed"),
+                axo_ai::is_fatal_error(&message),
+            ),
+        })
+        .and_then(|message| {
             if message.stop_reason != StopReason::Stop || message.tool_calls().next().is_some() {
                 return Err(SummaryFailure::new(NOT_FINISHED, false));
             }
@@ -459,10 +294,8 @@ async fn request(
             if text.trim().is_empty() || generated_tokens > output || estimate >= replaced_tokens {
                 return Err(SummaryFailure::new(NOT_SMALLER, false));
             }
-            return Ok(text);
-        }
-    }
-    .await;
+            Ok(text)
+        });
     match result {
         Ok(text) => Ok(GeneratedSummary { text, usage }),
         Err(mut error) => {

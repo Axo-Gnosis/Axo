@@ -18,6 +18,7 @@ pub(crate) mod registrations;
 mod resume;
 mod run;
 pub(crate) mod selection;
+pub(crate) mod side;
 pub(crate) mod spawn;
 mod start;
 mod surface;
@@ -57,6 +58,7 @@ use self::prompt::{SessionPrompt, ShapeBase};
 pub(crate) use self::registrations::Layers;
 use self::run::{LiveRun, RunRequest, run_to_settle};
 use self::selection::Selection;
+pub use self::side::{LiveSide, SideRequest, SideResult, SideUpdate};
 pub use self::spawn::{
     ChildHandle, InlineSpec, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
     SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest,
@@ -82,7 +84,7 @@ use crate::schemes::dir::{DirScheme, ensure_bundled_docs};
 use crate::schemes::proc::ProcScheme;
 use crate::schemes::skill::SkillScheme;
 use crate::schemes::{Scheme, SchemeContext, Schemes};
-use crate::store::{self, Entry, Projection, SeqEntry, SessionStore};
+use crate::store::{self, Entry, NameSource, Projection, SeqEntry, SessionStore};
 use crate::tools::{self, Answer, Exposure, PendingQuestions, SessionTools};
 
 pub struct SessionOptions {
@@ -196,6 +198,11 @@ struct SessionHooks {
     selection: watch::Sender<Selection>,
     /// Who owns the session; `shutdown` waits on it going idle.
     activity: ActivityState,
+    /// Side requests being answered; changed and announced under the watch write lock, so
+    /// attach cannot miss a transition.
+    sides: watch::Sender<Vec<side::SideSlot>>,
+    /// The `SIDE` prompt: the rules every side request carries.
+    side_rules: String,
     /// Held across a steer or follow-up's write, so the agent queues them in journal order.
     queue_order: tokio::sync::Mutex<()>,
     /// Durable host messages held until a run's next delivery boundary.
@@ -503,16 +510,26 @@ impl Session {
         &self.inherited.config
     }
 
-    /// Sets the file-wide session name; newlines become spaces and blank names clear it.
-    /// May be called while a run is active; this entry contributes no context message.
+    /// Sets the file-wide session name and icon together. Newlines in the name become
+    /// spaces; a blank name or icon clears it. The icon is a host-defined name axo stores
+    /// unread. `source` records who chose them; axo stores it and enforces nothing, so a
+    /// host that generates titles checks `name_source` first. May be called while a run is
+    /// active; this entry contributes no context message.
     #[ext]
-    pub async fn set_name(&self, name: Option<String>) -> Result<SeqEntry, Error> {
+    pub async fn set_info(
+        &self,
+        name: Option<String>,
+        icon: Option<String>,
+        source: NameSource,
+    ) -> Result<SeqEntry, Error> {
         let name = normalize_focus(name.map(|name| name.replace(['\r', '\n'], " ")));
         let mut appended = self
             .hooks
             .append(vec![Entry::SessionInfo {
                 base: journal::base(),
                 name,
+                icon: normalize_focus(icon),
+                source: Some(source),
             }])
             .await?;
         Ok(appended.remove(0))
@@ -521,16 +538,34 @@ impl Session {
     /// The latest session name in file order, independent of the selected branch.
     #[ext]
     pub fn name(&self) -> Option<String> {
+        self.latest_info(|name, _, _| name.clone())
+    }
+
+    /// The latest session icon in file order, independent of the selected branch.
+    #[ext]
+    pub fn icon(&self) -> Option<String> {
+        self.latest_info(|_, icon, _| icon.clone())
+    }
+
+    /// Who set the latest name and icon; `None` when unset or unrecorded.
+    #[ext]
+    pub fn name_source(&self) -> Option<NameSource> {
+        self.latest_info(|_, _, source| *source)
+    }
+
+    /// Reads one field of the latest `session_info` entry in file order.
+    fn latest_info<T>(
+        &self,
+        field: impl Fn(&Option<String>, &Option<String>, &Option<NameSource>) -> Option<T>,
+    ) -> Option<T> {
         self.hooks.journal.read(|view| {
-            view.entries
-                .iter()
-                .rev()
-                .find_map(|seq| match &seq.entry {
-                    Entry::SessionInfo { name, .. } => Some(name.clone()),
-                    _ => None,
-                })
-                .flatten()
-        })
+            view.entries.iter().rev().find_map(|seq| match &seq.entry {
+                Entry::SessionInfo {
+                    name, icon, source, ..
+                } => Some(field(name, icon, source)),
+                _ => None,
+            })
+        })?
     }
 
     /// Appends branch-scoped host state without adding a context message.
@@ -815,11 +850,18 @@ impl Session {
         // Record CancelReason::Shutdown before cancelling the shared maintenance token.
         self.agent.shutdown();
         self.hooks.cancel_maintenance(true);
+        self.hooks.cancel_sides();
         let _ = self
             .hooks
             .activity
             .subscribe()
             .wait_for(|activity| !activity.running)
+            .await;
+        let _ = self
+            .hooks
+            .sides
+            .subscribe()
+            .wait_for(|sides| sides.is_empty())
             .await;
         let ids: Vec<_> = self
             .hooks
@@ -949,6 +991,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.agent.shutdown();
         self.hooks.cancel_maintenance(true);
+        self.hooks.cancel_sides();
         self.hooks.tools.runner.jobs.kill_all();
         let ids: Vec<_> = self
             .hooks

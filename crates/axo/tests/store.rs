@@ -4,8 +4,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use axo::{
-    ContextReplacement, Entry, EntryBase, EntryId, Header, JsonlStore, SeqEntry, SessionStore,
-    SubmissionKind, project,
+    ContextReplacement, Entry, EntryBase, EntryId, Header, JsonlStore, NameSource, SeqEntry,
+    SessionStore, SubmissionKind, project,
 };
 use axo::{Error, PromptPart};
 use axo_agent::AgentMessage;
@@ -558,4 +558,53 @@ fn skipped_incremental_updates_and_checkpoint_snapshot_match_full_projection() {
         AgentMessage::Llm(Message::System(_))
     ));
     assert_eq!(texts(&projection.messages)[2], "first question");
+}
+
+#[tokio::test]
+async fn listings_show_the_latest_name_and_icon() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::common::host(
+        dir.path(),
+        vec![axo_ai::ScriptedTurn::Reply(axo_ai::testing::reply_text(
+            "ok",
+        ))],
+    )
+    .await
+    .axo;
+    let options = crate::common::options(dir.path());
+    let cwd = options.cwd.clone();
+    let session = host.create_session(options).await.unwrap();
+    session.prompt("hello").await.unwrap();
+    let listed = async || {
+        let sessions = host.list_sessions(&cwd).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        let info = sessions.into_iter().next().unwrap();
+        (info.name, info.icon, info.source)
+    };
+
+    session
+        .set_info(
+            Some("one".into()),
+            Some("bug".into()),
+            NameSource::Generated,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        listed().await,
+        (
+            Some("one".into()),
+            Some("bug".into()),
+            Some(NameSource::Generated)
+        )
+    );
+    // The second listing resumes the first one's scan of the same file.
+    session
+        .set_info(Some("two".into()), None, NameSource::User)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed().await,
+        (Some("two".into()), None, Some(NameSource::User))
+    );
 }

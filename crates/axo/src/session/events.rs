@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use super::delivery::queued_inputs;
+use super::side::{LiveSide, SideUpdate};
 use super::{Activity, MaintenanceKind, PendingResult, QueuedInput, Session, entries_usage};
 use crate::jobs::JobInfo;
 use crate::store::SeqEntry;
@@ -90,6 +91,11 @@ pub enum SessionEvent {
     TreeUsage {
         usage: Usage,
     },
+    /// A side request started, streamed, restarted or ended.
+    Side {
+        id: String,
+        update: SideUpdate,
+    },
 }
 
 /// The `type` tag of a [`SessionEvent`], used to select which events to receive.
@@ -116,6 +122,7 @@ pub enum SessionEventKind {
     ModeResult,
     ModeResultResolved,
     TreeUsage,
+    Side,
 }
 
 #[expose]
@@ -142,6 +149,7 @@ impl SessionEvent {
             Self::ModeResult { .. } => SessionEventKind::ModeResult,
             Self::ModeResultResolved { .. } => SessionEventKind::ModeResultResolved,
             Self::TreeUsage { .. } => SessionEventKind::TreeUsage,
+            Self::Side { .. } => SessionEventKind::Side,
         }
     }
 }
@@ -228,6 +236,8 @@ pub struct LiveSnapshot {
     pub effective_mode: Option<String>,
     pub context: Option<ContextUsage>,
     pub auto_paused: bool,
+    /// Side requests being answered now.
+    pub sides: Vec<LiveSide>,
 }
 
 #[expose(block = SESSION_EVENTS, object = "session")]
@@ -264,10 +274,11 @@ impl Session {
     #[ext(skip = "returns a live receiver; use entries, live and subscribe")]
     pub async fn attach(&self, from: Option<u64>) -> Attach {
         // Entries publish under the journal lock, live updates relay under the live lock,
-        // job rows announce under the registry lock and tree totals emit under `last_tree`:
-        // subscribing inside all four splits every event into before (in the snapshot) or
-        // after (received).
+        // job rows announce under the registry lock, tree totals emit under `last_tree` and
+        // side requests announce under their watch lock: subscribing inside all five splits
+        // every event into before (in the snapshot) or after (received).
         let activity = self.hooks.activity.borrow();
+        let sides = self.hooks.sides.borrow();
         self.hooks.journal.read(|view| {
             let live = self.hooks.live();
             let mode = self
@@ -326,6 +337,7 @@ impl Session {
                     jobs,
                     usage: entries_usage(&view.entries),
                     tree_usage,
+                    sides: sides.iter().map(|slot| slot.live.clone()).collect(),
                 },
                 events,
             }

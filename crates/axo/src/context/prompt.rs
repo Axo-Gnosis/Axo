@@ -14,6 +14,7 @@ use crate::config::PromptOverride;
 use crate::context::definitions::LiveDefinitions;
 use crate::context::files::ContextFile;
 use crate::context::skills::{Skill, escape_xml};
+use crate::context::{Diagnostic, DiagnosticOrigin};
 
 /// A built prompt: section name → rendered `<name>\n{body}\n</name>`, in prompt order
 /// `delegation, system, agent, docs, tools, schemes, work, prose, project_context, skills, team, cwd, dev_shell, date, <host sections>`,
@@ -33,6 +34,29 @@ pub(crate) fn escape_wrappers(text: &str) -> Cow<'_, str> {
     TAGS.replace_all(text, |caps: &regex::Captures<'_>| {
         format!("&lt;{}", &caps[0][1..])
     })
+}
+
+/// The trimmed override of prompt `name`, or `bundled` trimmed when it has none. An empty
+/// override would make every request that needs the prompt fail, so it is reported as
+/// an empty `kind` prompt and the bundled text is kept.
+pub(crate) fn required_prompt(
+    prompts: &IndexMap<String, PromptOverride>,
+    name: &str,
+    kind: &str,
+    bundled: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    match prompts.get(name) {
+        Some(prompt) if !prompt.text.is_empty() => prompt.text.clone(),
+        Some(prompt) => {
+            diagnostics.push(Diagnostic {
+                origin: Some(DiagnosticOrigin::Host(prompt.origin.clone())),
+                message: format!("empty {kind} prompt ignored; using the bundled prompt"),
+            });
+            bundled.trim().to_owned()
+        }
+        None => bundled.trim().to_owned(),
+    }
 }
 
 /// Whether a system prompt section name is lowercase ASCII with digits, `_` or `-`.

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axo::{Entry, EntryBase, EntryId, JsonlStore, SeqEntry, SessionStore, SubmissionKind};
+use axo::{
+    Entry, EntryBase, EntryId, JsonlStore, NameSource, SeqEntry, SessionStore, SubmissionKind,
+};
 use axo::{PromptPart, SessionEvent, ToolPolicy, ToolScope};
 use axo_agent::{AgentMessage, BeforeToolCallContext, RunOutcome, ToolCallDecision, ToolError};
 use axo_ai::testing::{reply_text, reply_tool_calls};
@@ -27,8 +29,17 @@ async fn session_names_are_file_wide_and_custom_state_follows_the_branch() {
     let before = session.attach(None).await;
     let ancestor = EntryId(before.missed.last().unwrap().entry.id().unwrap().to_owned());
 
-    session.set_name(Some("  a\nb ".into())).await.unwrap();
+    session
+        .set_info(
+            Some("  a\nb ".into()),
+            Some(" rocket ".into()),
+            NameSource::Generated,
+        )
+        .await
+        .unwrap();
     assert_eq!(session.name().as_deref(), Some("a b"));
+    assert_eq!(session.icon().as_deref(), Some("rocket"));
+    assert_eq!(session.name_source(), Some(NameSource::Generated));
     let custom = session.append_custom("k", Some(json!(1))).await.unwrap();
     let leaf = EntryId(custom.entry.id().unwrap().to_owned());
     assert_eq!(session.custom("k"), Some(json!(1)));
@@ -64,11 +75,25 @@ async fn session_names_are_file_wide_and_custom_state_follows_the_branch() {
     drop(session);
     let reopened = host.open_session(&path, options(dir.path())).await.unwrap();
     assert_eq!(reopened.name().as_deref(), Some("a b"));
+    assert_eq!(reopened.icon().as_deref(), Some("rocket"));
+    assert_eq!(reopened.name_source(), Some(NameSource::Generated));
     assert_eq!(reopened.custom("k"), Some(json!(1)));
-    reopened.set_name(Some(" \r\n ".into())).await.unwrap();
+    reopened
+        .set_info(Some(" \r\n ".into()), None, NameSource::User)
+        .await
+        .unwrap();
     assert_eq!(reopened.name(), None);
-    reopened.set_name(Some("renamed".into())).await.unwrap();
-    reopened.set_name(None).await.unwrap();
+    reopened
+        .set_info(Some("renamed".into()), None, NameSource::User)
+        .await
+        .unwrap();
+    assert_eq!(reopened.name().as_deref(), Some("renamed"));
+    assert_eq!(reopened.icon(), None, "a rename without an icon clears it");
+    assert_eq!(reopened.name_source(), Some(NameSource::User));
+    reopened
+        .set_info(None, None, NameSource::User)
+        .await
+        .unwrap();
     assert_eq!(reopened.name(), None, "the latest empty name wins");
 }
 

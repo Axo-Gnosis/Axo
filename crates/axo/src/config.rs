@@ -672,7 +672,7 @@ impl Default for ReadSettings {
 }
 
 /// Overridable prompt names. Order is irrelevant.
-pub const PROMPT_NAMES: [&str; 8] = [
+pub const PROMPT_NAMES: [&str; 9] = [
     "SYSTEM",
     "WORK",
     "PROSE",
@@ -681,6 +681,7 @@ pub const PROMPT_NAMES: [&str; 8] = [
     "COMPACTION_UPDATE",
     "COMPACTION_SPLIT_TURN",
     "BRANCH_SUMMARY",
+    "SIDE",
 ];
 
 /// One prompt override as the host holds it. `text` is untrimmed; axo trims.

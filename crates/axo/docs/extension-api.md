@@ -14,8 +14,10 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | spawnLink |  | The spawn link of a child session; None for root sessions and forks. |
 | agent |  | The current root persona or the definition this child was spawned with. |
 | config |  | The effective configuration for this session. |
-| setName | name? | Sets the file-wide session name; newlines become spaces and blank names clear it. May be called while a run is active; this entry contributes no context message. |
+| setInfo | name?, icon?, source | Sets the file-wide session name and icon together. Newlines in the name become spaces; a blank name or icon clears it. The icon is a host-defined name axo stores unread. source records who chose them; axo stores it and enforces nothing, so a host that generates titles checks name_source first. May be called while a run is active; this entry contributes no context message. |
 | name |  | The latest session name in file order, independent of the selected branch. |
+| icon |  | The latest session icon in file order, independent of the selected branch. |
+| nameSource |  | Who set the latest name and icon; None when unset or unrecorded. |
 | scriptStore |  | The values codemode scripts stored on the current branch, as the next script would load them. |
 | skills |  | The skills in force now; the prompt's catalog and /name commands use these. |
 | agents |  | Agent and team definitions in force now. |
@@ -78,6 +80,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | squashChanges | changes | The net change per file across changes, re-diffed from this session's blobs. |
 | reloadExecEnv |  | Drops the cached project environment and resolves it again now. When its prompt note or the date changed, the prompt diff reaches the model before its next request. |
 | send | to, message, steer | Routes exactly like the model's send: owned child id, teammate name, or parent. The receipt identifies the saved submission or parent result message. |
+| side | request | Asks the model one thing about this session without adding to its conversation. Works while a run is active and never interrupts it. Dropping the future, shutdown or dropping the session cancels the request; its usage is still recorded. |
+| cancelSide | id | Cancels a running side request, reporting whether one had this id. |
 
 ### Withheld
 

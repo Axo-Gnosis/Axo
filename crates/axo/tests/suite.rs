@@ -26,6 +26,7 @@ mod schemes;
 mod session;
 mod session_surfaces;
 mod settings;
+mod side;
 mod spawn;
 mod store;
 mod teams;
