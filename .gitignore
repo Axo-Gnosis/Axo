@@ -1,2 +1,5 @@
 /target
 /result
+
+# Project axo definitions (agents, skills) are committed
+!.axome/axo/
