@@ -6236,8 +6236,8 @@ export interface Session {
   tools(signal?: AbortSignal): Promise<SessionToolsResult_Serialize>;
   // withheld: schemes — live registry; scheme operations are on tools (e.g. parseUrl, exactUrl, locate, readFile)
   /**
-   * The commands a host may offer: built-ins, modes, registered commands, then unhidden
-   * skills.
+   * The commands a host may offer: built-ins, modes, registered commands, then skills whose
+   * names none of those take.
    */
   commands(signal?: AbortSignal): Promise<SessionCommandsResult_Serialize>;
   /**
@@ -6790,7 +6790,7 @@ export interface Host {
 
 export interface Models {
   /**
-   * Looks up one model by its provider and id.
+   * Looks up one model by a `provider/model-id` selector.
    */
   find(selector: ModelsFindArgs["selector"], signal?: AbortSignal): Promise<ModelsFindResult_Serialize>;
   /**
@@ -6824,8 +6824,24 @@ export interface Models {
 }
 
 export interface HostLifecycle {
+  /**
+   * Creates a session through the host, attaches it to the scope the host chose, and
+   * returns its id.
+   */
   createSession(cwd: HostLifecycleCreateSessionArgs_Deserialize["cwd"], request?: HostLifecycleCreateSessionArgs_Deserialize["request"], signal?: AbortSignal): Promise<HostLifecycleCreateSessionResult>;
+  /**
+   * Opens a stored session through the host, attaches it to the scope the host chose, and
+   * returns its id.
+   */
   openSession(path: HostLifecycleOpenSessionArgs_Deserialize["path"], request?: HostLifecycleOpenSessionArgs_Deserialize["request"], signal?: AbortSignal): Promise<HostLifecycleOpenSessionResult>;
+  /**
+   * Forks a session at an entry, attaches the fork to the source session's owner, and
+   * returns its id with any editable prompt parts.
+   */
   forkSession(sessionId: HostLifecycleForkSessionArgs["sessionId"], entryId: HostLifecycleForkSessionArgs["entryId"], signal?: AbortSignal): Promise<HostLifecycleForkSessionResult_Serialize>;
+  /**
+   * Closes a session this extension has attached (`NoSession` otherwise) through the host,
+   * then detaches it.
+   */
   closeSession(sessionId: HostLifecycleCloseSessionArgs["sessionId"], signal?: AbortSignal): Promise<void>;
 }

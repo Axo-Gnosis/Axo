@@ -127,6 +127,8 @@ impl<'a> LifecycleWire<'a> {
         created.session.id().to_owned()
     }
 
+    /// Creates a session through the host, attaches it to the scope the host chose, and
+    /// returns its id.
     #[ext]
     pub async fn create_session(
         &self,
@@ -141,6 +143,8 @@ impl<'a> LifecycleWire<'a> {
         Ok(self.attach(created).await)
     }
 
+    /// Opens a stored session through the host, attaches it to the scope the host chose, and
+    /// returns its id.
     #[ext]
     pub async fn open_session(
         &self,
@@ -155,6 +159,8 @@ impl<'a> LifecycleWire<'a> {
         Ok(self.attach(created).await)
     }
 
+    /// Forks a session at an entry, attaches the fork to the source session's owner, and
+    /// returns its id with any editable prompt parts.
     #[ext]
     pub async fn fork_session(
         &self,
@@ -180,6 +186,8 @@ impl<'a> LifecycleWire<'a> {
         })
     }
 
+    /// Closes a session this extension has attached (`NoSession` otherwise) through the host,
+    /// then detaches it.
     #[ext]
     pub async fn close_session(&self, session_id: String) -> Result<(), InvokeError> {
         if !self.target.caller_unit.owns_session(&session_id).await {

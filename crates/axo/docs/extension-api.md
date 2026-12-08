@@ -27,7 +27,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | commandJobs | callId | The job ids of the commands a tool call started, oldest first, foreground commands included. |
 | background | callId | Requests promotion of each foreground command or script the call started. Work that finishes first stays foreground. |
 | tools |  | The tools this session exposes: direct ones in prompt order, then deferred catalog entries. Reading it promotes nothing. |
-| commands |  | The commands a host may offer: built-ins, modes, registered commands, then unhidden skills. |
+| commands |  | The commands a host may offer: built-ins, modes, registered commands, then skills whose names none of those take. |
 | modes |  | The mode definitions in force now; empty for children. |
 | keywords |  | Every keyword definition in force now, disabled ones included; empty for children. |
 | keywordMatches | text | The keywords that would fire in text typed as a message right now, as byte ranges into text. A leading /command token is skipped, as on submission. |
@@ -223,7 +223,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 
 | Method | Parameters | Summary |
 | --- | --- | --- |
-| find | selector | Looks up one model by its provider and id. |
+| find | selector | Looks up one model by a provider/model-id selector. |
 | all |  | Lists every model in the host registry. |
 | providers |  | Lists provider metadata without credential values. |
 | credentialSource | provider | Identifies the source of a provider's credential without resolving it. |
@@ -243,10 +243,10 @@ These are methods of the host handle, typed as `HostLifecycle` in the SDK bindin
 
 | Method | Parameters | Summary |
 | --- | --- | --- |
-| createSession | cwd, request? |  |
-| openSession | path, request? |  |
-| forkSession | sessionId, entryId |  |
-| closeSession | sessionId |  |
+| createSession | cwd, request? | Creates a session through the host, attaches it to the scope the host chose, and returns its id. |
+| openSession | path, request? | Opens a stored session through the host, attaches it to the scope the host chose, and returns its id. |
+| forkSession | sessionId, entryId | Forks a session at an entry, attaches the fork to the source session's owner, and returns its id with any editable prompt parts. |
+| closeSession | sessionId | Closes a session this extension has attached (NoSession otherwise) through the host, then detaches it. |
 
 ## Served by the extension bridge
 

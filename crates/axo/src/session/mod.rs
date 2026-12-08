@@ -758,8 +758,8 @@ impl Session {
         &self.hooks.tools.schemes
     }
 
-    /// The commands a host may offer: built-ins, modes, registered commands, then unhidden
-    /// skills.
+    /// The commands a host may offer: built-ins, modes, registered commands, then skills whose
+    /// names none of those take.
     #[ext]
     pub fn commands(&self) -> Vec<CommandInfo> {
         let defs = self.hooks.definitions.get();

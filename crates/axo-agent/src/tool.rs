@@ -173,8 +173,8 @@ impl ToolUpdates {
     }
 }
 
-/// How the tool calls of one assistant message run. A batch runs sequentially when any
-/// tool in it asks for it.
+/// How a tool call runs within its batch. A sequential call is a barrier: earlier calls
+/// finish before it starts and later calls start after it ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionMode {

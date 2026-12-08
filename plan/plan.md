@@ -8,13 +8,12 @@ This is the live planning document for unbuilt work and active design discussion
 
 ## Overview of tracks
 
-M1–M5 plus Tracks 2, 3, 4, 7 and 8 are complete. See [Shipped tracks](#shipped-tracks) for landed work; this overview tracks the remaining work.
+M1–M5, Tracks 2, 3, 4, 7 and 8, and the tool surface and session modes are complete. See [Shipped tracks](#shipped-tracks) for landed work; this overview tracks the remaining work.
 
 ```mermaid
 flowchart LR
   subgraph T1["Track 1: Codemode & Script Sandbox"]
-    N[Nested tool calls + structured output] --> C0[Codemode rungs 0–1]
-    C0 --> DT[define_tool / script hooks]
+    N[Built: nested tool calls, structured output, codemode rungs 0–1] --> DT[define_tool / script hooks]
   end
   T1 -.builds on shipped spawn.-> S2["Track 2: Shipped"]
   N -.reused by.-> MCP["MCP adapter (Track 5)"]
@@ -25,9 +24,6 @@ flowchart LR
 | **1. Codemode & script extensions** | Embedded QuickJS-NG sandbox, nested tool calls, structured tool output, `codemode` tool (rungs 0–1), then defined tools and script hooks (rungs 2–5) | Rungs 0–1 built; live checks and measurement pending. Rungs 2+ open |
 | **5. MCP, `ast_edit` & extension follow-ups** | MCP tool adapter, optional structural edits and follow-ups to the shipped Bun bridge | Deferred |
 | **6. ACP binary (`axo-acp`, M6)** | Stdio JSON-RPC binary mapping ACP onto `Session` | Deferred: rethink whether axo itself should ship ACP or leave it to a host |
-| **7. Ask documents** | Rework `ask` from a list of option questions into one Markdown document with typed questions placed in reading order, one validated answer object, and notes | **Shipped.** See [Shipped tracks](#shipped-tracks) |
-| **Tool surface & session modes** | Deferred tools, action tools, scoped host policy, cache-safe root mode overlays and completion | **Shipped (A–H).** See [Shipped tracks](#shipped-tracks) |
-| **8. Token & context efficiency** | Efficient-by-default tools, guidance, caching, clearing and compaction; see [`research/efficiency.md`](research/efficiency.md) | **Shipped.** See [Shipped tracks](#shipped-tracks) |
 
 ---
 
@@ -282,7 +278,7 @@ Key risks to design around when building step 3 (script hooks):
 
 ## Track 5: Extensions (Bun host), MCP & `ast_edit`
 
-General extension-to-host UI requests and provider level 3 is `ProviderTransport` (Rust registrations own the HTTP exchange while axo encodes, retries and decodes); extension-emitted normalized events and custom streams remain deferred. Projects declaring managed extension installs are not scheduled.
+Provider level 3 shipped as `ProviderTransport`, for Rust registrations and extension providers declaring `transport` (axo still encodes, retries and decodes). General extension-to-host UI requests, extension-emitted normalized events and custom streams remain deferred. Projects declaring managed extension installs are not scheduled.
 
 ### Background studies
 
@@ -333,8 +329,6 @@ Decisions when resumed:
 Shipped; the contract lives in [Ask documents for hosts](../crates/axo/docs/extending.md#ask-documents-for-hosts). Axome and Sworm adopt it on their next axo bump.
 
 Later, not in this track: pasted images on notes, and re-answering a settled question on a sibling branch (both exist in omp).
-
-Dismissing a question now continues the run with `details.outcome: "dismissed"`; only a dismissed mode result stops it.
 
 ---
 

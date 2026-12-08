@@ -178,7 +178,7 @@ impl<'a> ModelsWire<'a> {
 
 #[expose(block = MODELS_WIRE, object = "models", target = ModelsTarget)]
 impl ModelsWire<'_> {
-    /// Looks up one model by its provider and id.
+    /// Looks up one model by a `provider/model-id` selector.
     #[ext]
     pub fn find(&self, selector: String) -> Option<Model> {
         self.target.models.find(&selector)

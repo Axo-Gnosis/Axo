@@ -85,8 +85,7 @@ impl Session {
     /// The user messages of requeued `submission` entries, rendered from their parts
     /// (skills re-expanded, recorded keywords rendered from their current definitions,
     /// images re-read) and queued under their submission ids so their `message` entries
-    /// carry them. A keyword's model is not applied again: its change was recorded when
-    /// the submission was.
+    /// carry them. A keyword's model is applied when the message is delivered, not here.
     async fn requeued(&self, requeue: Vec<SeqEntry>) -> Vec<(SubmissionKind, QueuedMessage)> {
         let mut queued = Vec::new();
         for seq in requeue {
