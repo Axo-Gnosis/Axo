@@ -97,23 +97,41 @@ impl ToolAccess {
         Ok(output)
     }
 
+    /// Arms this invocation's hard-stop recovery: if the agent forcibly drops the call, the
+    /// records of operations already under way still reach the journal as an error result.
+    /// Call once per invocation, before driving any operation.
+    #[ext(skip = "host-side construction and dispatch")]
+    pub fn recover_on_hard_stop(&self) {
+        let in_flight = self.in_flight.clone();
+        let records = self.records.clone();
+        self.cx.on_hard_stop(async move {
+            let records = take_records(&in_flight, &records).await;
+            (!records.is_empty()).then(|| ToolOutput {
+                content: vec![UserBlock::Text {
+                    text: "Operation aborted".into(),
+                }],
+                is_error: true,
+                details: Some(super::file_details(&records)),
+                ..Default::default()
+            })
+        });
+    }
+
     /// Runs a file operation as its own task, so a caller dropped mid-call cannot split
-    /// the operation from its record. `finish` waits for it.
+    /// the operation from its records. `finish` waits for it.
     pub(super) async fn settled<T: Send + 'static>(
         &self,
-        op: impl Future<Output = Result<(T, Option<FileRecord>), ToolError>> + Send + 'static,
+        op: impl Future<Output = Result<(T, Vec<FileRecord>), ToolError>> + Send + 'static,
     ) -> Result<T, ToolError> {
         let gate = self.in_flight.clone().read_owned().await;
         let records = self.records.clone();
         match tokio::spawn(async move {
             let _gate = gate;
-            let (value, record) = op.await?;
-            if let Some(record) = record {
-                records
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(record);
-            }
+            let (value, new) = op.await?;
+            records
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(new);
             Ok(value)
         })
         .await
@@ -149,23 +167,11 @@ impl ToolAccess {
         };
         let tools = self.tools.clone();
         let cancel = self.cx.cancel.clone();
-        let in_flight = self.in_flight.clone();
-        let records = self.records.clone();
-        self.cx.on_hard_stop(async move {
-            let records = take_records(&in_flight, &records).await;
-            (!records.is_empty()).then(|| ToolOutput {
-                content: vec![UserBlock::Text {
-                    text: "Operation aborted".into(),
-                }],
-                is_error: true,
-                details: Some(super::file_details(&records)),
-                ..Default::default()
-            })
-        });
+        self.recover_on_hard_stop();
         let (absolute, label) = self
             .settled(async move {
                 let (record, absolute, label) = tools.commit_file(&cancel, file).await?;
-                Ok(((absolute, label), Some(record)))
+                Ok(((absolute, label), vec![record]))
             })
             .await?;
         let mut content = vec![UserBlock::Text {
@@ -212,8 +218,8 @@ impl<'a> ToolsWire<'a> {
                         .read_file_as(&cancel, &path, Some(WIRE_READ_LIMIT), file)
                         .await?
                     {
-                        FileRead::File { bytes, record, .. } => (bytes, Some(record)),
-                        FileRead::Virtual { text, .. } => (virtual_text(text), None),
+                        FileRead::File { bytes, record, .. } => (bytes, vec![record]),
+                        FileRead::Virtual { text, .. } => (virtual_text(text), Vec::new()),
                     },
                 )
             })
@@ -272,22 +278,35 @@ impl ToolsWire<'_> {
                 let (written, _) = tools
                     .write_file(&cancel, &path, FileWrite::Replace(content.0))
                     .await?;
-                let record = match &written {
-                    Written::File(record) => Some(record.clone()),
-                    Written::Virtual(_) => None,
+                let records = match &written {
+                    Written::File(record) => vec![record.clone()],
+                    Written::Virtual(_) => Vec::new(),
                 };
-                Ok((written, record))
+                Ok((written, records))
             })
             .await
     }
 
-    /// Runs a supervised bash command in this invocation's context.
+    /// Runs a supervised bash command in this invocation's context. The command runs as a
+    /// settled operation, so its observed file records reach `finish` even if the caller is
+    /// dropped; dropping the caller cancels a foreground command.
     #[ext]
     pub async fn run_bash(&self, request: BashRequest) -> Result<ToolOutput, ToolError> {
-        self.access
-            .tools
-            .run_bash(self.access.cx.clone(), request)
-            .await
+        let tools = self.access.tools.clone();
+        let mut cx = self.access.cx.clone();
+        cx.cancel = cx.cancel.child_token();
+        // Disarmed once the call completes or promotes; a promoted job keeps running.
+        let stop_on_drop = cx.cancel.clone().drop_guard();
+        let output = self
+            .access
+            .settled(async move {
+                let output = tools.run_bash(cx, request).await?;
+                let records = super::file_records_in(output.details.as_ref());
+                Ok((output, records))
+            })
+            .await;
+        stop_on_drop.disarm();
+        output
     }
 
     /// Rewrites scheme URLs in a command to their filesystem paths.

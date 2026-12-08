@@ -503,7 +503,9 @@ impl SessionWriter for JsonlWriter {
         if self.file.is_none() {
             // The seed system prompt alone is not worth a file.
             let creates = match &entry {
-                Entry::Submission { .. } | Entry::ChildStart { .. } => true,
+                Entry::Submission { .. } | Entry::ChildStart { .. } | Entry::FileRestore { .. } => {
+                    true
+                }
                 Entry::Message { message, .. } => {
                     !matches!(message, AgentMessage::Llm(Message::System(_)))
                 }

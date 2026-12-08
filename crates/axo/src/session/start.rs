@@ -258,6 +258,8 @@ impl Session {
             supervisor: inherited.supervisor.clone(),
             ci: settings.bash.ci,
             promote_after: Duration::from_millis(settings.bash.promote_after_ms),
+            ledger: crate::tools::FileLedger::default(),
+            snapshots: crate::tools::SnapshotStore::for_session(&path),
         };
         let selected_mode = if link.is_none() {
             projection.mode.as_ref().and_then(|name| {
@@ -277,7 +279,6 @@ impl Session {
             schemes,
             runner,
             deferred,
-            crate::tools::SnapshotStore::for_session(&path),
         );
         let scope = ToolScope::assemble(
             &session_tools,
@@ -442,6 +443,12 @@ impl Session {
             scope: scope.clone(),
         }));
         let tool_hooks = tool_hooks(&fixed_hooks, &scope, &joined_policies);
+        let canonical_path = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || crate::tools::file_key(&path)
+        })
+        .await
+        .unwrap_or_else(|_| path.clone());
         let hooks = Arc::new_cyclic(|this: &Weak<SessionHooks>| {
             jobs.attach(this.clone() as Weak<dyn JobHost>);
             spawn_tool.attach(this.clone());
@@ -472,6 +479,7 @@ impl Session {
                 )),
                 scope,
                 path,
+                canonical_path,
                 tools: session_tools.clone(),
                 questions,
                 results: modes::PendingResults::new(events.clone()),
@@ -540,6 +548,9 @@ impl Session {
             ..AgentConfig::new(inherited.streamer.clone(), model)
         });
         let _ = hooks.agent.set(Arc::downgrade(&agent));
+        inherited
+            .sessions
+            .register_open(hooks.canonical_path.clone(), Arc::downgrade(&hooks));
         tokio::spawn(super::prompt_cache::keep_warm(
             Arc::downgrade(&hooks),
             agent.last_request(),

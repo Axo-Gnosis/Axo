@@ -93,30 +93,42 @@ impl Session {
         let mut writer = self.inherited.store.create(header).await?;
         let parent_dir = self.hooks.path.with_extension("");
         let child_dir = writer.path().with_extension("");
-        // The blobs the fork's path references: its file changes stay reviewable.
-        let snapshots = path
-            .iter()
-            .flat_map(|entry| {
-                let details = match entry {
-                    Entry::Message {
-                        message: AgentMessage::Llm(Message::ToolResult(result)),
-                        ..
-                    } => &result.details,
-                    Entry::Message {
-                        message: AgentMessage::Custom(message),
-                        ..
-                    } => &message.details,
-                    Entry::CustomMessage { details, .. }
-                    | Entry::NestedToolCall { details, .. } => details,
-                    _ => return Vec::new(),
-                };
-                tools::file_records_in(details.as_ref())
-            })
-            .filter_map(|record| record.change)
-            .flat_map(|change| change.before.into_iter().chain([change.after]))
-            .filter(|blob| blob.omitted.is_none())
-            .map(|blob| blob.sha256)
-            .collect();
+        // The blobs the fork's path references: its file changes and read snapshots stay reviewable.
+        let mut snapshots = HashSet::new();
+        let add_change = |snapshots: &mut HashSet<String>, change: &tools::FileChange| {
+            for blob in change.before.iter().chain(&change.after) {
+                if blob.omitted.is_none() {
+                    snapshots.insert(blob.sha256.clone());
+                }
+            }
+        };
+        let add_records = |snapshots: &mut HashSet<String>, records: &[tools::FileRecord]| {
+            for record in records {
+                if let Some(ledger) = &record.ledger {
+                    snapshots.insert(ledger.sha256.clone());
+                }
+                if let Some(change) = &record.change {
+                    add_change(snapshots, change);
+                }
+            }
+        };
+        for entry in &path {
+            match entry {
+                Entry::Message { message, .. } => {
+                    add_records(&mut snapshots, &tools::message_file_records(message));
+                }
+                Entry::CustomMessage { details, .. } | Entry::NestedToolCall { details, .. } => {
+                    add_records(&mut snapshots, &tools::file_records_in(details.as_ref()));
+                }
+                Entry::JobEnd { files, .. } => add_records(&mut snapshots, files),
+                Entry::FileRestore { changes, .. } => {
+                    for change in changes {
+                        add_change(&mut snapshots, change);
+                    }
+                }
+                _ => {}
+            }
+        }
         copy_for_fork(
             &parent_dir,
             &child_dir,

@@ -1,5 +1,6 @@
 //! A conversation with one agent in one working directory, saved as it happens.
 
+pub(crate) mod changes;
 pub(crate) mod children;
 mod codemode;
 pub(crate) mod coordination;
@@ -15,6 +16,7 @@ mod program_results;
 pub(crate) mod prompt;
 mod prompt_cache;
 pub(crate) mod registrations;
+pub(crate) mod restore;
 mod resume;
 mod run;
 pub(crate) mod selection;
@@ -37,6 +39,9 @@ use axo_macros::expose;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
+pub use self::changes::{
+    AttributedChange, ChangeScope, CollectedChanges, SquashedTreeChange, StoredBlob,
+};
 use self::children::{ChildState, SessionTable};
 use self::delivery::ActivityState;
 pub use self::delivery::{
@@ -57,6 +62,10 @@ pub use self::policy::{ToolPolicy, ToolScope};
 pub use self::prompt::{ContextFilesInspection, PromptInspection};
 use self::prompt::{SessionPrompt, ShapeBase};
 pub(crate) use self::registrations::Layers;
+pub use self::restore::{
+    ExpectedDisk, RestoreConflict, RestoreError, RestoreFile, RestoreRequest, RestoreResult,
+    RestoreTarget,
+};
 use self::run::{LiveRun, RunRequest, run_to_settle};
 use self::selection::Selection;
 use self::setup::SetupState;
@@ -180,13 +189,15 @@ pub struct Session {
 }
 
 /// The session's loop hooks, journal and event relay.
-struct SessionHooks {
+pub(crate) struct SessionHooks {
     events: broadcast::Sender<Arc<SessionEvent>>,
     inherited: Arc<Inherited>,
     child: Option<ChildState>,
     /// The header id and lazily created session file.
     session_id: String,
     path: PathBuf,
+    /// Pre-canonicalized session file key used by `SessionTable` so `Drop` performs no I/O.
+    canonical_path: PathBuf,
     /// Shared tool state, restored as the selected branch changes.
     tools: Arc<SessionTools>,
     questions: Arc<PendingQuestions>,
@@ -281,6 +292,44 @@ fn entries_usage<'a>(entries: impl IntoIterator<Item = &'a SeqEntry>) -> Usage {
     total
 }
 
+fn details_has_file_change(details: Option<&serde_json::Value>) -> bool {
+    details
+        .and_then(|value| value.get("files"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|files| {
+            files
+                .iter()
+                .any(|record| record.get("change").is_some_and(|change| !change.is_null()))
+        })
+}
+
+fn entry_has_file_change(entry: &Entry) -> bool {
+    match entry {
+        Entry::Message {
+            message: AgentMessage::Llm(Message::ToolResult(result)),
+            ..
+        } => result.tool_name != "wait" && details_has_file_change(result.details.as_ref()),
+        Entry::Message {
+            message: AgentMessage::Custom(custom),
+            ..
+        } => {
+            custom.custom_type != crate::jobs::JOB_RESULT
+                && details_has_file_change(custom.details.as_ref())
+        }
+        Entry::CustomMessage {
+            custom_type,
+            details,
+            ..
+        } => custom_type != crate::jobs::JOB_RESULT && details_has_file_change(details.as_ref()),
+        Entry::NestedToolCall { name, details, .. } => {
+            name != "wait" && details_has_file_change(details.as_ref())
+        }
+        Entry::JobEnd { files, .. } => files.iter().any(|record| record.change.is_some()),
+        Entry::FileRestore { changes, .. } => !changes.is_empty(),
+        _ => false,
+    }
+}
+
 impl SessionHooks {
     /// The parent's registry when this session is a child whose parent is live.
     fn parent_registry(&self) -> Option<Arc<JobRegistry>> {
@@ -364,6 +413,9 @@ impl SessionHooks {
         }
         if changed {
             JobHost::tree_changed(self);
+        }
+        if appended.iter().any(|seq| entry_has_file_change(&seq.entry)) {
+            JobHost::tree_files_changed(self, &self.session_id);
         }
     }
 
@@ -985,5 +1037,8 @@ impl Drop for Session {
         self.inherited
             .sessions
             .unregister(self.id(), &self.hooks.tools.runner.jobs);
+        self.inherited
+            .sessions
+            .unregister_open(&self.hooks.canonical_path, &self.hooks);
     }
 }

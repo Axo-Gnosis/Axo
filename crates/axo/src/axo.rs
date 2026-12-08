@@ -29,7 +29,8 @@ use crate::ext::{Caller, HOST, InvokeError, MODELS};
 use crate::schemes::{Scheme, SchemeContext, Schemes};
 use crate::session::children::SessionTable;
 use crate::session::{
-    Inherited, Layers, RecoveryPolicy, Session, SessionOptions, SessionSetup, session_schemes,
+    ChangeScope, CollectedChanges, Inherited, Layers, RecoveryPolicy, Session, SessionOptions,
+    SessionSetup, session_schemes,
 };
 use crate::store::{
     Header, Projection, SeqEntry, SessionInfo, SessionStore, SessionWriter, project,
@@ -387,6 +388,25 @@ impl Axo {
         changes: &[FileChange],
     ) -> Vec<SquashedChange> {
         SnapshotStore::for_session(session).squash(changes).await
+    }
+
+    /// Collects and squashes file changes across a session and its descendants for `scope`.
+    /// Reads live in-memory journals when open and falls back to stored files without taking
+    /// a session lock.
+    #[ext]
+    pub async fn collect_changes(
+        &self,
+        session: &Path,
+        scope: ChangeScope,
+    ) -> Result<CollectedChanges, Error> {
+        crate::session::changes::collect_changes(
+            self.store.as_ref(),
+            &self.sessions,
+            session,
+            None,
+            scope,
+        )
+        .await
     }
 
     /// Sessions started in `cwd`, most recently modified first.

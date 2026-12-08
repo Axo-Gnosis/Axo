@@ -12,7 +12,10 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::files::{error_code, fs_error, open_regular, read_limited};
-use super::{FileAccess, FileLedger, FileRecord, Located, SessionTools, file_key, lock_file};
+use super::{
+    FileAccess, FileLedger, FileRecord, FileStat, Located, MAX_SNAPSHOT_BYTES, SessionTools,
+    changes, file_key, lock_file,
+};
 use crate::schemes::SchemeUrl;
 
 type EditFile<'a> = dyn FnOnce(&[u8], &str) -> Result<Vec<u8>, ToolError> + Send + 'a;
@@ -263,6 +266,11 @@ impl SessionTools {
                             io_error(error)
                         }
                     })?;
+                    let stat = file
+                        .metadata()
+                        .await
+                        .ok()
+                        .map(|meta| FileStat::from_metadata(&meta));
                     let bytes = if let Some(limit) = limit {
                         read_limited(file, limit)
                             .await
@@ -280,15 +288,12 @@ impl SessionTools {
                     };
                     let bytes = convert(bytes, request)?;
                     check_cancel(cancel)?;
-                    let ledger = self.ledger.record(&path, bytes.as_ref(), FileAccess::Read);
+                    let record = self.record_read_bytes(&path, bytes.as_ref(), stat).await;
                     Ok(FileRead::File {
                         path,
                         label,
                         bytes,
-                        record: FileRecord {
-                            ledger,
-                            change: None,
-                        },
+                        record,
                     })
                 }
                 _ => unreachable!("only virtual targets retain their resolving handler"),
@@ -298,6 +303,25 @@ impl SessionTools {
             biased;
             () = cancel.cancelled() => Err(ToolError("Operation aborted".into())),
             result = read => result,
+        }
+    }
+
+    /// Records bytes read under `lock_file` into `FileLedger` and snapshots small text files.
+    pub(super) async fn record_read_bytes(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        stat: Option<FileStat>,
+    ) -> FileRecord {
+        let ledger = self
+            .ledger
+            .record_with_stat(path, bytes, FileAccess::Read, stat);
+        if bytes.len() as u64 <= MAX_SNAPSHOT_BYTES && !changes::is_binary(bytes) {
+            let _ = self.snapshots.put(&ledger.sha256, bytes).await;
+        }
+        FileRecord {
+            ledger: Some(ledger),
+            change: None,
         }
     }
 
@@ -440,8 +464,12 @@ impl SessionTools {
         tokio::fs::write(&absolute, &after)
             .await
             .map_err(|error| ToolError(fs_error(&error, "open", shown)))?;
+        let stat = tokio::fs::metadata(&absolute)
+            .await
+            .ok()
+            .map(|meta| FileStat::from_metadata(&meta));
         let record = self
-            .record_change(&absolute, label.as_deref(), before, after)
+            .record_change(&absolute, label.as_deref(), before, after, stat)
             .await;
         Ok((record, absolute, label))
     }

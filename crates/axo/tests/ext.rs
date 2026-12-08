@@ -677,7 +677,7 @@ async fn tool_result_file_records_are_harness_owned() {
         let files = axo::file_records(&serde_json::from_value(msg.clone()).unwrap());
         if id == "with" {
             assert_eq!(files.len(), 1);
-            assert!(files[0].ledger.path.ends_with("real.txt"));
+            assert!(files[0].ledger.as_ref().unwrap().path.ends_with("real.txt"));
         } else {
             assert!(msg["details"].get("files").is_none());
             assert!(files.is_empty());
@@ -915,4 +915,93 @@ async fn session_options_models_isolates_scoped_providers_and_supports_scoped_lo
         error.to_string(),
         "Completion failed: No API key for provider: folder-a"
     );
+}
+
+struct AbandonProbe(Arc<SessionTools>);
+
+#[async_trait]
+impl Tool for AbandonProbe {
+    fn name(&self) -> &str {
+        "abandon_probe"
+    }
+
+    fn description(&self) -> &str {
+        "Abandons a foreground runBash and starts a background one."
+    }
+
+    fn parameters(&self) -> &Value {
+        static PARAMETERS: LazyLock<Value> =
+            LazyLock::new(|| json!({"type": "object", "properties": {}}));
+        &PARAMETERS
+    }
+
+    async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let access = ToolAccess::new(self.0.clone(), cx);
+        let caller = Caller::default();
+        let run = |request: Value| access.invoke("runBash", vec![request], &caller);
+        let marker = self.0.cwd.join("abandoned.txt");
+        let foreground = run(json!({"command": "printf x > abandoned.txt; sleep 30"}));
+        tokio::select! {
+            _ = foreground => return Err(ToolError("the command was not abandoned".into())),
+            () = common::until(|| marker.exists()) => {}
+        }
+        let started = std::time::Instant::now();
+        let output = access.finish(Ok(ToolOutput::default())).await?;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // Started after the abandoned command settled, so only this job observes its file.
+        run(json!({"command": "printf y > background.txt", "background": true}))
+            .await
+            .unwrap();
+        Ok(output)
+    }
+}
+
+#[tokio::test]
+async fn abandoned_run_bash_is_cancelled_and_keeps_its_file_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id": "m"}]),
+        json!({"bash": {"promoteAfterMs": 0}}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[("probe", "abandon_probe", json!({}))])),
+            ScriptedTurn::Reply(reply_text("done")),
+            ScriptedTurn::Reply(reply_text("job seen")),
+        ],
+    )
+    .await;
+    let mut options = common::bash_options(dir.path());
+    options.host.tools.push(HostTool::direct(Arc::new(|tools| {
+        Arc::new(AbandonProbe(tools.clone()))
+    })));
+    let session = host.axo.create_session(options).await.unwrap();
+    common::within(session.prompt("probe")).await.unwrap();
+    common::entry(
+        &session,
+        |entry| matches!(entry, axo::Entry::JobEnd { files, .. } if !files.is_empty()),
+    )
+    .await;
+
+    let lines = common::journal(&session);
+    let result = common::only(&lines, "probe", |line| {
+        line["message"]["toolCallId"] == "probe"
+    });
+    let paths = |records: Vec<axo::FileRecord>| -> Vec<String> {
+        records
+            .into_iter()
+            .filter_map(|record| record.change)
+            .map(|change| change.path.rsplit('/').next().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        paths(axo::file_records_in(
+            lines[result]["message"].get("details")
+        )),
+        ["abandoned.txt"]
+    );
+    let job_end = common::only(&lines, "job_end", |line| line["type"] == "job_end");
+    let files: Vec<axo::FileRecord> =
+        serde_json::from_value(lines[job_end]["files"].clone()).unwrap();
+    assert_eq!(paths(files), ["background.txt"]);
+    session.shutdown().await;
 }

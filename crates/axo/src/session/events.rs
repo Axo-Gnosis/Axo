@@ -87,6 +87,11 @@ pub enum SessionEvent {
     TreeUsage {
         usage: Usage,
     },
+    /// A persisted file change was appended in this session or a descendant. A re-query hint:
+    /// not fired on navigation or when work settles, and may over-report.
+    TreeFilesChanged {
+        session_id: String,
+    },
     /// A side request started, streamed, restarted or ended.
     Side {
         id: String,
@@ -117,6 +122,7 @@ pub enum SessionEventKind {
     ModeResult,
     ModeResultResolved,
     TreeUsage,
+    TreeFilesChanged,
     Side,
 }
 
@@ -143,6 +149,7 @@ impl SessionEvent {
             Self::ModeResult { .. } => SessionEventKind::ModeResult,
             Self::ModeResultResolved { .. } => SessionEventKind::ModeResultResolved,
             Self::TreeUsage { .. } => SessionEventKind::TreeUsage,
+            Self::TreeFilesChanged { .. } => SessionEventKind::TreeFilesChanged,
             Self::Side { .. } => SessionEventKind::Side,
         }
     }

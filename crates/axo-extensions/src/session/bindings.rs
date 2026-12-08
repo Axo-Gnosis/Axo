@@ -113,6 +113,7 @@ impl Tool for RemoteTool {
             .upgrade()
             .ok_or_else(|| ToolError(format!("extension {ext} tool {name}: session is closed")))?;
         let access = ToolAccess::new(tools, cx.clone());
+        access.recover_on_hard_stop();
         let args = serde_json::to_value(ToolRunArgs {
             tool: name,
             session: access.tools.session_id(),

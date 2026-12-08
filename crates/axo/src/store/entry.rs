@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::context::agents::AgentSpec;
 use crate::context::modes::{BashAccess, ToolLimits};
 use crate::input::PromptPart;
-use crate::tools::{FileRecord, WriteScope};
+use crate::tools::{FileChange, FileRecord, WriteScope};
 
 /// The `version` written into new session headers.
 pub const FORMAT_VERSION: u32 = 1;
@@ -678,6 +678,12 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         delivered_jobs: Vec<String>,
     },
+    /// Files restored on disk by the host (`Session::restore_files`); never enters context.
+    FileRestore {
+        #[serde(flatten)]
+        base: EntryBase,
+        changes: Vec<FileChange>,
+    },
     #[serde(untagged)]
     Unknown(#[specta(type = RawEntry)] Value),
 }
@@ -708,7 +714,8 @@ impl Entry {
             | Entry::RunEnd { .. }
             | Entry::JobStart { .. }
             | Entry::ChildStart { .. }
-            | Entry::JobEnd { .. } => true,
+            | Entry::JobEnd { .. }
+            | Entry::FileRestore { .. } => true,
             Entry::Message {
                 admitted_jobs,
                 delivered_jobs,
@@ -762,7 +769,8 @@ impl Entry {
             | Entry::JobStart { base, .. }
             | Entry::ChildStart { base, .. }
             | Entry::JobEnd { base, .. }
-            | Entry::NestedToolCall { base, .. } => Some(base),
+            | Entry::NestedToolCall { base, .. }
+            | Entry::FileRestore { base, .. } => Some(base),
             Entry::Unknown(_) => None,
         }
     }
@@ -795,7 +803,8 @@ impl Entry {
             | Entry::JobStart { base, .. }
             | Entry::ChildStart { base, .. }
             | Entry::JobEnd { base, .. }
-            | Entry::NestedToolCall { base, .. } => Some(base),
+            | Entry::NestedToolCall { base, .. }
+            | Entry::FileRestore { base, .. } => Some(base),
             Entry::Unknown(_) => None,
         }
     }

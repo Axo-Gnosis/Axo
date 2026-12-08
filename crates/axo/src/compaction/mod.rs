@@ -197,6 +197,8 @@ pub(crate) fn validate_projection(
     Ok(after)
 }
 
+const MAX_RENDERED_FILES: usize = 50;
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct FileLists {
     pub read: Vec<String>,
@@ -210,7 +212,13 @@ impl FileLists {
             ("modified-files", &self.modified),
         ] {
             if !paths.is_empty() {
-                out.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", paths.join("\n")));
+                out.push_str(&format!("\n\n<{tag}>\n"));
+                let shown = paths.len().min(MAX_RENDERED_FILES);
+                out.push_str(&paths[..shown].join("\n"));
+                if paths.len() > shown {
+                    out.push_str(&format!("\n... and {} more", paths.len() - shown));
+                }
+                out.push_str(&format!("\n</{tag}>"));
             }
         }
         out
@@ -232,17 +240,32 @@ pub(crate) fn file_lists<'a>(
     messages: impl Iterator<Item = &'a AgentMessage>,
     entries: impl Iterator<Item = &'a Entry>,
 ) -> FileLists {
-    let mut read = BTreeSet::new();
-    let mut modified = BTreeSet::new();
+    let mut read_direct = BTreeSet::new();
+    let mut modified_direct = BTreeSet::new();
+    let mut modified_observed = BTreeSet::new();
     for message in messages {
         for record in message_file_records(message) {
-            let paths = match record.ledger.access {
-                FileAccess::Read => &mut read,
-                FileAccess::Modify => &mut modified,
-            };
-            paths.insert(record.ledger.path);
+            if let Some(ledger) = record.ledger {
+                match ledger.access {
+                    FileAccess::Read => {
+                        read_direct.insert(ledger.path);
+                    }
+                    FileAccess::Modify => {
+                        modified_direct.insert(ledger.path);
+                    }
+                }
+            }
+            if let Some(change) = record.change {
+                if change.source == crate::tools::ChangeSource::Observed {
+                    modified_observed.insert(change.path);
+                } else {
+                    modified_direct.insert(change.path);
+                }
+            }
         }
     }
+    let mut prior_read = Vec::new();
+    let mut prior_modified = Vec::new();
     for entry in entries {
         let details = match entry {
             Entry::Compaction {
@@ -254,9 +277,12 @@ pub(crate) fn file_lists<'a>(
             _ => None,
         };
         if let Some(details) = details {
-            for (key, set) in [("readFiles", &mut read), ("modifiedFiles", &mut modified)] {
+            for (key, list) in [
+                ("readFiles", &mut prior_read),
+                ("modifiedFiles", &mut prior_modified),
+            ] {
                 if let Some(paths) = details.get(key).and_then(serde_json::Value::as_array) {
-                    set.extend(
+                    list.extend(
                         paths
                             .iter()
                             .filter_map(serde_json::Value::as_str)
@@ -266,11 +292,29 @@ pub(crate) fn file_lists<'a>(
             }
         }
     }
-    read.retain(|path| !modified.contains(path));
-    FileLists {
-        read: read.into_iter().collect(),
-        modified: modified.into_iter().collect(),
+
+    // Order modified paths: direct tool edits first, then carried-over prior lists, then observed
+    // bash mutations, so direct edits always win the top rendered slots across compactions.
+    let mut modified_seen = BTreeSet::new();
+    let mut modified = Vec::new();
+    for path in modified_direct
+        .into_iter()
+        .chain(prior_modified)
+        .chain(modified_observed)
+    {
+        if modified_seen.insert(path.clone()) {
+            modified.push(path);
+        }
     }
+
+    let mut read_seen = BTreeSet::new();
+    let mut read = Vec::new();
+    for path in read_direct.into_iter().chain(prior_read) {
+        if !modified_seen.contains(&path) && read_seen.insert(path.clone()) {
+            read.push(path);
+        }
+    }
+    FileLists { read, modified }
 }
 
 pub(crate) struct PreparedCompaction {

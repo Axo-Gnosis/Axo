@@ -14,6 +14,7 @@ mod deferred;
 mod definitions;
 mod embedding;
 mod ext;
+mod file_changes;
 mod jobs;
 mod jobs_lifecycle;
 mod journal;

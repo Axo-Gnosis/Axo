@@ -340,6 +340,7 @@ mod tests {
         }
         fn mail_changed(&self, _: u32) {}
         fn tree_changed(&self) {}
+        fn tree_files_changed(&self, _: &str) {}
     }
 
     fn registry(entries: &[SeqEntry], host: &Arc<Journal>) -> (Arc<JobRegistry>, Vec<JobId>) {
@@ -364,6 +365,8 @@ mod tests {
             supervisor: ProcessSupervisor::new(Supervision::ProcessGroup),
             ci: false,
             promote_after: Duration::ZERO,
+            ledger: crate::tools::FileLedger::default(),
+            snapshots: crate::tools::SnapshotStore::new(dir.path().join("snapshots")),
         };
         (dir, host, runner)
     }
@@ -397,11 +400,11 @@ mod tests {
 
     fn file(path: &str) -> FileRecord {
         FileRecord {
-            ledger: LedgerRecord {
+            ledger: Some(LedgerRecord {
                 path: path.into(),
                 sha256: "hash".into(),
                 access: FileAccess::Read,
-            },
+            }),
             change: None,
         }
     }
@@ -542,7 +545,7 @@ mod tests {
             let ledger = FileLedger::default();
             ledger.restore(&[delivery.message]);
             assert_eq!(
-                ledger.recorded(std::path::Path::new(&record.ledger.path)),
+                ledger.recorded(std::path::Path::new(&record.ledger.as_ref().unwrap().path)),
                 Some("hash".into())
             );
             let receipts = jobs.receipts(&MessageOrigin::Input(delivery.id));

@@ -3,18 +3,23 @@
 //! (pi `utils/mime.ts`, `image-process.ts`, `image-resize-core.ts`).
 
 use std::borrow::Cow;
-use std::io::{self, Cursor, ErrorKind};
+use std::io::{self, Cursor, ErrorKind, Read};
 use std::path::Path;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(super) async fn open_regular(path: &Path) -> io::Result<tokio::fs::File> {
+use super::changes::{self, Omitted, SnapshotBlob, put_blob};
+use super::ledger::FileLedger;
+use super::snapshots::{MAX_SNAPSHOT_BYTES, SnapshotStore};
+
+pub(crate) async fn open_regular(path: &Path) -> io::Result<tokio::fs::File> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
@@ -43,6 +48,136 @@ pub(super) async fn read_limited(
         .read_to_end(&mut bytes)
         .await?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// Content read from a regular file on disk, hashing in memory up to `MAX_SNAPSHOT_BYTES`
+/// and streaming on the same open handle above that limit without buffering the whole file.
+pub(crate) struct DiskBlob {
+    pub sha256: String,
+    pub len: u64,
+    pub binary: bool,
+    /// `Some` when `len <= MAX_SNAPSHOT_BYTES`, `None` when streamed as oversized.
+    pub bytes: Option<Vec<u8>>,
+}
+
+impl DiskBlob {
+    /// Stores the bytes in `snapshots` and returns the blob with the bytes, or an oversized
+    /// blob and `None` when the file was too large to hold.
+    pub(crate) async fn into_blob(
+        self,
+        snapshots: &SnapshotStore,
+    ) -> (SnapshotBlob, Option<Vec<u8>>) {
+        match self.bytes {
+            Some(bytes) => (put_blob(snapshots, self.sha256, &bytes).await, Some(bytes)),
+            None => (
+                SnapshotBlob {
+                    sha256: self.sha256,
+                    bytes: self.len,
+                    binary: self.binary,
+                    omitted: Some(Omitted::TooLarge),
+                },
+                None,
+            ),
+        }
+    }
+}
+
+/// Opens `path` as a regular file and hashes it once. Files up to `MAX_SNAPSHOT_BYTES` are
+/// returned in memory; larger files are hashed streaming on the same open file descriptor
+/// with boundary-safe UTF-8 and NUL binary classification.
+pub(crate) async fn read_disk_blob(path: &Path) -> io::Result<DiskBlob> {
+    let file = open_regular(path).await?;
+    let meta_len = file.metadata().await?.len();
+    let std_file = file.into_std().await;
+    tokio::task::spawn_blocking(move || read_disk_blob_std(std_file, meta_len))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn read_disk_blob_std(mut file: std::fs::File, meta_len: u64) -> io::Result<DiskBlob> {
+    if meta_len <= MAX_SNAPSHOT_BYTES {
+        let mut buf = Vec::with_capacity(meta_len as usize);
+        let limit = MAX_SNAPSHOT_BYTES + 1;
+        (&mut file).take(limit).read_to_end(&mut buf)?;
+        if buf.len() as u64 <= MAX_SNAPSHOT_BYTES {
+            let sha256 = FileLedger::hash(&buf);
+            let len = buf.len() as u64;
+            let binary = changes::is_binary(&buf);
+            return Ok(DiskBlob {
+                sha256,
+                len,
+                binary,
+                bytes: Some(buf),
+            });
+        }
+        // File grew past MAX_SNAPSHOT_BYTES during the read; continue hashing from the tail.
+        return stream_hash_remainder(file, &buf);
+    }
+    stream_hash_remainder(file, &[])
+}
+
+fn stream_hash_remainder(mut file: std::fs::File, prefix: &[u8]) -> io::Result<DiskBlob> {
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut binary = false;
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+
+    let mut feed = |chunk: &[u8]| {
+        hasher.update(chunk);
+        total += chunk.len() as u64;
+        if binary || chunk.is_empty() {
+            return;
+        }
+        if chunk.contains(&0) {
+            binary = true;
+            return;
+        }
+        let mut combined_buf = Vec::new();
+        let slice = if carry_len > 0 {
+            combined_buf.reserve(carry_len + chunk.len());
+            combined_buf.extend_from_slice(&carry[..carry_len]);
+            combined_buf.extend_from_slice(chunk);
+            carry_len = 0;
+            combined_buf.as_slice()
+        } else {
+            chunk
+        };
+        match std::str::from_utf8(slice) {
+            Ok(_) => {}
+            Err(err) => {
+                if err.error_len().is_some() {
+                    binary = true;
+                } else {
+                    let tail = &slice[err.valid_up_to()..];
+                    carry[..tail.len()].copy_from_slice(tail);
+                    carry_len = tail.len();
+                }
+            }
+        }
+    };
+
+    if !prefix.is_empty() {
+        feed(prefix);
+    }
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        feed(&buf[..n]);
+    }
+    if carry_len > 0 {
+        binary = true;
+    }
+    let sha256 = URL_SAFE_NO_PAD.encode(&hasher.finalize()[..]);
+    Ok(DiskBlob {
+        sha256,
+        len: total,
+        binary,
+        bytes: None,
+    })
 }
 
 /// The UTF-8 byte order mark.

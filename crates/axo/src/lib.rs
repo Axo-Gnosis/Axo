@@ -62,14 +62,16 @@ pub use models::CompletionRequest;
 pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_scheme_name};
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
-    AcceptResultOptions, Activity, Attach, ChildHandle, ContextFilesInspection, ContextUsage, Fork,
-    HostDelivery, HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind,
-    NavigateOptions, PendingNestedCall, PendingResult, PromptInspection, PromptRequest,
-    PromptResult, QueuedInput, RecoveryPolicy, Registrations, RequestSetup, ResultResolution,
-    Session, SessionEvent, SessionEventKind, SessionOptions, SessionToolInfo, SetupSnapshot,
-    ShakeMode, SideRequest, SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook,
-    SpawnOrigin, SpawnRequest, SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest, ToolPolicy,
-    ToolScope,
+    AcceptResultOptions, Activity, Attach, AttributedChange, ChangeScope, ChildHandle,
+    CollectedChanges, ContextFilesInspection, ContextUsage, ExpectedDisk, Fork, HostDelivery,
+    HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind, NavigateOptions,
+    PendingNestedCall, PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput,
+    RecoveryPolicy, Registrations, RequestSetup, RestoreConflict, RestoreError, RestoreFile,
+    RestoreRequest, RestoreResult, RestoreTarget, ResultResolution, Session, SessionEvent,
+    SessionEventKind, SessionOptions, SessionToolInfo, SetupSnapshot, ShakeMode, SideRequest,
+    SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
+    SpawnTeam, SquashedTreeChange, StoredBlob, TeamHandle, TeamMemberRequest, TeamRequest,
+    ToolPolicy, ToolScope,
 };
 pub use store::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,
@@ -78,12 +80,13 @@ pub use store::{
     SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink, TeamRef, project,
 };
 pub use tools::{
-    Answer, AnswerValue, ArtifactSlot, AskBlock, BashRequest, ChoiceQuestion, CommandRequest,
-    Exposure, FileAccess, FileChange, FileRead, FileRecord, FileWrite, HostTool, LedgerRecord,
-    LineDiff, MAX_SNAPSHOT_BYTES, MarkdownBlock, NumberQuestion, Omitted, QuestionOption,
-    SessionTools, ShellKind, ShellUnit, SnapshotBlob, SnapshotStore, SquashedChange, TextQuestion,
-    ToolAccess, ToolFactory, WriteRoot, WriteScope, Written, classify_bash, file_changes,
-    file_details, file_records, file_records_in, squash, valid_tool_name,
+    Answer, AnswerValue, ArtifactSlot, AskBlock, BashRequest, ChangeSource, ChoiceQuestion,
+    CommandRequest, Exposure, FileAccess, FileChange, FileRead, FileRecord, FileWrite, HostTool,
+    LedgerRecord, LineDiff, MAX_SNAPSHOT_BYTES, MarkdownBlock, NumberQuestion, Omitted,
+    QuestionOption, SessionTools, ShellKind, ShellUnit, SnapshotBlob, SnapshotStore,
+    SquashedChange, TextQuestion, ToolAccess, ToolFactory, WriteRoot, WriteScope, Written,
+    classify_bash, file_changes, file_details, file_records, file_records_in, squash,
+    valid_tool_name,
 };
 
 #[cfg(doctest)]

@@ -47,6 +47,8 @@ pub(crate) trait JobHost: Send + Sync {
     fn mail_changed(&self, unread: u32);
     /// A child row's `tree_usage` changed; called outside the registry's state lock.
     fn tree_changed(&self);
+    /// This session or a descendant persisted a file change; called outside the registry's state lock.
+    fn tree_files_changed(&self, session_id: &str);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2272,6 +2274,13 @@ impl JobRegistry {
         self.bump();
         if let Some(host) = self.host() {
             host.tree_changed();
+        }
+    }
+
+    /// Notifies this session's host that a descendant persisted a file change.
+    pub(crate) fn child_files_changed(&self, session_id: &str) {
+        if let Some(host) = self.host() {
+            host.tree_files_changed(session_id);
         }
     }
 

@@ -34,6 +34,9 @@ use crate::tools::output::{YIELD, YieldState};
 pub(crate) struct SessionTable {
     slots: Mutex<HashMap<String, Slot>>,
     registries: Mutex<HashMap<String, Weak<JobRegistry>>>,
+    /// Open sessions (root or child) indexed by canonical path key, so lock-free `Axo`
+    /// queries see live in-memory journal views and active status.
+    open_sessions: Mutex<HashMap<PathBuf, Weak<SessionHooks>>>,
     teams: Mutex<HashMap<String, Weak<TeamState>>>,
     // ponytail: one revive gate; per-id gates if revivals contend
     revive: tokio::sync::Mutex<()>,
@@ -243,6 +246,40 @@ impl SessionTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(session_id)
+            .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn register_open(&self, canonical_path: PathBuf, hooks: Weak<SessionHooks>) {
+        let mut open = self
+            .open_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        open.retain(|_, weak| weak.strong_count() > 0);
+        open.insert(canonical_path, hooks);
+    }
+
+    pub(crate) fn unregister_open(&self, canonical_path: &Path, hooks: &Arc<SessionHooks>) {
+        let mut open = self
+            .open_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if open
+            .get(canonical_path)
+            .is_some_and(|registered| registered.ptr_eq(&Arc::downgrade(hooks)))
+        {
+            open.remove(canonical_path);
+        }
+    }
+
+    pub(crate) async fn open_session(&self, path: &Path) -> Option<Arc<SessionHooks>> {
+        let path = path.to_path_buf();
+        let key = tokio::task::spawn_blocking(move || crate::tools::file_key(&path))
+            .await
+            .ok()?;
+        self.open_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
             .and_then(Weak::upgrade)
     }
 

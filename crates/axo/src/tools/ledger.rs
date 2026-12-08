@@ -1,7 +1,9 @@
 //! File access records, stale-file protection, and process-wide mutation locks.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use axo_agent::{AgentMessage, ToolError};
@@ -66,9 +68,39 @@ pub struct LedgerRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FileRecord {
-    pub ledger: LedgerRecord,
+    /// Absent for observed command mutations, which never advance the session's freshness ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<FileChange>,
+}
+
+/// Lightweight filesystem metadata used to detect disk changes without re-hashing unchanged files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStat {
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl FileStat {
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LedgerEntry {
+    pub sha256: String,
+    pub stat: Option<FileStat>,
 }
 
 /// Builds the `details.files` list for a file tool result.
@@ -102,19 +134,29 @@ pub(crate) fn message_file_records(message: &AgentMessage) -> Vec<FileRecord> {
 pub(crate) fn ledger_records(result: &ToolResultMessage) -> Vec<LedgerRecord> {
     file_records(result)
         .into_iter()
-        .map(|record| record.ledger)
+        .filter_map(|record| record.ledger)
         .collect()
 }
 
-/// Full-file content hashes per canonical path, recorded by `read`, `write` and `edit`.
-#[derive(Debug, Default)]
-pub struct FileLedger(Mutex<HashMap<PathBuf, String>>);
+/// Full-file content hashes per canonical path, recorded only by guarded file operations
+/// (`read`, `write`, `edit` and host `write_file`); command output never advances it.
+#[derive(Debug, Default, Clone)]
+pub struct FileLedger(Arc<Mutex<HashMap<PathBuf, LedgerEntry>>>);
 
 #[expose]
 impl FileLedger {
     /// Copies the session's recorded hashes without touching disk or changing freshness.
     #[ext(skip = "served by tools.ledger")]
     pub fn snapshot(&self) -> HashMap<PathBuf, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(path, entry)| (path.clone(), entry.sha256.clone()))
+            .collect()
+    }
+
+    pub(crate) fn entries(&self) -> HashMap<PathBuf, LedgerEntry> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -133,15 +175,26 @@ impl FileLedger {
         skip = "recording or checking outside the file lock is unsafe; tools.readFile and tools.writeFile do both"
     )]
     pub fn record(&self, path: &Path, content: &[u8], access: FileAccess) -> LedgerRecord {
-        self.record_hash(path, Self::hash(content), access)
+        self.record_hash_with_stat(path, Self::hash(content), access, None)
     }
 
-    /// `record` for content whose hash the caller already has.
-    pub(crate) fn record_hash(
+    pub(crate) fn record_with_stat(
+        &self,
+        path: &Path,
+        content: &[u8],
+        access: FileAccess,
+        stat: Option<FileStat>,
+    ) -> LedgerRecord {
+        self.record_hash_with_stat(path, Self::hash(content), access, stat)
+    }
+
+    /// `record` for content whose hash and optional stat the caller already has.
+    pub(crate) fn record_hash_with_stat(
         &self,
         path: &Path,
         sha256: String,
         access: FileAccess,
+        stat: Option<FileStat>,
     ) -> LedgerRecord {
         let record = LedgerRecord {
             path: path.to_string_lossy().into_owned(),
@@ -151,7 +204,7 @@ impl FileLedger {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(file_key(path), sha256);
+            .insert(file_key(path), LedgerEntry { sha256, stat });
         record
     }
 
@@ -162,7 +215,7 @@ impl FileLedger {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&file_key(path))
-            .cloned()
+            .map(|entry| entry.sha256.clone())
     }
 
     /// Checks that an existing file still holds the bytes this session last read or wrote;
@@ -187,20 +240,81 @@ impl FileLedger {
         }
     }
 
-    /// Replaces the record with what `messages` show this session saw: the `details.files`
-    /// of tool results and custom messages, later accesses winning. Run on open and after
-    /// navigation, so the record matches the branch the model sees.
+    /// Updates `stat` for an existing entry whose recorded hash still matches `expected_sha256`
+    /// (used to backfill restored entries and refresh mtime-only no-ops like `touch`).
+    pub(crate) fn refresh_stat(&self, key: &Path, expected_sha256: &str, stat: FileStat) {
+        let mut ledger = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = ledger.get_mut(key)
+            && entry.sha256 == expected_sha256
+        {
+            entry.stat = Some(stat);
+        }
+    }
+
+    /// Replaces the record with what `messages` show this session saw: the
+    /// `details.files[].ledger` entries of tool results and custom messages, later accesses
+    /// winning. Observed command mutations (`ledger: None`) are skipped so the overwrite guard
+    /// stays strict. Run on open and after navigation.
     #[ext(skip = "construction or internal state rebuilding with no meaning across the wire")]
     pub fn restore(&self, messages: &[AgentMessage]) {
         let mut ledger = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         ledger.clear();
         for message in messages {
             for record in message_file_records(message) {
-                let LedgerRecord { path, sha256, .. } = record.ledger;
-                ledger.insert(file_key(Path::new(&path)), sha256);
+                let Some(LedgerRecord { path, sha256, .. }) = record.ledger else {
+                    continue;
+                };
+                ledger.insert(
+                    file_key(Path::new(&path)),
+                    LedgerEntry { sha256, stat: None },
+                );
             }
         }
     }
+}
+
+/// Wire key for `FileChange::key`: base64url (no padding) of the canonical path bytes.
+pub(crate) fn file_change_key(canonical: &Path) -> String {
+    URL_SAFE_NO_PAD.encode(canonical.as_os_str().as_encoded_bytes())
+}
+
+/// Process-wide monotonic write order counter; starts at 1 so 0 means unstamped.
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn current_write_seq() -> u64 {
+    WRITE_SEQ.load(Ordering::Acquire)
+}
+
+/// Returns `(epoch_ms, write_seq)` while holding `lock_file` (or observing a command).
+pub(crate) fn next_write_stamp() -> (i64, u64) {
+    (axo_ai::now_ms(), WRITE_SEQ.fetch_add(1, Ordering::AcqRel))
+}
+
+const MAX_RECENT_PROCESS_WRITES: usize = 1024;
+type ProcessWrites = std::collections::VecDeque<(u64, PathBuf, Option<String>)>;
+
+/// Bounded ring of recent tool/restore writes in this process, so an overlapping `bash`
+/// watcher does not double-report concurrent `write`/`edit`/`restore` mutations. Entries are
+/// pushed after their stamp is taken, so they are not in sequence order.
+static RECENT_TOOL_WRITES: LazyLock<Mutex<ProcessWrites>> = LazyLock::new(Default::default);
+
+pub(crate) fn record_process_write(key: PathBuf, seq: u64, sha256: Option<String>) {
+    let mut writes = RECENT_TOOL_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if writes.len() >= MAX_RECENT_PROCESS_WRITES {
+        writes.pop_front();
+    }
+    writes.push_back((seq, key, sha256));
+}
+
+pub(crate) fn was_written_since(key: &Path, since_seq: u64, sha256: Option<&str>) -> bool {
+    let writes = RECENT_TOOL_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    writes.iter().any(|(seq, recorded_key, recorded_sha)| {
+        *seq >= since_seq && recorded_key == key && recorded_sha.as_deref() == sha256
+    })
 }
 
 /// Process-wide per-file mutation locks (pi `file-mutation-queue.ts`); entries die with
@@ -208,10 +322,8 @@ impl FileLedger {
 static FILE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-/// Serializes read-modify-write cycles on one file across every session in the process.
-/// Different files proceed in parallel; waiters acquire in FIFO order.
-pub async fn lock_file(path: &Path) -> OwnedMutexGuard<()> {
-    let key = file_key(path);
+/// Serializes read-modify-write cycles on one canonical key across every session in the process.
+pub(crate) async fn lock_file_key(key: PathBuf) -> OwnedMutexGuard<()> {
     let lock = {
         let mut locks = FILE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
         match locks.get(&key).and_then(Weak::upgrade) {
@@ -225,4 +337,10 @@ pub async fn lock_file(path: &Path) -> OwnedMutexGuard<()> {
         }
     };
     lock.lock_owned().await
+}
+
+/// Serializes read-modify-write cycles on one file across every session in the process.
+/// Different files proceed in parallel; waiters acquire in FIFO order.
+pub async fn lock_file(path: &Path) -> OwnedMutexGuard<()> {
+    lock_file_key(file_key(path)).await
 }

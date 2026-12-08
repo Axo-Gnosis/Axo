@@ -75,10 +75,18 @@ impl Tool for SendTool {
             .get("steer")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let receipt =
-            coordination::send(&self.jobs, &self.sessions, &self.routes, to, content, steer)
-                .await
-                .map_err(|error| ToolError(error.to_string()))?;
+        let call_id = Some(cx.parent.as_deref().unwrap_or(&cx.call.id).to_owned());
+        let receipt = coordination::send(
+            &self.jobs,
+            &self.sessions,
+            &self.routes,
+            to,
+            content,
+            steer,
+            call_id,
+        )
+        .await
+        .map_err(|error| ToolError(error.to_string()))?;
         let text = receipt.text();
         let receipt = json!(receipt);
         Ok(ToolOutput {

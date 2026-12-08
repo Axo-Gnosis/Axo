@@ -82,6 +82,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | send | to, message, steer | Routes exactly like the model's send: owned child id, teammate name, or parent. The receipt identifies the saved submission or parent result message. |
 | side | request | Asks the model one thing about this session without adding to its conversation. Works while a run is active and never interrupts it. Dropping the future, shutdown or dropping the session cancels the request; its usage is still recorded. |
 | cancelSide | id | Cancels a running side request, reporting whether one had this id. |
+| collectChanges | scope | Collects and squashes file changes across this session and its descendants for scope. |
+| restoreFiles | request | Restores files on disk from stored snapshots (or removes created files). A privileged host/UI action that the model cannot reach: it ignores the session write scope and requires the session to be live and idle (Error::Busy while a run or maintenance is active; Error::MaintenanceAborted after shutdown). Per-file locks, taken in canonical order, serialize axo's own writers only: an external process can still swap a path between the type check and the write. Drift is checked for the whole batch before anything is written; the first I/O failure stops the batch and keeps the applied prefix. Applied changes are snapshotted and journaled as a non-context Entry::FileRestore without advancing FileLedger. Err means nothing was touched. |
 
 ### Withheld
 
@@ -126,7 +128,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | readFileBytes | path | Reads a filesystem or scheme resource as base64 bytes. |
 | writeFile | path, content | Writes text using the session's write scope and freshness guard. |
 | writeFileBytes | path, content | Writes base64 bytes using the session's write scope and freshness guard. |
-| runBash | request | Runs a supervised bash command in this invocation's context. |
+| runBash | request | Runs a supervised bash command in this invocation's context. The command runs as a settled operation, so its observed file records reach finish even if the caller is dropped; dropping the caller cancels a foreground command. |
 | rewriteUrls | command | Rewrites scheme URLs in a command to their filesystem paths. |
 | parseUrl | input | Parses a path as a registered scheme URL. |
 | exactUrl | text | Recognizes an exact registered scheme URL. |
@@ -157,6 +159,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | TOOLS_ACCESS::new | host-side construction and dispatch |
 | TOOLS_ACCESS::invoke | host-side construction and dispatch |
 | TOOLS_ACCESS::finish | host-side construction and dispatch |
+| TOOLS_ACCESS::recover_on_hard_stop | host-side construction and dispatch |
 | SESSION_TOOLS::run_command | needs the live tool call; tools.runBash |
 | SESSION_TOOLS::rewrite_urls | borrowed result; tools.rewriteUrls |
 | SESSION_TOOLS_WRITES::read_file | needs the call's cancellation; see the wire method |
@@ -169,6 +172,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | --- | --- | --- |
 | spawnParent | id | The parent session id of a known child, live or parked, without reviving it. None for a root session or an unknown id; an unknown id first waits for reopened sessions to finish registering their children. |
 | squashChanges | session, changes | SnapshotStore::squash over a session file's blobs: the net change per file across changes. Takes no lock. |
+| collectChanges | session, scope | Collects and squashes file changes across a session and its descendants for scope. Reads live in-memory journals when open and falls back to stored files without taking a session lock. |
 | listSessions | cwd | Sessions started in cwd, most recently modified first. |
 | readSession | path, after?, limit? | Reads a saved session after a sequence number (default 256 entries, clamped to 1..=1024). |
 | readSnapshot | session, sha256 | Reads a verified snapshot blob as base64. |

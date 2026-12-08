@@ -151,6 +151,16 @@ pub struct Sandbox {
     pub writable: Vec<PathBuf>,
 }
 
+impl Sandbox {
+    /// Whether a sandboxed command could write somewhere under `dir`: `dir` lies in a
+    /// writable root, or a writable root lies in `dir`.
+    pub(crate) fn allows_writes_under(&self, dir: &Path) -> bool {
+        self.writable
+            .iter()
+            .any(|root| dir.starts_with(root) || root.starts_with(dir))
+    }
+}
+
 /// Spawns `command`, under `sandbox` when one is set.
 fn start(mut command: Command, sandbox: Option<&Sandbox>) -> Result<Child, String> {
     match sandbox {
@@ -213,7 +223,8 @@ impl ProcessSupervisor {
         spec: ExecSpec,
         deadline: Option<Instant>,
     ) -> Result<Output, OutputError> {
-        self.capture(spec, deadline, None).await
+        let output = self.capture(spec, deadline, None, None).await?;
+        Ok(output.expect("uncapped stdout is never over its cap"))
     }
 
     /// Runs like [`Self::output`], draining stdout without retaining it and keeping
@@ -225,31 +236,65 @@ impl ProcessSupervisor {
         deadline: Option<Instant>,
         limit: usize,
     ) -> Result<Output, OutputError> {
-        self.capture(spec, deadline, Some(limit)).await
+        let output = self.capture(spec, deadline, Some(limit), None).await?;
+        Ok(output.expect("uncapped stdout is never over its cap"))
     }
 }
 
 impl ProcessSupervisor {
+    /// Runs like [`Self::output`], draining stderr and capping stdout at `max_stdout` bytes.
+    /// Kills the container and returns `Ok(None)` as soon as stdout exceeds `max_stdout`.
+    pub(crate) async fn output_capped(
+        &self,
+        spec: ExecSpec,
+        deadline: Option<Instant>,
+        max_stdout: usize,
+    ) -> Result<Option<Output>, OutputError> {
+        self.capture(spec, deadline, Some(0), Some(max_stdout))
+            .await
+    }
+
+    /// With `stdout_cap`, stdout is read up to one byte past the cap; crossing it kills the
+    /// container and yields `None` while stderr keeps draining. Without it, stdout is kept
+    /// whole unless `stderr_tail` is set, which drains it.
     async fn capture(
         &self,
         spec: ExecSpec,
         deadline: Option<Instant>,
         stderr_tail: Option<usize>,
-    ) -> Result<Output, OutputError> {
+        stdout_cap: Option<usize>,
+    ) -> Result<Option<Output>, OutputError> {
         let program = spec.program.clone();
         let mut process = self.spawn(spec).await.map_err(OutputError::Failed)?;
         let (stdout, stderr) = (process.stdout.take(), process.stderr.take());
+        let container = process.container();
+        let read_stdout = async {
+            let Some(cap) = stdout_cap else {
+                return Some(read_pipe(stdout, stderr_tail.map(|_| 0)).await);
+            };
+            let mut buf = Vec::new();
+            if let Some(reader) = stdout {
+                let _ = reader.take(cap as u64 + 1).read_to_end(&mut buf).await;
+            }
+            if buf.len() > cap {
+                container.kill();
+                return None;
+            }
+            Some(buf)
+        };
         let run = async {
-            let (status, stdout, stderr) = tokio::join!(
-                process.wait(),
-                read_pipe(stdout, stderr_tail.map(|_| 0)),
-                read_pipe(stderr, stderr_tail),
-            );
-            status.map(|status| Output {
-                status,
-                stdout,
-                stderr,
-            })
+            let (status, stdout, stderr) =
+                tokio::join!(process.wait(), read_stdout, read_pipe(stderr, stderr_tail));
+            match stdout {
+                None => Ok(None),
+                Some(stdout) => status.map(|status| {
+                    Some(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    })
+                }),
+            }
         };
         let result = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, run).await.ok(),

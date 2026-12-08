@@ -29,6 +29,7 @@ impl Session {
             to,
             message,
             steer,
+            None,
         )
         .await
     }
@@ -41,6 +42,7 @@ pub(crate) async fn send(
     to: &str,
     content: &str,
     steer: bool,
+    call_id: Option<String>,
 ) -> Result<SendReceipt, Error> {
     if content.trim().is_empty() {
         return Err(Error::InvalidInput("message must not be blank".into()));
@@ -61,6 +63,7 @@ pub(crate) async fn send(
         session_id: routes.session_id.clone(),
         route,
         name: routes.team.as_ref().map(|team| team.member.clone()),
+        call_id: call_id.clone(),
     };
     if to == "parent" {
         let parent = routes

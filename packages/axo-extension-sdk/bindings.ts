@@ -394,6 +394,43 @@ export type AssistantMessage_Serialize = {
 	durationMs?: number,
 };
 
+/**  One file mutation with where in the session tree it happened. */
+export type AttributedChange = AttributedChange_Serialize | AttributedChange_Deserialize;
+
+/**  One file mutation with where in the session tree it happened. */
+export type AttributedChange_Deserialize = {
+	change: FileChange_Deserialize,
+	/**  Session that recorded this mutation (and whose `SnapshotStore` holds its blobs). */
+	sessionId: string,
+	sessionPath: string,
+	/**
+	 *  Job path from the queried root: `[]` for root, `["agent_1"]` for a direct child,
+	 *  `["agent_1", "agent_2"]` for a grandchild.
+	 */
+	jobPath?: string[],
+	/**  The run inside `session_id` during which this mutation occurred, if any. */
+	runId?: string | null,
+	/**  The tool call id in `session_id` that produced this mutation (`None` for `FileRestore` and custom messages). */
+	callId?: string | null,
+};
+
+/**  One file mutation with where in the session tree it happened. */
+export type AttributedChange_Serialize = {
+	change: FileChange_Serialize,
+	/**  Session that recorded this mutation (and whose `SnapshotStore` holds its blobs). */
+	sessionId: string,
+	sessionPath: string,
+	/**
+	 *  Job path from the queried root: `[]` for root, `["agent_1"]` for a direct child,
+	 *  `["agent_1", "agent_2"]` for a grandchild.
+	 */
+	jobPath?: string[],
+	/**  The run inside `session_id` during which this mutation occurred, if any. */
+	runId?: string,
+	/**  The tool call id in `session_id` that produced this mutation (`None` for `FileRestore` and custom messages). */
+	callId?: string,
+};
+
 /**  Raw bytes represented as a base64 string on the wire. */
 export type Base64 = string;
 
@@ -566,6 +603,48 @@ export type ChangeCause =
 /**  A model tool call (`enter_mode`, an accepted `yield`). Only on `ModeChange`. */
 { type: "tool"; callId: string };
 
+/**  Which part of a session tree to collect file changes from. */
+export type ChangeScope = ChangeScope_Serialize | ChangeScope_Deserialize;
+
+/**  Which part of a session tree to collect file changes from. */
+export type ChangeScope_Deserialize = 
+/**
+ *  The whole projected branch of the session, plus the work of the children it references
+ *  that this branch caused or the host drove.
+ */
+{ type: "session" } | 
+/**  One run (`RunStart.run_id`) and all subagent/teammate work its tool calls caused, recursively. */
+{ type: "run"; runId: string } | 
+/**
+ *  Projected entries after `from` (exclusive if `Some`) through `to` (inclusive, or leaf if `None`),
+ *  plus all subagent/teammate work caused by tool calls in that range.
+ */
+{ type: "range"; from?: EntryId | null; to?: EntryId | null };
+
+/**  Which part of a session tree to collect file changes from. */
+export type ChangeScope_Serialize = 
+/**
+ *  The whole projected branch of the session, plus the work of the children it references
+ *  that this branch caused or the host drove.
+ */
+{ type: "session" } | 
+/**  One run (`RunStart.run_id`) and all subagent/teammate work its tool calls caused, recursively. */
+{ type: "run"; runId: string } | 
+/**
+ *  Projected entries after `from` (exclusive if `Some`) through `to` (inclusive, or leaf if `None`),
+ *  plus all subagent/teammate work caused by tool calls in that range.
+ */
+{ type: "range"; from?: EntryId; to?: EntryId };
+
+/**  How a file change was recorded. */
+export type ChangeSource = 
+/**  Recorded directly by `write`, `edit`, or `SessionTools::write_file`. */
+"tool" | 
+/**  Observed on disk around a command (`bash` or `SessionTools::run_command`). */
+"observed" | 
+/**  Written by `Session::restore_files`. */
+"restore";
+
 /**
  *  A `chat_template_kwargs`/`chat_template_args` value: a literal, or a variable the
  *  adapter fills from the requested thinking level.
@@ -656,6 +735,25 @@ export type CodemodeSettings_Serialize = {
 	maxCalls: number,
 	maxInFlight: number,
 	maxOutputTokens: number,
+};
+
+/**  Result of collecting file changes across a session tree. */
+export type CollectedChanges = CollectedChanges_Serialize | CollectedChanges_Deserialize;
+
+/**  Result of collecting file changes across a session tree. */
+export type CollectedChanges_Deserialize = {
+	/**  All attributed changes in write order. */
+	changes: AttributedChange_Deserialize[],
+	/**  Net change per file across `changes`, re-diffed across stores. */
+	squashed: SquashedTreeChange_Deserialize[],
+};
+
+/**  Result of collecting file changes across a session tree. */
+export type CollectedChanges_Serialize = {
+	/**  All attributed changes in write order. */
+	changes: AttributedChange_Serialize[],
+	/**  Net change per file across `changes`, re-diffed across stores. */
+	squashed: SquashedTreeChange_Serialize[],
 };
 
 /**  A built-in session operation, mode or registered command, decoded and validated. */
@@ -1500,6 +1598,12 @@ export type Entry_Deserialize =
 	details?: Value | null,
 	admittedJobs?: string[],
 	deliveredJobs?: string[],
+} & EntryBase_Deserialize | 
+/**  Files restored on disk by the host (`Session::restore_files`); never enters context. */
+{
+	type: "file_restore",
+} & {
+	changes: FileChange_Deserialize[],
 } & EntryBase_Deserialize | RawEntry;
 
 /**
@@ -1791,22 +1895,35 @@ export type Entry_Serialize =
 	details?: Value,
 	admittedJobs?: string[],
 	deliveredJobs?: string[],
+} & EntryBase_Serialize | 
+/**  Files restored on disk by the host (`Session::restore_files`); never enters context. */
+{
+	type: "file_restore",
+} & {
+	changes: FileChange_Serialize[],
 } & EntryBase_Serialize | RawEntry;
 
 /**  Machine-readable category of an [`Error`]. */
 export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "scheme" | "no_model" | "model_not_found" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
+
+/**  Expected current disk state before restoring, for drift detection. */
+export type ExpectedDisk = 
+/**  File must exist with this exact SHA-256 hash. */
+{ type: "hash"; sha256: string } | 
+/**  File must currently be absent on disk (for example, reverting a deletion). */
+{ type: "absent" };
 
 /**  Whether a host tool is declared directly or discovered through `tool://`. */
 export type Exposure = "direct" | "deferred";
 
 export type FileAccess = "read" | "modify";
 
-/**  One file mutation in a tool result's `details.files` list. */
+/**  One file mutation in a tool result's `details.files` list or a `file_restore` entry. */
 export type FileChange = FileChange_Serialize | FileChange_Deserialize;
 
-/**  One file mutation in a tool result's `details.files` list. */
+/**  One file mutation in a tool result's `details.files` list or a `file_restore` entry. */
 export type FileChange_Deserialize = {
-	/**  The absolute target path (the same value as the accompanying ledger record's path). */
+	/**  The absolute target path (matching the accompanying ledger record's path when present). */
 	path: string,
 	/**  The canonical file identity; group changes by this. */
 	key: string,
@@ -1814,16 +1931,31 @@ export type FileChange_Deserialize = {
 	url?: string | null,
 	/**  The target did not exist before. */
 	created: boolean,
-	/**  Absent iff `created`. */
+	/**  The target existed before and no longer exists. */
+	deleted?: boolean,
+	/**  Absent when `created` or when prior bytes were not captured before an observed change. */
 	before?: SnapshotBlob_Deserialize | null,
-	after: SnapshotBlob_Deserialize,
-	/**  Absent when either side is binary or over `MAX_SNAPSHOT_BYTES`. */
+	/**  Absent iff `deleted`. */
+	after?: SnapshotBlob_Deserialize | null,
+	/**  Absent when either side is binary, over `MAX_SNAPSHOT_BYTES`, or uncaptured. */
 	diff?: LineDiff_Deserialize | null,
+	/**
+	 *  Unix epoch milliseconds taken under `lock_file` (or observation time for commands).
+	 *  Order across sessions, restarts and clock steps is approximate.
+	 */
+	writtenAt?: number,
+	/**
+	 *  Process-wide monotonic write order taken alongside `written_at`; breaks same-ms ties.
+	 *  It restarts with the process, so it orders only writes of one process.
+	 */
+	writeSeq?: number,
+	/**  How this change was recorded (`Tool` when omitted). */
+	source?: ChangeSource,
 };
 
-/**  One file mutation in a tool result's `details.files` list. */
+/**  One file mutation in a tool result's `details.files` list or a `file_restore` entry. */
 export type FileChange_Serialize = {
-	/**  The absolute target path (the same value as the accompanying ledger record's path). */
+	/**  The absolute target path (matching the accompanying ledger record's path when present). */
 	path: string,
 	/**  The canonical file identity; group changes by this. */
 	key: string,
@@ -1831,11 +1963,26 @@ export type FileChange_Serialize = {
 	url?: string,
 	/**  The target did not exist before. */
 	created: boolean,
-	/**  Absent iff `created`. */
+	/**  The target existed before and no longer exists. */
+	deleted?: boolean,
+	/**  Absent when `created` or when prior bytes were not captured before an observed change. */
 	before?: SnapshotBlob_Serialize,
-	after: SnapshotBlob_Serialize,
-	/**  Absent when either side is binary or over `MAX_SNAPSHOT_BYTES`. */
+	/**  Absent iff `deleted`. */
+	after?: SnapshotBlob_Serialize,
+	/**  Absent when either side is binary, over `MAX_SNAPSHOT_BYTES`, or uncaptured. */
 	diff?: LineDiff_Serialize,
+	/**
+	 *  Unix epoch milliseconds taken under `lock_file` (or observation time for commands).
+	 *  Order across sessions, restarts and clock steps is approximate.
+	 */
+	writtenAt: number,
+	/**
+	 *  Process-wide monotonic write order taken alongside `written_at`; breaks same-ms ties.
+	 *  It restarts with the process, so it orders only writes of one process.
+	 */
+	writeSeq: number,
+	/**  How this change was recorded (`Tool` when omitted). */
+	source?: ChangeSource,
 };
 
 /**  A file access and the mutation it caused, if any. */
@@ -1843,13 +1990,15 @@ export type FileRecord = FileRecord_Serialize | FileRecord_Deserialize;
 
 /**  A file access and the mutation it caused, if any. */
 export type FileRecord_Deserialize = {
-	ledger: LedgerRecord,
+	/**  Absent for observed command mutations, which never advance the session's freshness ledger. */
+	ledger?: LedgerRecord | null,
 	change?: FileChange_Deserialize | null,
 };
 
 /**  A file access and the mutation it caused, if any. */
 export type FileRecord_Serialize = {
-	ledger: LedgerRecord,
+	/**  Absent for observed command mutations, which never advance the session's freshness ledger. */
+	ledger?: LedgerRecord,
 	change?: FileChange_Serialize,
 };
 
@@ -1897,6 +2046,24 @@ export type HostClassifyBashResult = HostClassifyBashResult_Serialize | HostClas
 export type HostClassifyBashResult_Deserialize = ShellUnit_Deserialize[];
 
 export type HostClassifyBashResult_Serialize = ShellUnit_Serialize[];
+
+export type HostCollectChangesArgs = HostCollectChangesArgs_Serialize | HostCollectChangesArgs_Deserialize;
+
+export type HostCollectChangesArgs_Deserialize = {
+	session: string,
+	scope: ChangeScope_Deserialize,
+};
+
+export type HostCollectChangesArgs_Serialize = {
+	session: string,
+	scope: ChangeScope_Serialize,
+};
+
+export type HostCollectChangesResult = HostCollectChangesResult_Serialize | HostCollectChangesResult_Deserialize;
+
+export type HostCollectChangesResult_Deserialize = CollectedChanges_Deserialize;
+
+export type HostCollectChangesResult_Serialize = CollectedChanges_Serialize;
 
 export type HostDecodeCommandArgs = {
 	name: string,
@@ -3483,6 +3650,98 @@ export type RequestSetup_Serialize = {
 	serviceTier: ServiceTier,
 };
 
+/**  A file whose disk state drifted from `expected` before restoring. */
+export type RestoreConflict = RestoreConflict_Serialize | RestoreConflict_Deserialize;
+
+/**  A file whose disk state drifted from `expected` before restoring. */
+export type RestoreConflict_Deserialize = {
+	path: string,
+	expected: ExpectedDisk,
+	/**  Current SHA-256 on disk, or `None` if the file does not exist. */
+	actualSha256?: string | null,
+};
+
+/**  A file whose disk state drifted from `expected` before restoring. */
+export type RestoreConflict_Serialize = {
+	path: string,
+	expected: ExpectedDisk,
+	/**  Current SHA-256 on disk, or `None` if the file does not exist. */
+	actualSha256?: string,
+};
+
+/**  The restore target whose mutation failed, and why. */
+export type RestoreError = {
+	/**  The requested path, also when the failing call was on a parent directory. */
+	path: string,
+	/**  The underlying I/O error. */
+	message: string,
+};
+
+/**  One file operation requested in [`RestoreRequest`]. */
+export type RestoreFile = {
+	/**  Absolute path of the file to restore (such as [`SquashedTreeChange::path`]). */
+	path: string,
+	target: RestoreTarget,
+	/**
+	 *  The disk state this operation was planned against; a mismatch is a conflict unless
+	 *  [`RestoreRequest::force`] is set.
+	 */
+	expected: ExpectedDisk,
+};
+
+/**  Request for [`Session::restore_files`]. */
+export type RestoreRequest = RestoreRequest_Serialize | RestoreRequest_Deserialize;
+
+/**  Request for [`Session::restore_files`]. */
+export type RestoreRequest_Deserialize = {
+	files: RestoreFile[],
+	/**  Overwrite or delete even if a file on disk drifted from `expected`. */
+	force?: boolean,
+};
+
+/**  Request for [`Session::restore_files`]. */
+export type RestoreRequest_Serialize = {
+	files: RestoreFile[],
+	/**  Overwrite or delete even if a file on disk drifted from `expected`. */
+	force: boolean,
+};
+
+/**  Outcome of [`Session::restore_files`]. */
+export type RestoreResult = RestoreResult_Serialize | RestoreResult_Deserialize;
+
+/**  Outcome of [`Session::restore_files`]. */
+export type RestoreResult_Deserialize = 
+/**  Every target holds its desired state; `changes` lists the files that had to change. */
+{ type: "applied"; changes: FileChange_Deserialize[] } | 
+/**  `force` was false and files drifted from `expected`; nothing was touched. */
+{ type: "conflicts"; conflicts: RestoreConflict_Deserialize[] } | 
+/**
+ *  The batch did not complete; at least one error is set. `changes` are the mutations
+ *  confirmed complete, journaled unless `journal_error` is set. The failing target itself
+ *  may be partially written.
+ */
+{ type: "failed"; changes: FileChange_Deserialize[]; applyError?: RestoreError | null; journalError?: string | null };
+
+/**  Outcome of [`Session::restore_files`]. */
+export type RestoreResult_Serialize = 
+/**  Every target holds its desired state; `changes` lists the files that had to change. */
+{ type: "applied"; changes: FileChange_Serialize[] } | 
+/**  `force` was false and files drifted from `expected`; nothing was touched. */
+{ type: "conflicts"; conflicts: RestoreConflict_Serialize[] } | 
+/**
+ *  The batch did not complete; at least one error is set. `changes` are the mutations
+ *  confirmed complete, journaled unless `journal_error` is set. The failing target itself
+ *  may be partially written.
+ */
+{ type: "failed"; changes: FileChange_Serialize[]; applyError?: RestoreError; journalError?: string };
+
+/**  Desired state on disk for one restored file. */
+export type RestoreTarget = 
+/**  Write the digest-verified bytes of `sha256` from `session_path`'s snapshot store. */
+{ type: "snapshot"; sessionPath: string; sha256: string } | 
+/**  Remove the file from disk (for example, reverting a file a turn created). */
+{ type: "delete" };
+
 /**  How a pending mode result review ended. */
 export type ResultResolution = 
 /**  `Session::accept_result`. */
@@ -3673,6 +3932,22 @@ export type SessionCancelSideArgs = {
 
 export type SessionCancelSideResult = boolean;
 
+export type SessionCollectChangesArgs = SessionCollectChangesArgs_Serialize | SessionCollectChangesArgs_Deserialize;
+
+export type SessionCollectChangesArgs_Deserialize = {
+	scope: ChangeScope_Deserialize,
+};
+
+export type SessionCollectChangesArgs_Serialize = {
+	scope: ChangeScope_Serialize,
+};
+
+export type SessionCollectChangesResult = SessionCollectChangesResult_Serialize | SessionCollectChangesResult_Deserialize;
+
+export type SessionCollectChangesResult_Deserialize = CollectedChanges_Deserialize;
+
+export type SessionCollectChangesResult_Serialize = CollectedChanges_Serialize;
+
 export type SessionCommandChunksArgs = {
 	callId: string,
 	offset: number,
@@ -3776,7 +4051,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "modeResult" | "modeResultResolved" | "treeUsage" | "side";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -3833,6 +4108,13 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 /**  The session's whole-tree spend changed: its own entries plus every descendant's. */
 { type: "treeUsage"; value: {
 	usage: Usage_Deserialize,
+} } | 
+/**
+ *  A persisted file change was appended in this session or a descendant. A re-query hint:
+ *  not fired on navigation or when work settles, and may over-report.
+ */
+{ type: "treeFilesChanged"; value: {
+	sessionId: string,
 } } | 
 /**  A side request started, streamed, restarted or ended. */
 { type: "side"; value: {
@@ -3895,6 +4177,13 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 /**  The session's whole-tree spend changed: its own entries plus every descendant's. */
 { type: "treeUsage"; value: {
 	usage: Usage_Serialize,
+} } | 
+/**
+ *  A persisted file change was appended in this session or a descendant. A re-query hint:
+ *  not fired on navigation or when work settles, and may over-report.
+ */
+{ type: "treeFilesChanged"; value: {
+	sessionId: string,
 } } | 
 /**  A side request started, streamed, restarted or ended. */
 { type: "side"; value: {
@@ -4157,6 +4446,22 @@ export type SessionRequest_Serialize = {
 	projectAccess: ProjectAccess | null,
 	sections: ([string, string | null])[],
 };
+
+export type SessionRestoreFilesArgs = SessionRestoreFilesArgs_Serialize | SessionRestoreFilesArgs_Deserialize;
+
+export type SessionRestoreFilesArgs_Deserialize = {
+	request: RestoreRequest_Deserialize,
+};
+
+export type SessionRestoreFilesArgs_Serialize = {
+	request: RestoreRequest_Serialize,
+};
+
+export type SessionRestoreFilesResult = SessionRestoreFilesResult_Serialize | SessionRestoreFilesResult_Deserialize;
+
+export type SessionRestoreFilesResult_Deserialize = RestoreResult_Deserialize;
+
+export type SessionRestoreFilesResult_Serialize = RestoreResult_Serialize;
 
 export type SessionReviseResultArgs = {
 	callId: string,
@@ -4908,14 +5213,16 @@ export type SquashedChange_Deserialize = {
 	url?: string | null,
 	/**  The first mutation created the file. */
 	created: boolean,
+	/**  The last mutation deleted the file. */
+	deleted?: boolean,
 	/**  The first mutation's `before`. */
 	before?: SnapshotBlob_Deserialize | null,
-	/**  The last mutation's `after`. */
-	after: SnapshotBlob_Deserialize,
+	/**  The last mutation's `after`; absent iff `deleted`. */
+	after?: SnapshotBlob_Deserialize | null,
 	mutations: number,
 	/**
 	 *  Some mutation's `before` is not the previous one's `after`: the file changed outside
-	 *  the file tools in between, so `before` to `after` is not only this agent's work.
+	 *  tracked tools in between, so `before` to `after` is not only this agent's work.
 	 */
 	discontinuous: boolean,
 	/**  The stored diff for one mutation; for several, filled only by `SnapshotStore::squash`. */
@@ -4931,21 +5238,75 @@ export type SquashedChange_Serialize = {
 	url?: string,
 	/**  The first mutation created the file. */
 	created: boolean,
+	/**  The last mutation deleted the file. */
+	deleted?: boolean,
 	/**  The first mutation's `before`. */
 	before?: SnapshotBlob_Serialize,
-	/**  The last mutation's `after`. */
-	after: SnapshotBlob_Serialize,
+	/**  The last mutation's `after`; absent iff `deleted`. */
+	after?: SnapshotBlob_Serialize,
 	mutations: number,
 	/**
 	 *  Some mutation's `before` is not the previous one's `after`: the file changed outside
-	 *  the file tools in between, so `before` to `after` is not only this agent's work.
+	 *  tracked tools in between, so `before` to `after` is not only this agent's work.
 	 */
 	discontinuous: boolean,
 	/**  The stored diff for one mutation; for several, filled only by `SnapshotStore::squash`. */
 	diff?: LineDiff_Serialize,
 };
 
+/**  Net change per file across a session tree, re-diffed across each session's snapshot store. */
+export type SquashedTreeChange = SquashedTreeChange_Serialize | SquashedTreeChange_Deserialize;
+
+/**  Net change per file across a session tree, re-diffed across each session's snapshot store. */
+export type SquashedTreeChange_Deserialize = {
+	path: string,
+	key: string,
+	url?: string | null,
+	created: boolean,
+	deleted?: boolean,
+	/**  First mutation's `before` blob and the session store that holds it. */
+	before?: StoredBlob_Deserialize | null,
+	/**  Last mutation's `after` blob and the session store that holds it; absent iff `deleted`. */
+	after?: StoredBlob_Deserialize | null,
+	mutations: number,
+	discontinuous: boolean,
+	diff?: LineDiff_Deserialize | null,
+};
+
+/**  Net change per file across a session tree, re-diffed across each session's snapshot store. */
+export type SquashedTreeChange_Serialize = {
+	path: string,
+	key: string,
+	url?: string,
+	created: boolean,
+	deleted?: boolean,
+	/**  First mutation's `before` blob and the session store that holds it. */
+	before?: StoredBlob_Serialize,
+	/**  Last mutation's `after` blob and the session store that holds it; absent iff `deleted`. */
+	after?: StoredBlob_Serialize,
+	mutations: number,
+	discontinuous: boolean,
+	diff?: LineDiff_Serialize,
+};
+
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
+
+/**  A snapshot blob together with the session file whose `SnapshotStore` holds it. */
+export type StoredBlob = StoredBlob_Serialize | StoredBlob_Deserialize;
+
+/**  A snapshot blob together with the session file whose `SnapshotStore` holds it. */
+export type StoredBlob_Deserialize = {
+	blob: SnapshotBlob_Deserialize,
+	/**  Pass to `Axo::read_snapshot(session_path, &blob.sha256)` to read the raw bytes. */
+	sessionPath: string,
+};
+
+/**  A snapshot blob together with the session file whose `SnapshotStore` holds it. */
+export type StoredBlob_Serialize = {
+	blob: SnapshotBlob_Serialize,
+	/**  Pass to `Axo::read_snapshot(session_path, &blob.sha256)` to read the raw bytes. */
+	sessionPath: string,
+};
 
 /**  Child-session budgets and defaults. User settings only. */
 export type SubagentSettings = SubagentSettings_Serialize | SubagentSettings_Deserialize;
@@ -5003,14 +5364,18 @@ export type SubmissionProvenance = SubmissionProvenance_Serialize | SubmissionPr
 /**  Who originated a non-user submission, independent of roster names. */
 export type SubmissionProvenance_Deserialize = 
 /**  An inter-agent routed submission (`send` or `mail`). */
-{ kind: "agent"; sessionId: string; route: SendKind; name?: string | null } | 
+{ kind: "agent"; sessionId: string; route: SendKind; name?: string | null; 
+/**  Tool call id in `session_id` that sent this message (`None` for host `Session::send`). */
+callId?: string | null } | 
 /**  A submission sent by an extension through `Session::invoke`. */
 { kind: "extension"; id: string };
 
 /**  Who originated a non-user submission, independent of roster names. */
 export type SubmissionProvenance_Serialize = 
 /**  An inter-agent routed submission (`send` or `mail`). */
-{ kind: "agent"; sessionId: string; route: SendKind; name?: string } | 
+{ kind: "agent"; sessionId: string; route: SendKind; name?: string; 
+/**  Tool call id in `session_id` that sent this message (`None` for host `Session::send`). */
+callId?: string } | 
 /**  A submission sent by an extension through `Session::invoke`. */
 { kind: "extension"; id: string };
 
@@ -6142,6 +6507,22 @@ export interface Session {
    * Cancels a running side request, reporting whether one had this id.
    */
   cancelSide(id: SessionCancelSideArgs["id"], signal?: AbortSignal): Promise<SessionCancelSideResult>;
+  /**
+   * Collects and squashes file changes across this session and its descendants for `scope`.
+   */
+  collectChanges(scope: SessionCollectChangesArgs_Deserialize["scope"], signal?: AbortSignal): Promise<SessionCollectChangesResult_Serialize>;
+  /**
+   * Restores files on disk from stored snapshots (or removes created files). A privileged
+   * host/UI action that the model cannot reach: it ignores the session write scope and
+   * requires the session to be live and idle (`Error::Busy` while a run or maintenance is
+   * active; `Error::MaintenanceAborted` after shutdown). Per-file locks, taken in canonical
+   * order, serialize axo's own writers only: an external process can still swap a path
+   * between the type check and the write. Drift is checked for the whole batch before
+   * anything is written; the first I/O failure stops the batch and keeps the applied prefix.
+   * Applied changes are snapshotted and journaled as a non-context `Entry::FileRestore`
+   * without advancing `FileLedger`. `Err` means nothing was touched.
+   */
+  restoreFiles(request: SessionRestoreFilesArgs_Deserialize["request"], signal?: AbortSignal): Promise<SessionRestoreFilesResult_Serialize>;
   // withheld: invoke — the dispatcher itself
 }
 
@@ -6149,6 +6530,7 @@ export interface Tools {
   // withheld: new — host-side construction and dispatch
   // withheld: invoke — host-side construction and dispatch
   // withheld: finish — host-side construction and dispatch
+  // withheld: recoverOnHardStop — host-side construction and dispatch
   /**
    * The working directory for tool paths and commands.
    */
@@ -6170,7 +6552,9 @@ export interface Tools {
    */
   writeFileBytes(path: ToolsWriteFileBytesArgs["path"], content: ToolsWriteFileBytesArgs["content"], signal?: AbortSignal): Promise<ToolsWriteFileBytesResult_Serialize>;
   /**
-   * Runs a supervised bash command in this invocation's context.
+   * Runs a supervised bash command in this invocation's context. The command runs as a
+   * settled operation, so its observed file records reach `finish` even if the caller is
+   * dropped; dropping the caller cancels a foreground command.
    */
   runBash(request: ToolsRunBashArgs_Deserialize["request"], signal?: AbortSignal): Promise<ToolsRunBashResult_Serialize>;
   /**
@@ -6298,6 +6682,12 @@ export interface Host {
    * `changes`. Takes no lock.
    */
   squashChanges(session: HostSquashChangesArgs_Deserialize["session"], changes: HostSquashChangesArgs_Deserialize["changes"], signal?: AbortSignal): Promise<HostSquashChangesResult_Serialize>;
+  /**
+   * Collects and squashes file changes across a session and its descendants for `scope`.
+   * Reads live in-memory journals when open and falls back to stored files without taking
+   * a session lock.
+   */
+  collectChanges(session: HostCollectChangesArgs_Deserialize["session"], scope: HostCollectChangesArgs_Deserialize["scope"], signal?: AbortSignal): Promise<HostCollectChangesResult_Serialize>;
   /**
    * Sessions started in `cwd`, most recently modified first.
    */

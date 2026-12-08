@@ -183,6 +183,8 @@ pub(crate) const SESSION_BLOCKS: &[&Block<Session>] = &[
     &crate::session::spawn::SESSION_SPAWN,
     &crate::session::coordination::SESSION_COORDINATION,
     &crate::session::side::SESSION_SIDE,
+    &crate::session::changes::SESSION_CHANGES,
+    &crate::session::restore::SESSION_RESTORE,
     &SESSION_INVOKE,
 ];
 

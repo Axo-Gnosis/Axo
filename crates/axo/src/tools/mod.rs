@@ -22,6 +22,7 @@ pub(crate) mod shell;
 pub(crate) mod snapshots;
 pub(crate) mod truncate;
 pub(crate) mod wait;
+pub(crate) mod watch;
 mod wire;
 pub(crate) mod write;
 pub(crate) mod writes;
@@ -35,7 +36,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
 use axo_macros::expose;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use regex::Regex;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
@@ -66,13 +66,17 @@ use write::WriteTool;
 pub use crate::jobs::command::CommandRequest;
 pub use bash::BashRequest;
 pub use changes::{
-    FileChange, LineDiff, Omitted, SnapshotBlob, SquashedChange, file_changes, squash,
+    ChangeSource, FileChange, LineDiff, Omitted, SnapshotBlob, SquashedChange, file_changes, squash,
 };
+pub(crate) use changes::{RediffJob, fold_changes, put_blob, rediff_jobs, transition_diff};
 pub use ledger::{
     FileAccess, FileLedger, FileRecord, LedgerRecord, file_details, file_records, file_records_in,
     lock_file,
 };
-pub(crate) use ledger::{file_key, ledger_records, message_file_records};
+pub(crate) use ledger::{
+    FileStat, file_change_key, file_key, ledger_records, lock_file_key, message_file_records,
+    next_write_stamp, record_process_write,
+};
 pub use shell::{ShellKind, ShellUnit, classify_bash};
 pub use snapshots::{MAX_SNAPSHOT_BYTES, SnapshotStore};
 pub use wire::{ArtifactSlot, ToolAccess};
@@ -235,21 +239,20 @@ impl SessionTools {
         schemes: Schemes,
         runner: CommandRunner,
         deferred: Arc<deferred::Deferred>,
-        snapshots: SnapshotStore,
     ) -> Self {
         Self {
             cwd,
             exec,
             notice_shown: AtomicBool::new(false),
-            ledger: FileLedger::default(),
+            ledger: runner.ledger.clone(),
             context,
             schemes,
             deferred,
             supervisor: runner.supervisor.clone(),
+            snapshots: runner.snapshots.clone(),
             runner,
             read_only_bash: AtomicBool::new(false),
             writes: Mutex::new(None),
-            snapshots,
         }
     }
 
@@ -267,11 +270,17 @@ impl SessionTools {
         url: Option<&str>,
         before: writes::Before,
         after: Vec<u8>,
+        stat: Option<FileStat>,
     ) -> FileRecord {
         let (before_blob, before) = match before {
             writes::Before::Identical(hash) => {
                 return FileRecord {
-                    ledger: self.ledger.record_hash(path, hash, FileAccess::Modify),
+                    ledger: Some(self.ledger.record_hash_with_stat(
+                        path,
+                        hash,
+                        FileAccess::Modify,
+                        stat,
+                    )),
                     change: None,
                 };
             }
@@ -281,35 +290,37 @@ impl SessionTools {
             }
         };
         let after_sha = FileLedger::hash(&after);
-        let ledger = self
-            .ledger
-            .record_hash(path, after_sha.clone(), FileAccess::Modify);
+        let ledger =
+            self.ledger
+                .record_hash_with_stat(path, after_sha.clone(), FileAccess::Modify, stat);
+        let (written_at, write_seq) = next_write_stamp();
+        let canonical = file_key(path);
+        record_process_write(canonical.clone(), write_seq, Some(after_sha.clone()));
         let after_blob = self.blob(after_sha, &after).await;
         let created = before_blob.is_none();
         let label = (!created).then(|| url.map_or_else(|| path.display().to_string(), Into::into));
         let diff = changes::line_diff(before, after, label).await;
         let change = FileChange {
             path: path.to_string_lossy().into_owned(),
-            key: URL_SAFE_NO_PAD.encode(file_key(path).as_os_str().as_encoded_bytes()),
+            key: file_change_key(&canonical),
             url: url.map(Into::into),
             created,
+            deleted: false,
             before: before_blob,
-            after: after_blob,
+            after: Some(after_blob),
             diff,
+            written_at,
+            write_seq,
+            source: ChangeSource::Tool,
         };
         FileRecord {
-            ledger,
+            ledger: Some(ledger),
             change: Some(change),
         }
     }
 
-    async fn blob(&self, sha256: String, bytes: &[u8]) -> SnapshotBlob {
-        SnapshotBlob {
-            omitted: self.snapshots.put(&sha256, bytes).await,
-            sha256,
-            bytes: bytes.len() as u64,
-            binary: changes::is_binary(bytes),
-        }
+    pub(crate) async fn blob(&self, sha256: String, bytes: &[u8]) -> SnapshotBlob {
+        put_blob(&self.snapshots, sha256, bytes).await
     }
 
     /// The bash access of the session's current scope (agent, mode and child ceiling).
@@ -453,14 +464,19 @@ pub(crate) fn shown<'a>(path: &'a Path, label: Option<&'a str>) -> &'a Path {
     label.map_or(path, Path::new)
 }
 
-fn walker(root: &Path) -> WalkBuilder {
+fn watch_walker(root: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(root);
     // Hidden files are included, but `.git` itself is never searched or listed.
     walk.hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".fdignore")
-        .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|entry| entry.file_name() != ".git");
+    walk
+}
+
+fn walker(root: &Path) -> WalkBuilder {
+    let mut walk = watch_walker(root);
+    walk.sort_by_file_name(|a, b| a.cmp(b));
     walk
 }
 

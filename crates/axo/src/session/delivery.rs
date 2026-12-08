@@ -308,6 +308,25 @@ impl SessionHooks {
         })
     }
 
+    /// Claims the idle session for a host operation, rejecting shutdown sessions (`MaintenanceAborted`)
+    /// and active runs/maintenance (`Busy`) atomically under the activity lock.
+    pub(super) fn claim_idle_live(&self) -> Result<(), Error> {
+        let mut outcome = Ok(());
+        self.activity.send_if_modified(|activity| {
+            if self.shutdown.load(Ordering::Acquire) {
+                outcome = Err(Error::MaintenanceAborted);
+                return false;
+            }
+            if activity.running || activity.maintenance.is_some() {
+                outcome = Err(Error::Busy);
+                return false;
+            }
+            activity.running = true;
+            true
+        });
+        outcome
+    }
+
     /// Ends the current ownership claim, chaining any ready delivery without going idle.
     pub(super) fn release_or_deliver(&self) {
         self.drive_delivery(true);
@@ -896,6 +915,15 @@ impl JobHost for SessionHooks {
         }));
         if let Some(parent) = self.parent_registry() {
             parent.child_tree_usage(&self.session_id, usage);
+        }
+    }
+
+    fn tree_files_changed(&self, session_id: &str) {
+        let _ = self.events.send(Arc::new(SessionEvent::TreeFilesChanged {
+            session_id: session_id.to_owned(),
+        }));
+        if let Some(parent) = self.parent_registry() {
+            parent.child_files_changed(session_id);
         }
     }
 

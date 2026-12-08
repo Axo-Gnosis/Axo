@@ -25,6 +25,8 @@ use crate::schemes::artifact::{Artifacts, LiveArtifact, command_log_tail, stream
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, PROGRAM_COMMAND_BYTES, floor_char_boundary, format_size,
 };
+use crate::tools::watch::CommandWatch;
+use crate::tools::{FileLedger, SnapshotStore};
 
 /// Inline output keeps the first `HEAD_*` and the last `TAIL_*`; together they are pi's
 /// 2000 lines / 50 KB budget.
@@ -429,6 +431,8 @@ pub(crate) struct CommandRunner {
     pub(crate) supervisor: Arc<ProcessSupervisor>,
     pub(crate) ci: bool,
     pub(crate) promote_after: Duration,
+    pub(crate) ledger: FileLedger,
+    pub(crate) snapshots: SnapshotStore,
 }
 
 impl CommandRunner {
@@ -483,6 +487,16 @@ impl CommandRunner {
             spec.env.insert("CI".into(), "true".into());
         }
         let cwd = spec.cwd.clone();
+        let watch = CommandWatch::before(
+            cwd.clone(),
+            spec.env.clone(),
+            self.ledger.clone(),
+            self.supervisor.clone(),
+            spec.sandbox
+                .as_ref()
+                .is_some_and(|sandbox| !sandbox.allows_writes_under(&cwd)),
+        )
+        .await;
         let started_at = axo_ai::now_ms();
         let process = match self.supervisor.spawn(spec).await {
             Ok(process) => process,
@@ -544,6 +558,8 @@ impl CommandRunner {
                 started_at,
                 nested,
                 live,
+                watch,
+                snapshots: self.snapshots.clone(),
             }
             .run(),
         );
@@ -638,7 +654,7 @@ impl CommandRunner {
             return Err(ToolError("Command terminated without an exit code".into()));
         };
         let text = end.text;
-        if end.aborted {
+        if end.aborted && !end.has_files {
             return Err(ToolError(text));
         }
         Ok(ToolOutput {
@@ -657,6 +673,8 @@ struct CommandEnd {
     is_error: bool,
     /// The call fails with a [`ToolError`] (aborted, or the shell could not be waited on).
     aborted: bool,
+    /// `details.files` lists observed changes, which an aborted call still reports.
+    has_files: bool,
     details: Option<Value>,
     raw: Option<CommandResult>,
 }
@@ -717,6 +735,8 @@ struct CommandTask {
     started_at: i64,
     nested: bool,
     live: LiveArtifact,
+    watch: CommandWatch,
+    snapshots: SnapshotStore,
 }
 
 impl CommandTask {
@@ -735,6 +755,8 @@ impl CommandTask {
             started_at,
             nested,
             live,
+            watch,
+            snapshots,
         } = self;
         let container = process.container();
         let (mut chunks, readers) = process.capture_output();
@@ -928,9 +950,13 @@ impl CommandTask {
             job: retained.then(|| id.to_string()),
             duration_ms: ended_at - started_at,
         });
+        let files = watch.after(&snapshots).await;
+        let has_files = !files.is_empty();
+        if has_files {
+            details["files"] = json!(files);
+        }
         if promoted {
-            jobs.command_done(id, text, is_error, exit, Vec::new())
-                .await;
+            jobs.command_done(id, text, is_error, exit, files).await;
         } else {
             if retained {
                 // `proc://bg_N` shows the result while the helpers run; never journaled.
@@ -942,6 +968,7 @@ impl CommandTask {
                     text,
                     is_error,
                     aborted,
+                    has_files,
                     details: Some(details),
                     raw,
                 });

@@ -33,6 +33,9 @@ pub enum SubmissionProvenance {
         route: SendKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Tool call id in `session_id` that sent this message (`None` for host `Session::send`).
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "callId")]
+        call_id: Option<String>,
     },
     /// A submission sent by an extension through `Session::invoke`.
     Extension { id: String },

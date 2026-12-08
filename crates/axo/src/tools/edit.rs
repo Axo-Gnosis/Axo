@@ -466,9 +466,10 @@ pub(super) mod tests {
                     supervisor: ProcessSupervisor::new(Supervision::default()),
                     ci: false,
                     promote_after: Duration::from_secs(60),
+                    ledger: FileLedger::default(),
+                    snapshots: crate::tools::SnapshotStore::new(dir.path().join("snapshots")),
                 },
                 Arc::new(crate::tools::deferred::Deferred::default()),
-                crate::tools::SnapshotStore::new(dir.path().join("snapshots")),
             ));
             Self {
                 tools: crate::tools::builtin(
