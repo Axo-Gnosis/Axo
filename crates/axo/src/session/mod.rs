@@ -40,7 +40,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 pub use self::changes::{
-    AttributedChange, ChangeScope, CollectedChanges, SquashedTreeChange, StoredBlob,
+    AttributedChange, ChangeAnchor, ChangeOutcome, ChangeScope, CollectedChanges,
+    SquashedTreeChange, StoredBlob,
 };
 use self::children::{ChildState, SessionTable};
 use self::delivery::ActivityState;

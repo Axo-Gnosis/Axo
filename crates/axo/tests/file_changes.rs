@@ -4,11 +4,13 @@ use std::process::Command;
 
 use axo::tools::FileLedger;
 use axo::{
-    ChangeScope, ChangeSource, Entry, EntryId, Error, ExpectedDisk, NavigateOptions, RestoreFile,
-    RestoreRequest, RestoreResult, RestoreTarget, SessionEvent,
+    ChangeAnchor, ChangeOutcome, ChangeScope, ChangeSource, CommandExit, Entry, EntryId, Error,
+    ExpectedDisk, NavigateOptions, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget,
+    SessionEvent,
 };
-use axo_ai::ScriptedTurn;
+use axo_agent::AgentMessage;
 use axo_ai::testing::{reply_text, reply_tool_calls};
+use axo_ai::{Message, ScriptedTurn};
 use common::{bash_options, entry, options, request, within};
 use serde_json::json;
 
@@ -23,7 +25,12 @@ fn names(collected: &axo::CollectedChanges) -> Vec<&str> {
     let mut names: Vec<&str> = collected
         .squashed
         .iter()
-        .map(|file| file.path.rsplit('/').next().unwrap())
+        .map(|file| {
+            std::path::Path::new(&file.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap()
+        })
         .collect();
     names.sort_unstable();
     names
@@ -39,6 +46,58 @@ fn run_ids(session: &axo::Session) -> Vec<String> {
                 .flatten()
         })
         .collect()
+}
+
+/// The id of the assistant message in `session` that made tool call `call_id`.
+async fn call_entry(session: &axo::Session, call_id: &str) -> EntryId {
+    session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .find_map(|seq| match &seq.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::Assistant(reply)),
+                ..
+            } if reply.tool_calls().any(|call| call.id == call_id) => {
+                seq.entry.id().map(|id| EntryId(id.to_owned()))
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The anchor of a change caused by root call `call_id` of `session`.
+async fn call_anchor(session: &axo::Session, call_id: &str) -> Option<ChangeAnchor> {
+    Some(ChangeAnchor {
+        entry_id: call_entry(session, call_id).await,
+        call_id: Some(call_id.into()),
+    })
+}
+
+/// The single change of `collected` to a file named `file`.
+fn change<'a>(collected: &'a axo::CollectedChanges, file: &str) -> &'a axo::AttributedChange {
+    let [found] = collected
+        .changes
+        .iter()
+        .filter(|item| {
+            std::path::Path::new(&item.change.path).file_name() == Some(std::ffi::OsStr::new(file))
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    found
+}
+
+/// The id of the last `run_end` in `session`'s journal.
+fn last_run_end(session: &axo::Session) -> EntryId {
+    common::journal(session)
+        .iter()
+        .rev()
+        .find_map(|line| {
+            (line["type"] == "run_end").then(|| EntryId(line["id"].as_str().unwrap().into()))
+        })
+        .unwrap()
 }
 
 #[tokio::test]
@@ -457,6 +516,58 @@ async fn tree_collect_squashes_across_parent_child_run_segments_and_emits_tick()
     assert_eq!(extra.job_path, ["agent_1"]);
     assert!(extra.run_id.is_some());
 
+    // Anchors trace each change to the root call its cause chain started from; a later
+    // `send` re-anchors the same child's later work, and host-driven work has none.
+    let all = parent.collect_changes(ChangeScope::Session).await.unwrap();
+    let shared: Vec<_> = all
+        .changes
+        .iter()
+        .filter(|item| item.change.path.ends_with("shared.txt"))
+        .map(|item| item.anchor.clone())
+        .collect();
+    assert_eq!(
+        shared,
+        [
+            call_anchor(&parent, "p1_edit").await,
+            call_anchor(&parent, "p1_spawn").await
+        ]
+    );
+    assert_eq!(
+        change(&all, "b.txt").anchor,
+        call_anchor(&parent, "p2_edit").await
+    );
+    assert_eq!(
+        change(&all, "extra.txt").anchor,
+        call_anchor(&parent, "p2_send").await
+    );
+    assert_eq!(change(&all, "host_only.txt").anchor, None);
+    assert!(all.changes.iter().all(|item| item.outcome
+        == Some(ChangeOutcome {
+            is_error: false,
+            exit: None
+        })));
+    // Grouping one Session result by anchor and squashing each group equals the Run scopes.
+    for (prefix, run) in [("p1_", run1), ("p2_", run2)] {
+        let group: Vec<_> = all
+            .changes
+            .iter()
+            .filter(|item| {
+                item.anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.call_id.as_deref())
+                    .is_some_and(|call| call.starts_with(prefix))
+            })
+            .cloned()
+            .collect();
+        let scoped = parent
+            .collect_changes(ChangeScope::Run {
+                run_id: run.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(host.axo.squash_tree_changes(&group).await, scoped.squashed);
+    }
+
     // Whole session: shared.txt, b.txt, extra.txt, and host_only.txt, and works on closed Axo too.
     let path = parent.path().to_path_buf();
     parent.shutdown().await;
@@ -543,6 +654,14 @@ async fn grandchild_of_excluded_child_segment_stays_out_of_run() {
     assert_eq!(r2.changes[0].job_path, ["agent_1", "agent_1"]);
     let all = parent.collect_changes(ChangeScope::Session).await.unwrap();
     assert_eq!(names(&all), ["c1.txt", "g.txt"]);
+    assert_eq!(
+        change(&all, "c1.txt").anchor,
+        call_anchor(&parent, "p1_spawn").await
+    );
+    assert_eq!(
+        change(&all, "g.txt").anchor,
+        call_anchor(&parent, "p2_send").await
+    );
     parent.shutdown().await;
 }
 
@@ -558,7 +677,8 @@ async fn codemode_nested_spawns_and_send_follow_their_runs() {
                 "cm1",
                 "codemode",
                 json!({
-                    "code": "await tools.spawn({ task: 'write', model: 'test/child' }); await tools.spawn({ task: 'write', model: 'test/child' }); await tools.wait({}); return 'ok';"
+                    // Wait for both children, so neither result wakes the parent after run 1.
+                    "code": "await tools.spawn({ task: 'write', model: 'test/child' }); await tools.spawn({ task: 'write', model: 'test/child' }); while ((await tools.wait({})).running?.length) {} return 'ok';"
                 }),
             )])),
             ScriptedTurn::Reply(reply_text("run 1 done")),
@@ -615,6 +735,15 @@ async fn codemode_nested_spawns_and_send_follow_their_runs() {
     };
     assert_eq!(names(&run(&runs[0]).await.unwrap()), ["a.txt", "b.txt"]);
     assert_eq!(names(&run(&runs[1]).await.unwrap()), ["c.txt"]);
+    // Nested spawns and sends anchor to the top-level script call, never its nested ids.
+    let all = parent.collect_changes(ChangeScope::Session).await.unwrap();
+    let cm1 = call_anchor(&parent, "cm1").await;
+    assert_eq!(change(&all, "a.txt").anchor, cm1);
+    assert_eq!(change(&all, "b.txt").anchor, cm1);
+    assert_eq!(
+        change(&all, "c.txt").anchor,
+        call_anchor(&parent, "cm2").await
+    );
     parent.shutdown().await;
 }
 
@@ -711,6 +840,33 @@ async fn restore_files_reverts_detects_conflicts_preserves_guard_and_blocks_whil
     // Whole-session net squash now cancels to empty because edits + restores net to zero.
     let net = session.collect_changes(ChangeScope::Session).await.unwrap();
     assert!(net.squashed.is_empty());
+    // A restore has no producing call: it is anchored at its own entry, with no outcome.
+    let restore_id = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .find_map(|seq| {
+            matches!(seq.entry, Entry::FileRestore { .. })
+                .then(|| EntryId(seq.entry.id().unwrap().to_owned()))
+        })
+        .unwrap();
+    let restored: Vec<_> = net
+        .changes
+        .iter()
+        .filter(|item| item.change.source == ChangeSource::Restore)
+        .collect();
+    assert_eq!(restored.len(), 2);
+    for item in restored {
+        assert_eq!(item.outcome, None);
+        assert_eq!(
+            item.anchor,
+            Some(ChangeAnchor {
+                entry_id: restore_id.clone(),
+                call_id: None
+            })
+        );
+    }
 
     // Blind `write` on keep.txt must fail because FileLedger still expects "edited\n", not "orig\n".
     within(session.prompt("try blind write")).await.unwrap();
@@ -873,6 +1029,209 @@ async fn aborted_foreground_bash_preserves_observed_file_changes() {
     assert!(collected.squashed[0].path.ends_with("aborted.txt"));
     assert!(collected.squashed[0].created);
     assert_eq!(collected.changes[0].change.source, ChangeSource::Observed);
+    assert_eq!(
+        collected.changes[0].outcome,
+        Some(ChangeOutcome {
+            is_error: true,
+            exit: Some(CommandExit::Aborted)
+        })
+    );
+    assert_eq!(
+        collected.changes[0].anchor,
+        call_anchor(&session, "b_abort").await
+    );
+}
+
+#[tokio::test]
+async fn outcome_reports_a_failing_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "b_fail",
+                "bash",
+                json!({ "command": "printf 'x\\n' > failed.txt; exit 3" }),
+            )])),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+    let session = host
+        .axo
+        .create_session(bash_options(dir.path()))
+        .await
+        .unwrap();
+    within(session.prompt("fail")).await.unwrap();
+
+    let collected = session.collect_changes(ChangeScope::Session).await.unwrap();
+    assert_eq!(
+        change(&collected, "failed.txt").outcome,
+        Some(ChangeOutcome {
+            is_error: true,
+            exit: Some(CommandExit::Exited { code: 3 })
+        })
+    );
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_script_work_in_a_child_keeps_its_starting_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = tempfile::tempdir().unwrap();
+    let go = gate.path().join("go");
+    let spare = || ScriptedTurn::Reply(reply_text("noted"));
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"child"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "p1_spawn",
+                "spawn",
+                json!({ "task": "start", "model": "test/child" }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[("p1_wait", "wait", json!({}))])),
+            ScriptedTurn::Reply(reply_text("run 1 done")),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "p2_send",
+                "send",
+                json!({ "to": "agent_1", "message": "ack" }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[("p2_wait", "wait", json!({}))])),
+            ScriptedTurn::Reply(reply_text("run 2 done")),
+            spare(),
+            spare(),
+            spare(),
+        ],
+    )
+    .await;
+    // The child's script outlives its run: it writes only after the parent's second run
+    // has messaged the child, so its edit is journaled in that later submission.
+    let code = format!(
+        "await tools.bash({{ command: \"while [ ! -e '{}' ]; do sleep 0.05; done\" }}); await tools.write({{ path: 'late.txt', content: 'late\\n' }}); return 'ok';",
+        go.display()
+    );
+    host.api.lane(
+        "child",
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "cm1",
+                "codemode",
+                json!({ "code": code, "async": true }),
+            )])),
+            ScriptedTurn::Reply(reply_text("started")),
+            ScriptedTurn::Reply(reply_text("ack")),
+            spare(),
+            spare(),
+        ],
+    );
+    let parent = host
+        .axo
+        .create_session(bash_options(dir.path()))
+        .await
+        .unwrap();
+    within(parent.prompt("run 1")).await.unwrap();
+    within(parent.prompt("run 2")).await.unwrap();
+    std::fs::write(&go, "").unwrap();
+    let all = within(async {
+        loop {
+            let all = parent.collect_changes(ChangeScope::Session).await.unwrap();
+            if names(&all).contains(&"late.txt") {
+                break all;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let p1_spawn = call_anchor(&parent, "p1_spawn").await;
+    assert_eq!(change(&all, "late.txt").anchor, p1_spawn);
+    let runs = run_ids(&parent);
+    let run = |at: usize| {
+        parent.collect_changes(ChangeScope::Run {
+            run_id: runs[at].clone(),
+        })
+    };
+    let run1 = run(0).await.unwrap();
+    assert_eq!(change(&run1, "late.txt").anchor, p1_spawn);
+    assert!(!names(&run(1).await.unwrap()).contains(&"late.txt"));
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_command_files_follow_the_starting_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = tempfile::tempdir().unwrap();
+    let go = gate.path().join("go");
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_text("run 0 done")),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "b1",
+                "bash",
+                json!({
+                    "command": format!(
+                        "while [ ! -e '{}' ]; do sleep 0.05; done; printf 'late\\n' > late.txt",
+                        go.display()
+                    ),
+                    "async": true
+                }),
+            )])),
+            ScriptedTurn::Reply(reply_text("run 1 done")),
+            // Spare replies for the wake-ups the command's result delivery may cause.
+            ScriptedTurn::Reply(reply_text("noted")),
+            ScriptedTurn::Reply(reply_text("noted")),
+        ],
+    )
+    .await;
+    let session = host
+        .axo
+        .create_session(bash_options(dir.path()))
+        .await
+        .unwrap();
+    within(session.prompt("run 0")).await.unwrap();
+    let run0_end = last_run_end(&session);
+    within(session.prompt("run 1")).await.unwrap();
+    let run1_end = last_run_end(&session);
+
+    // Move off the branch that started the command, then let it finish: its end is
+    // journaled after `run1_end` and on the other branch.
+    session
+        .navigate(Some(run0_end.clone()), NavigateOptions::default())
+        .await
+        .unwrap();
+    std::fs::write(&go, "").unwrap();
+    entry(
+        &session,
+        |e| matches!(e, Entry::JobEnd { job_id, .. } if job_id == "bg_1"),
+    )
+    .await;
+
+    let turn = session
+        .collect_changes(ChangeScope::Range {
+            from: Some(run0_end),
+            to: Some(run1_end),
+        })
+        .await
+        .unwrap();
+    assert_eq!(names(&turn), ["late.txt"]);
+    let late = change(&turn, "late.txt");
+    assert_eq!(late.call_id.as_deref(), Some("b1"));
+    assert_eq!(late.anchor, call_anchor(&session, "b1").await);
+    assert_eq!(
+        late.outcome,
+        Some(ChangeOutcome {
+            is_error: false,
+            exit: Some(CommandExit::Exited { code: 0 })
+        })
+    );
+
+    // The current branch never started the command, so it owns none of its files.
+    let here = session.collect_changes(ChangeScope::Session).await.unwrap();
+    assert!(here.changes.is_empty(), "{here:?}");
+    session.shutdown().await;
 }
 
 #[tokio::test]

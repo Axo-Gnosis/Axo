@@ -11,12 +11,13 @@ use axo_ai::Message;
 use axo_macros::expose;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tracing::warn;
 
 use super::{Session, SessionHooks, journal};
 use crate::coordination::SubmissionProvenance;
 use crate::error::Error;
-use crate::jobs::JOB_RESULT;
+use crate::jobs::{CommandExit, JOB_RESULT};
 use crate::session::children::SessionTable;
 use crate::store::{Entry, EntryId, SeqEntry, SessionStore, SpawnLink, project};
 use crate::tools::{
@@ -49,7 +50,7 @@ pub enum ChangeScope {
 }
 
 /// One file mutation with where in the session tree it happened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AttributedChange {
     pub change: FileChange,
@@ -66,6 +67,37 @@ pub struct AttributedChange {
     /// The tool call id in `session_id` that produced this mutation (`None` for `FileRestore` and custom messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// The root-session entry and call this change belongs to. `None` for descendant work
+    /// no root call caused (host prompts and host spawns, under `ChangeScope::Session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ChangeAnchor>,
+    /// How the producing call ended; `None` for `FileRestore` and custom messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ChangeOutcome>,
+}
+
+/// Where in the queried root session a change is attributed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeAnchor {
+    /// A root-session entry: the assistant message that made `call_id`, or, when `call_id`
+    /// is `None`, the root entry that recorded the change.
+    pub entry_id: EntryId,
+    /// The top-level root-session tool call the change traces back to through spawn and
+    /// `send` causes; `None` for a root change no tool call produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+}
+
+/// How the call that produced a change ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeOutcome {
+    /// The producing tool result, nested call or `JobEnd` was an error.
+    pub is_error: bool,
+    /// How the command ended, when a command produced the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<CommandExit>,
 }
 
 /// A snapshot blob together with the session file whose `SnapshotStore` holds it.
@@ -101,7 +133,7 @@ pub struct SquashedTreeChange {
 }
 
 /// Result of collecting file changes across a session tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectedChanges {
     /// All attributed changes in write order.
@@ -223,6 +255,10 @@ struct ChildRefInfo {
 /// A cause: a tool call in a session, `(session_id, call_id)`.
 type Cause = (String, String);
 
+/// A descendant segment's selection: `None` while excluded, else the anchor its work
+/// carries (`None` for work the host drove).
+type Selection = Option<Option<ChangeAnchor>>;
+
 /// Projected positions from one delivered submission to the next.
 struct Segment {
     cause: Option<Cause>,
@@ -232,7 +268,6 @@ struct Segment {
     calls: Vec<SeedCall>,
 }
 
-#[derive(Clone)]
 struct SeedCall {
     id: String,
     covers_nested: bool,
@@ -245,10 +280,12 @@ struct SessionIndex {
     owner_session_ids: HashSet<String>,
     /// Assistant tool call id -> the run it was made in.
     call_run: HashMap<String, Option<String>>,
+    /// Assistant tool call id -> raw index of the message that made it.
+    call_entry: HashMap<String, usize>,
     /// Root call ids of scripts, whose rolled-up results repeat their nested calls' records.
     script_calls: HashSet<String>,
-    /// Non-script background job id (`bg_N`) -> originating `call_id` (may be nested `"{root}/{n}"`).
-    command_jobs: HashMap<String, String>,
+    /// Command job id (`bg_N`) -> raw index of its `JobEnd` carrying files, on any branch.
+    job_ends: HashMap<String, usize>,
     children: Vec<ChildRefInfo>,
     segments: Vec<Segment>,
 }
@@ -291,15 +328,23 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
     // parent's `ChildStart`, and only the first submission inherits the spawn cause.
     let mut submissions: HashMap<&str, Option<&SubmissionProvenance>> = HashMap::new();
     let mut first_submission = None;
-    for seq in entries {
-        if let Entry::Submission {
-            submission_id,
-            provenance,
-            ..
-        } = &seq.entry
-        {
-            first_submission.get_or_insert(submission_id.as_str());
-            submissions.insert(submission_id, provenance.as_ref());
+    // A command's end is parented wherever the journal was when it finished, so it is
+    // looked up on any branch.
+    let mut job_ends = HashMap::new();
+    for (at, seq) in entries.iter().enumerate() {
+        match &seq.entry {
+            Entry::Submission {
+                submission_id,
+                provenance,
+                ..
+            } => {
+                first_submission.get_or_insert(submission_id.as_str());
+                submissions.insert(submission_id, provenance.as_ref());
+            }
+            Entry::JobEnd { job_id, files, .. } if !files.is_empty() => {
+                job_ends.insert(root_call_id(job_id).to_owned(), at);
+            }
+            _ => {}
         }
     }
     let spawn_cause = session.spawn.as_ref().and_then(|link| {
@@ -319,8 +364,8 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
 
     let mut owner_session_ids = HashSet::from([session.session_id.clone()]);
     let mut call_run = HashMap::new();
+    let mut call_entry = HashMap::new();
     let mut script_calls = HashSet::new();
-    let mut command_jobs = HashMap::new();
     let mut children = Vec::new();
     // The prefix before the first delivered submission has no cause.
     let mut segments = vec![Segment {
@@ -352,20 +397,16 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
                 if let AgentMessage::Llm(Message::Assistant(assistant)) = message {
                     for call in assistant.tool_calls() {
                         call_run.insert(call.id.clone(), current_run.map(str::to_owned));
+                        call_entry.insert(call.id.clone(), idx);
                     }
                 }
             }
             Entry::JobStart {
-                job_id,
                 call_id,
-                script,
+                script: true,
                 ..
             } => {
-                if *script {
-                    script_calls.insert(call_id.clone());
-                } else {
-                    command_jobs.insert(job_id.clone(), call_id.clone());
-                }
+                script_calls.insert(call_id.clone());
             }
             Entry::NestedToolCall { root_call_id, .. } => {
                 script_calls.insert(root_call_id.clone());
@@ -400,43 +441,49 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
         projected_path,
         owner_session_ids,
         call_run,
+        call_entry,
         script_calls,
-        command_jobs,
+        job_ends,
         children,
         segments,
     }
 }
 
-/// Causes that select descendant work: assistant calls cover their nested ids, spawn and job
-/// rows only their exact id.
+/// Causes that select descendant work, each with the root anchor its chain started from
+/// (`None` for a chain the host started): assistant calls cover their nested ids, spawn and
+/// job rows only their exact id.
 #[derive(Default)]
 struct ActiveCauses {
-    exact: HashSet<Cause>,
-    covering: HashSet<Cause>,
+    exact: HashMap<Cause, Option<ChangeAnchor>>,
+    covering: HashMap<Cause, Option<ChangeAnchor>>,
 }
 
 impl ActiveCauses {
-    /// Adds `calls` made by a session known by `owners`; true if anything was new.
-    fn add(&mut self, owners: &HashSet<String>, calls: &[SeedCall]) -> bool {
-        let mut grew = false;
+    /// Records `call`, made by a session known by `owners`; the first anchor recorded wins.
+    fn add(&mut self, owners: &HashSet<String>, call: &SeedCall, anchor: &Option<ChangeAnchor>) {
+        let map = if call.covers_nested {
+            &mut self.covering
+        } else {
+            &mut self.exact
+        };
         for owner in owners {
-            for call in calls {
-                let set = if call.covers_nested {
-                    &mut self.covering
-                } else {
-                    &mut self.exact
-                };
-                grew |= set.insert((owner.clone(), call.id.clone()));
-            }
+            map.entry((owner.clone(), call.id.clone()))
+                .or_insert_with(|| anchor.clone());
         }
-        grew
     }
 
-    fn contains(&self, (session, call): &Cause) -> bool {
-        self.exact.contains(&(session.clone(), call.clone()))
-            || self
-                .covering
-                .contains(&(session.clone(), root_call_id(call).to_owned()))
+    /// The anchor of an active cause; `None` when the cause is not active.
+    fn anchor(&self, (session, call): &Cause) -> Option<&Option<ChangeAnchor>> {
+        self.exact
+            .get(&(session.clone(), call.clone()))
+            .or_else(|| {
+                self.covering
+                    .get(&(session.clone(), root_call_id(call).to_owned()))
+            })
+    }
+
+    fn contains(&self, cause: &Cause) -> bool {
+        self.anchor(cause).is_some()
     }
 }
 
@@ -480,6 +527,16 @@ pub(crate) async fn collect_changes(
     };
     let root = index_session(root_loaded, leaf);
     let root_entries = root.session.entries.entries();
+    // A root change's anchor: the assistant message of its top-level call, else its own entry.
+    let root_anchor = |idx: usize, call: Option<&str>| -> Option<ChangeAnchor> {
+        let call = call.map(root_call_id);
+        let made_at = call.and_then(|call| root.call_entry.get(call).copied());
+        let entry_id = root_entries[made_at.unwrap_or(idx)].entry.id()?;
+        Some(ChangeAnchor {
+            entry_id: EntryId(entry_id.to_owned()),
+            call_id: made_at.and(call).map(str::to_owned),
+        })
+    };
 
     // The root's selected positions, as raw entry indices.
     let root_selected: HashSet<usize> = match &scope {
@@ -504,42 +561,48 @@ pub(crate) async fn collect_changes(
     let whole_session = matches!(scope, ChangeScope::Session);
 
     let mut active = ActiveCauses::default();
-    let root_seeds: Vec<SeedCall> = root
+    for &idx in root
         .projected_path
         .iter()
         .filter(|idx| root_selected.contains(idx))
-        .flat_map(|&idx| seed_calls(&root_entries[idx].entry))
-        .collect();
-    active.add(&root.owner_session_ids, &root_seeds);
-    let root_owned = owned_calls(&root_seeds);
+    {
+        for seed in seed_calls(&root_entries[idx].entry) {
+            active.add(
+                &root.owner_session_ids,
+                &seed,
+                &root_anchor(idx, Some(&seed.id)),
+            );
+        }
+    }
 
     let descendants = load_descendants(store, sessions, &root).await;
 
     // Fixed point over descendant segments: a segment is included when its cause is active,
     // or (whole-session scope only) when it has no cause and its session hangs off included
     // work of a non-fork-inherited parent.
-    let mut included: Vec<Vec<bool>> = descendants
+    let mut selections: Vec<Vec<Selection>> = descendants
         .iter()
-        .map(|desc| vec![false; desc.index.segments.len()])
+        .map(|desc| vec![None; desc.index.segments.len()])
         .collect();
     loop {
         let mut grew = false;
         for (at, desc) in descendants.iter().enumerate() {
             for (seg_at, segment) in desc.index.segments.iter().enumerate() {
-                if included[at][seg_at] {
+                if selections[at][seg_at].is_some() {
                     continue;
                 }
-                let include = match &segment.cause {
-                    Some(cause) => active.contains(cause),
-                    None => {
-                        whole_session
-                            && !desc.index.session.inherited_from_fork
-                            && attached(desc, &descendants, &included, &active)
-                    }
+                let selection: Selection = match &segment.cause {
+                    Some(cause) => active.anchor(cause).cloned(),
+                    None => (whole_session
+                        && !desc.index.session.inherited_from_fork
+                        && attached(desc, &descendants, &selections, &active))
+                    .then_some(None),
                 };
-                if include {
-                    included[at][seg_at] = true;
-                    active.add(&desc.index.owner_session_ids, &segment.calls);
+                if let Some(anchor) = selection {
+                    for call in &segment.calls {
+                        active.add(&desc.index.owner_session_ids, call, &anchor);
+                    }
+                    selections[at][seg_at] = Some(anchor);
                     grew = true;
                 }
             }
@@ -552,34 +615,27 @@ pub(crate) async fn collect_changes(
     let mut changes = Vec::new();
     extract_session_changes(
         &root,
-        &root_selected,
-        &root_owned,
+        &|idx| root_selected.contains(&idx),
         matches!(scope, ChangeScope::Range { .. }),
+        &root_anchor,
         &mut changes,
     );
-    for (desc, included) in descendants.iter().zip(&included) {
-        let mut selected = HashSet::new();
-        let mut calls = Vec::new();
-        for (segment, _) in desc
-            .index
-            .segments
-            .iter()
-            .zip(included)
-            .filter(|(_, on)| **on)
-        {
-            selected.extend(
-                desc.index.projected_path[segment.positions.clone()]
-                    .iter()
-                    .copied(),
-            );
-            calls.extend(segment.calls.iter().cloned());
+    for (desc, selections) in descendants.iter().zip(&selections) {
+        // Raw index -> the anchor of the included segment holding it.
+        let mut homes: HashMap<usize, &Option<ChangeAnchor>> = HashMap::new();
+        for (segment, selection) in desc.index.segments.iter().zip(selections) {
+            if let Some(anchor) = selection {
+                for &idx in &desc.index.projected_path[segment.positions.clone()] {
+                    homes.insert(idx, anchor);
+                }
+            }
         }
-        if !selected.is_empty() {
+        if !homes.is_empty() {
             extract_session_changes(
                 &desc.index,
-                &selected,
-                &owned_calls(&calls),
+                &|idx| homes.contains_key(&idx),
                 false,
+                &|idx, _| homes.get(&idx).and_then(|anchor| (*anchor).clone()),
                 &mut changes,
             );
         }
@@ -596,7 +652,7 @@ pub(crate) async fn collect_changes(
 fn attached(
     desc: &Descendant,
     descendants: &[Descendant],
-    included: &[Vec<bool>],
+    selections: &[Vec<Selection>],
     active: &ActiveCauses,
 ) -> bool {
     if let Some(cause) = &desc.spawn_call {
@@ -609,19 +665,12 @@ fn attached(
     parent_index
         .segments
         .iter()
-        .zip(&included[parent])
-        .any(|(segment, on)| {
-            *on && parent_index.projected_path[segment.positions.clone()]
-                .contains(&desc.child_start)
+        .zip(&selections[parent])
+        .any(|(segment, selection)| {
+            selection.is_some()
+                && parent_index.projected_path[segment.positions.clone()]
+                    .contains(&desc.child_start)
         })
-}
-
-/// Normalized root ids of `calls`, for output ownership.
-fn owned_calls(calls: &[SeedCall]) -> HashSet<String> {
-    calls
-        .iter()
-        .map(|call| root_call_id(&call.id).to_owned())
-        .collect()
 }
 
 /// Loads every session referenced by a `ChildStart` on a loaded session's projected path,
@@ -725,25 +774,39 @@ fn run_entry_indices(
     Some(set)
 }
 
-/// Extracts single-source file changes strictly along `indexed.projected_path`:
-/// - non-script, non-`wait` `ToolResult`s and non-`wait` `NestedToolCall`s, by owning call
-///   (or by position when `by_position`)
-/// - `JobEnd.files` for non-script `JobStart`s whose root call id is in `owned_calls`
-/// - non-`job_result` custom messages and `FileRestore` entries inside `selected`
+/// The command exit a result's `details.exit` records, if any.
+fn exit_in(details: Option<&Value>) -> Option<CommandExit> {
+    serde_json::from_value(details?.get("exit")?.clone()).ok()
+}
+
+/// Extracts single-source file changes along `indexed.projected_path`, each anchored by
+/// `anchor(home, call)`. A call's output is taken when `selected` holds its home: the entry
+/// that made the call (or the output's own position when `by_position`), so output journaled
+/// later, such as a background script's nested calls, follows the work that made the call:
+/// - non-script, non-`wait` `ToolResult`s and non-`wait` `NestedToolCall`s
+/// - the `JobEnd.files` of each non-script `JobStart` on the path, read from the raw journal
+///   so an end on another branch or after the leaf still counts
+/// - non-`job_result` custom messages and `FileRestore` entries at selected positions
 fn extract_session_changes(
     indexed: &SessionIndex,
-    selected: &HashSet<usize>,
-    owned_calls: &HashSet<String>,
+    selected: &dyn Fn(usize) -> bool,
     by_position: bool,
+    anchor: &dyn Fn(usize, Option<&str>) -> Option<ChangeAnchor>,
     out: &mut Vec<AttributedChange>,
 ) {
     let session = &indexed.session;
     let entries = session.entries.entries();
-    let included = |idx: usize, call: &str| {
+    // Where a call's output is selected and anchored: the entry that made the call, or the
+    // output's own position for a positional range.
+    let home = |idx: usize, call: &str| {
         if by_position {
-            selected.contains(&idx)
+            idx
         } else {
-            owned_calls.contains(root_call_id(call))
+            indexed
+                .call_entry
+                .get(root_call_id(call))
+                .copied()
+                .unwrap_or(idx)
         }
     };
     let mut current_run: Option<&str> = None;
@@ -757,7 +820,16 @@ fn extract_session_changes(
                 .flatten()
                 .or_else(|| rolling.clone())
         };
-        let mut push = |changes: Vec<FileChange>, run_id: Option<String>, call_id: Option<&str>| {
+        let mut push = |changes: Vec<FileChange>,
+                        run_id: Option<String>,
+                        call_id: Option<&str>,
+                        at: usize,
+                        outcome: &dyn Fn() -> Option<ChangeOutcome>| {
+            if changes.is_empty() {
+                return;
+            }
+            let anchor = anchor(at, call_id);
+            let outcome = outcome();
             out.extend(changes.into_iter().map(|change| AttributedChange {
                 change,
                 session_id: session.session_id.clone(),
@@ -765,6 +837,8 @@ fn extract_session_changes(
                 job_path: session.job_path.clone(),
                 run_id: run_id.clone(),
                 call_id: call_id.map(str::to_owned),
+                anchor: anchor.clone(),
+                outcome: outcome.clone(),
             }));
         };
         let changes_in = |records: Vec<crate::tools::FileRecord>| -> Vec<FileChange> {
@@ -783,53 +857,102 @@ fn extract_session_changes(
                 ..
             } => {
                 let call = result.tool_call_id.as_str();
+                let at = home(idx, call);
                 if result.tool_name != "wait"
                     && !indexed.script_calls.contains(call)
-                    && included(idx, call)
+                    && selected(at)
                 {
-                    push(changes_in(file_records(result)), call_run(call), Some(call));
+                    push(
+                        changes_in(file_records(result)),
+                        call_run(call),
+                        Some(call),
+                        at,
+                        &|| {
+                            Some(ChangeOutcome {
+                                is_error: result.is_error,
+                                exit: exit_in(result.details.as_ref()),
+                            })
+                        },
+                    );
                 }
             }
             Entry::Message {
                 message: AgentMessage::Custom(custom),
                 ..
-            } if custom.custom_type != JOB_RESULT && selected.contains(&idx) => {
+            } if custom.custom_type != JOB_RESULT && selected(idx) => {
                 push(
                     changes_in(file_records_in(custom.details.as_ref())),
                     rolling,
                     None,
+                    idx,
+                    &|| None,
                 );
             }
             Entry::CustomMessage {
                 custom_type,
                 details,
                 ..
-            } if custom_type != JOB_RESULT && selected.contains(&idx) => {
-                push(changes_in(file_records_in(details.as_ref())), rolling, None);
+            } if custom_type != JOB_RESULT && selected(idx) => {
+                push(
+                    changes_in(file_records_in(details.as_ref())),
+                    rolling,
+                    None,
+                    idx,
+                    &|| None,
+                );
             }
             Entry::NestedToolCall {
                 root_call_id: root,
                 call_id,
                 name,
                 details,
+                is_error,
                 ..
-            } if name != "wait" && included(idx, root) => {
+            } if name != "wait" && selected(home(idx, root)) => {
                 push(
                     changes_in(file_records_in(details.as_ref())),
                     call_run(root),
                     Some(call_id),
+                    home(idx, root),
+                    &|| {
+                        Some(ChangeOutcome {
+                            is_error: *is_error,
+                            exit: exit_in(details.as_ref()),
+                        })
+                    },
                 );
             }
-            Entry::JobEnd { job_id, files, .. } if !files.is_empty() => {
-                let row = job_id.split('/').next().unwrap_or(job_id.as_str());
-                if let Some(call) = indexed.command_jobs.get(row)
-                    && owned_calls.contains(root_call_id(call))
+            // A promoted command's files, from its end wherever that was journaled.
+            Entry::JobStart {
+                job_id,
+                call_id,
+                script: false,
+                ..
+            } if selected(home(idx, call_id)) => {
+                if let Some(&end) = indexed.job_ends.get(job_id)
+                    && let Entry::JobEnd {
+                        files,
+                        is_error,
+                        exit,
+                        ..
+                    } = &entries[end].entry
                 {
-                    push(changes_in(files.clone()), call_run(call), Some(call));
+                    push(
+                        changes_in(files.clone()),
+                        call_run(call_id),
+                        Some(call_id),
+                        home(idx, call_id),
+                        &|| {
+                            Some(ChangeOutcome {
+                                is_error: *is_error,
+                                exit: exit.clone(),
+                            })
+                        },
+                    );
                 }
             }
-            Entry::FileRestore { changes, .. } if selected.contains(&idx) => {
-                push(changes.clone(), rolling, None);
+            Entry::FileRestore { changes, .. } if selected(idx) => {
+                push(changes.clone(), rolling, None, idx, &|| None);
             }
             _ => {}
         }
@@ -838,7 +961,7 @@ fn extract_session_changes(
 
 /// Net change per file over `changes` (already in write order), with each end read from the
 /// store of the session that recorded it.
-async fn squash_tree_changes(changes: &[AttributedChange]) -> Vec<SquashedTreeChange> {
+pub(crate) async fn squash_tree_changes(changes: &[AttributedChange]) -> Vec<SquashedTreeChange> {
     let folded = fold_changes(changes, |item| &item.change);
     let stored = |blob: &Option<SnapshotBlob>, item: &AttributedChange| {
         blob.clone().map(|blob| StoredBlob {

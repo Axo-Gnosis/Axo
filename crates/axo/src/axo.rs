@@ -29,8 +29,8 @@ use crate::ext::{Caller, HOST, InvokeError, MODELS};
 use crate::schemes::{Scheme, SchemeContext, Schemes};
 use crate::session::children::SessionTable;
 use crate::session::{
-    ChangeScope, CollectedChanges, Inherited, Layers, RecoveryPolicy, Session, SessionOptions,
-    SessionSetup, session_schemes,
+    AttributedChange, ChangeScope, CollectedChanges, Inherited, Layers, RecoveryPolicy, Session,
+    SessionOptions, SessionSetup, SquashedTreeChange, session_schemes,
 };
 use crate::store::{
     Header, Projection, SeqEntry, SessionInfo, SessionStore, SessionWriter, project,
@@ -407,6 +407,17 @@ impl Axo {
             scope,
         )
         .await
+    }
+
+    /// Net change per file over `changes`, re-diffed across each change's session store.
+    /// `changes` must be in write order: any subset of a `CollectedChanges.changes`, kept in
+    /// the order it was returned. Takes no lock.
+    #[ext]
+    pub async fn squash_tree_changes(
+        &self,
+        changes: &[AttributedChange],
+    ) -> Vec<SquashedTreeChange> {
+        crate::session::changes::squash_tree_changes(changes).await
     }
 
     /// Sessions started in `cwd`, most recently modified first.

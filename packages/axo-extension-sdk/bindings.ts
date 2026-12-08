@@ -412,6 +412,13 @@ export type AttributedChange_Deserialize = {
 	runId?: string | null,
 	/**  The tool call id in `session_id` that produced this mutation (`None` for `FileRestore` and custom messages). */
 	callId?: string | null,
+	/**
+	 *  The root-session entry and call this change belongs to. `None` for descendant work
+	 *  no root call caused (host prompts and host spawns, under `ChangeScope::Session`).
+	 */
+	anchor?: ChangeAnchor_Deserialize | null,
+	/**  How the producing call ended; `None` for `FileRestore` and custom messages. */
+	outcome?: ChangeOutcome_Deserialize | null,
 };
 
 /**  One file mutation with where in the session tree it happened. */
@@ -429,6 +436,13 @@ export type AttributedChange_Serialize = {
 	runId?: string,
 	/**  The tool call id in `session_id` that produced this mutation (`None` for `FileRestore` and custom messages). */
 	callId?: string,
+	/**
+	 *  The root-session entry and call this change belongs to. `None` for descendant work
+	 *  no root call caused (host prompts and host spawns, under `ChangeScope::Session`).
+	 */
+	anchor?: ChangeAnchor_Serialize,
+	/**  How the producing call ended; `None` for `FileRestore` and custom messages. */
+	outcome?: ChangeOutcome_Serialize,
 };
 
 /**  Raw bytes represented as a base64 string on the wire. */
@@ -581,6 +595,37 @@ export type Catalog_Serialize = {
 	diagnostics: Diagnostic_Serialize[],
 };
 
+/**  Where in the queried root session a change is attributed. */
+export type ChangeAnchor = ChangeAnchor_Serialize | ChangeAnchor_Deserialize;
+
+/**  Where in the queried root session a change is attributed. */
+export type ChangeAnchor_Deserialize = {
+	/**
+	 *  A root-session entry: the assistant message that made `call_id`, or, when `call_id`
+	 *  is `None`, the root entry that recorded the change.
+	 */
+	entryId: EntryId,
+	/**
+	 *  The top-level root-session tool call the change traces back to through spawn and
+	 *  `send` causes; `None` for a root change no tool call produced.
+	 */
+	callId?: string | null,
+};
+
+/**  Where in the queried root session a change is attributed. */
+export type ChangeAnchor_Serialize = {
+	/**
+	 *  A root-session entry: the assistant message that made `call_id`, or, when `call_id`
+	 *  is `None`, the root entry that recorded the change.
+	 */
+	entryId: EntryId,
+	/**
+	 *  The top-level root-session tool call the change traces back to through spawn and
+	 *  `send` causes; `None` for a root change no tool call produced.
+	 */
+	callId?: string,
+};
+
 /**
  *  Why a setup change was journaled. Absent means an explicit choice through the API or a
  *  command.
@@ -602,6 +647,25 @@ export type ChangeCause =
 { type: "navigation" } | 
 /**  A model tool call (`enter_mode`, an accepted `yield`). Only on `ModeChange`. */
 { type: "tool"; callId: string };
+
+/**  How the call that produced a change ended. */
+export type ChangeOutcome = ChangeOutcome_Serialize | ChangeOutcome_Deserialize;
+
+/**  How the call that produced a change ended. */
+export type ChangeOutcome_Deserialize = {
+	/**  The producing tool result, nested call or `JobEnd` was an error. */
+	isError: boolean,
+	/**  How the command ended, when a command produced the change. */
+	exit?: CommandExit | null,
+};
+
+/**  How the call that produced a change ended. */
+export type ChangeOutcome_Serialize = {
+	/**  The producing tool result, nested call or `JobEnd` was an error. */
+	isError: boolean,
+	/**  How the command ended, when a command produced the change. */
+	exit?: CommandExit,
+};
 
 /**  Which part of a session tree to collect file changes from. */
 export type ChangeScope = ChangeScope_Serialize | ChangeScope_Deserialize;
@@ -2340,6 +2404,22 @@ export type HostSquashResult = HostSquashResult_Serialize | HostSquashResult_Des
 export type HostSquashResult_Deserialize = SquashedChange_Deserialize[];
 
 export type HostSquashResult_Serialize = SquashedChange_Serialize[];
+
+export type HostSquashTreeChangesArgs = HostSquashTreeChangesArgs_Serialize | HostSquashTreeChangesArgs_Deserialize;
+
+export type HostSquashTreeChangesArgs_Deserialize = {
+	changes: AttributedChange_Deserialize[],
+};
+
+export type HostSquashTreeChangesArgs_Serialize = {
+	changes: AttributedChange_Serialize[],
+};
+
+export type HostSquashTreeChangesResult = HostSquashTreeChangesResult_Serialize | HostSquashTreeChangesResult_Deserialize;
+
+export type HostSquashTreeChangesResult_Deserialize = SquashedTreeChange_Deserialize[];
+
+export type HostSquashTreeChangesResult_Serialize = SquashedTreeChange_Serialize[];
 
 export type HostSubstituteArgsArgs = {
 	template: string,
@@ -6688,6 +6768,12 @@ export interface Host {
    * a session lock.
    */
   collectChanges(session: HostCollectChangesArgs_Deserialize["session"], scope: HostCollectChangesArgs_Deserialize["scope"], signal?: AbortSignal): Promise<HostCollectChangesResult_Serialize>;
+  /**
+   * Net change per file over `changes`, re-diffed across each change's session store.
+   * `changes` must be in write order: any subset of a `CollectedChanges.changes`, kept in
+   * the order it was returned. Takes no lock.
+   */
+  squashTreeChanges(changes: HostSquashTreeChangesArgs_Deserialize["changes"], signal?: AbortSignal): Promise<HostSquashTreeChangesResult_Serialize>;
   /**
    * Sessions started in `cwd`, most recently modified first.
    */

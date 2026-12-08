@@ -62,16 +62,16 @@ pub use models::CompletionRequest;
 pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_scheme_name};
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
-    AcceptResultOptions, Activity, Attach, AttributedChange, ChangeScope, ChildHandle,
-    CollectedChanges, ContextFilesInspection, ContextUsage, ExpectedDisk, Fork, HostDelivery,
-    HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind, NavigateOptions,
-    PendingNestedCall, PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput,
-    RecoveryPolicy, Registrations, RequestSetup, RestoreConflict, RestoreError, RestoreFile,
-    RestoreRequest, RestoreResult, RestoreTarget, ResultResolution, Session, SessionEvent,
-    SessionEventKind, SessionOptions, SessionToolInfo, SetupSnapshot, ShakeMode, SideRequest,
-    SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
-    SpawnTeam, SquashedTreeChange, StoredBlob, TeamHandle, TeamMemberRequest, TeamRequest,
-    ToolPolicy, ToolScope,
+    AcceptResultOptions, Activity, Attach, AttributedChange, ChangeAnchor, ChangeOutcome,
+    ChangeScope, ChildHandle, CollectedChanges, ContextFilesInspection, ContextUsage, ExpectedDisk,
+    Fork, HostDelivery, HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind,
+    NavigateOptions, PendingNestedCall, PendingResult, PromptInspection, PromptRequest,
+    PromptResult, QueuedInput, RecoveryPolicy, Registrations, RequestSetup, RestoreConflict,
+    RestoreError, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget, ResultResolution,
+    Session, SessionEvent, SessionEventKind, SessionOptions, SessionToolInfo, SetupSnapshot,
+    ShakeMode, SideRequest, SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook,
+    SpawnOrigin, SpawnRequest, SpawnTeam, SquashedTreeChange, StoredBlob, TeamHandle,
+    TeamMemberRequest, TeamRequest, ToolPolicy, ToolScope,
 };
 pub use store::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,

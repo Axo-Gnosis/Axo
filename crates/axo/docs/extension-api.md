@@ -173,6 +173,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | spawnParent | id | The parent session id of a known child, live or parked, without reviving it. None for a root session or an unknown id; an unknown id first waits for reopened sessions to finish registering their children. |
 | squashChanges | session, changes | SnapshotStore::squash over a session file's blobs: the net change per file across changes. Takes no lock. |
 | collectChanges | session, scope | Collects and squashes file changes across a session and its descendants for scope. Reads live in-memory journals when open and falls back to stored files without taking a session lock. |
+| squashTreeChanges | changes | Net change per file over changes, re-diffed across each change's session store. changes must be in write order: any subset of a CollectedChanges.changes, kept in the order it was returned. Takes no lock. |
 | listSessions | cwd | Sessions started in cwd, most recently modified first. |
 | readSession | path, after?, limit? | Reads a saved session after a sequence number (default 256 entries, clamped to 1..=1024). |
 | readSnapshot | session, sha256 | Reads a verified snapshot blob as base64. |
