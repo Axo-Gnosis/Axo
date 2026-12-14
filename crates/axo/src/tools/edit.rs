@@ -12,9 +12,14 @@ use unicode_normalization::UnicodeNormalization;
 use crate::tools::files::{detect_line_ending, normalize_to_lf, restore_line_endings, split_bom};
 use crate::tools::{FileWrite, SessionTools, ToolAccess};
 
-const GUIDELINES: &[Cow<'static, str>] = &[Cow::Borrowed(
-    "When changing several places in one file, use one edit call with several entries in edits[].",
-)];
+const GUIDELINES: &[Cow<'static, str>] = &[
+    Cow::Borrowed(
+        "When changing several places in one file, use one edit call with several entries in edits[].",
+    ),
+    Cow::Borrowed(
+        "When changing several files, send their edit calls together in one message instead of one file per turn.",
+    ),
+];
 
 #[derive(Deserialize)]
 struct EditArgs {

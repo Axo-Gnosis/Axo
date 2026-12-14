@@ -30,7 +30,7 @@ const UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 
 const GUIDELINES: &[Cow<'static, str>] = &[
     Cow::Borrowed(
-        "Prefer codemode when a step takes several tool calls whose raw results you don't need to read one by one: loops over files or items, independent calls run together with Promise.all, or large results you filter, count or summarize before printing. One script costs one turn and returns only what you print or return.",
+        "Prefer codemode when a step takes several tool calls whose raw results you don't need to read one by one: loops over files or items, edits across several files, independent calls run together with Promise.all, or large results you filter, count or summarize before printing. One script costs one turn and returns only what you print or return.",
     ),
     Cow::Borrowed(
         "Call tools directly for a single call, or when each result decides your next step.",
