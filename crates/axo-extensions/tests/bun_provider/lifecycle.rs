@@ -28,7 +28,8 @@ pub async fn run(bun: &Path, mode: Supervision) {
     group_budget(bun, mode.clone()).await;
     load_failures_and_watchdog(bun, mode.clone()).await;
     removal_and_shutdown(bun, mode.clone()).await;
-    wire_hooks(bun, mode).await;
+    wire_hooks(bun, mode.clone()).await;
+    own_stream(bun, mode).await;
 }
 
 /// Kill point 1, before `rewrite` answers: one named nonretryable failure, no HTTP, the
@@ -358,6 +359,7 @@ fn register_native(host: &Host, provider: &str) -> Model {
         .register(
             "host",
             Provider {
+                stream: None,
                 id: provider.into(),
                 models: vec![model.clone()],
                 env: Vec::new(),
@@ -455,6 +457,25 @@ fn cgroup_dir(pid: i32) -> PathBuf {
         .find_map(|line| line.strip_prefix("0::"))
         .expect("cgroup v2 entry");
     Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'))
+}
+
+/// A provider declaring `stream` answers its provider-encoded model with its own events.
+async fn own_stream(bun: &Path, mode: Supervision) {
+    const STREAM: &str = "lab-stream";
+    let host = Host::new(bun, mode).await;
+    host.install(STREAM, STREAM);
+    host.extensions
+        .configure(&[enabled(STREAM, None)])
+        .await
+        .unwrap();
+    let events = stream(&host, STREAM).await;
+    let Some(AssistantEvent::Done { message, .. }) = events.last() else {
+        panic!("not a completed reply: {events:?}");
+    };
+    assert_eq!(events.len(), 5);
+    assert_eq!(message.text(), "1 for m");
+    assert_eq!((message.usage.input, message.usage.output), (2, 1));
+    host.close().await;
 }
 
 /// A provider declaring `transport` and `listModels`: its runtime list replaces the manifest

@@ -248,7 +248,8 @@ fn last_non_additive_tool_change(systems: &[&SystemMessage]) -> Option<usize> {
 }
 
 /// How a transport can express tool changes after the first request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
 pub enum TranscriptToolSupport {
     /// Only the top-level tool list exists; it always holds the current tools.
     None,

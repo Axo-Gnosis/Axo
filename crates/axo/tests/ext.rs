@@ -349,8 +349,10 @@ async fn models_complete_rejects_a_stream_without_a_terminal_message() {
     })
     .await;
     assert_eq!(error.code(), InvokeErrorCode::Native(ErrorCode::Completion));
-    assert!(error.to_string().contains("ended without a final message"));
-    assert!(matches!(error, InvokeError::Failed { details: None, .. }));
+    assert_eq!(
+        error.to_string(),
+        "Completion failed: Provider stream ended without a terminal event"
+    );
 }
 
 #[tokio::test]
@@ -424,6 +426,8 @@ async fn models_exposes_credential_sources_not_credentials() {
 
     let dir = tempfile::tempdir().unwrap();
     let host = common::host(dir.path(), vec![]).await;
+    // The scripted registration is keyless; this is about the configured provider.
+    host.models.unregister("test");
     std::fs::write(
         dir.path().join("auth.json"),
         r#"{"loaded/test":{"type":"api_key","key":"private-test-key"}}"#,
@@ -833,6 +837,7 @@ async fn session_options_models_isolates_scoped_providers_and_supports_scoped_lo
         .replace(vec![(
             "@scope/folder-a/ext".into(),
             axo_ai::Provider {
+                stream: None,
                 id: "folder-a".into(),
                 models: vec![axo_ai::Model {
                     id: "local-1".into(),

@@ -95,6 +95,7 @@ fn bindings() -> String {
         "PolicyOverride",
         "SpawnReply",
         "SchemeResolution",
+        "AssistantEvent",
     ] {
         writeln!(
             output,

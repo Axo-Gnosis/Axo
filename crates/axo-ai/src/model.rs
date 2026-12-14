@@ -21,14 +21,21 @@ pub enum ApiKind {
     OpenAiResponses,
     #[serde(rename = "google-generative-ai")]
     GoogleGenerativeAi,
+    /// Encoded and decoded by the provider's own `ProviderStream`; axo has no wire for it.
+    #[serde(rename = "provider-encoded")]
+    ProviderEncoded,
 }
 
 pub(crate) fn tier_wire(api: ApiKind, tier: ServiceTier) -> Option<&'static str> {
-    use ApiKind::{AnthropicMessages, GoogleGenerativeAi, OpenAiCompletions, OpenAiResponses};
+    use ApiKind::{
+        AnthropicMessages, GoogleGenerativeAi, OpenAiCompletions, OpenAiResponses, ProviderEncoded,
+    };
     use ServiceTier::{Fast, Flex, Standard, Ultrafast};
 
     match (api, tier) {
-        (_, Standard) | (AnthropicMessages, Flex | Ultrafast) | (GoogleGenerativeAi, _) => None,
+        (_, Standard)
+        | (AnthropicMessages, Flex | Ultrafast)
+        | (GoogleGenerativeAi | ProviderEncoded, _) => None,
         (AnthropicMessages, Fast) => Some("fast"),
         (OpenAiCompletions | OpenAiResponses, Flex) => Some("flex"),
         (OpenAiCompletions | OpenAiResponses, Fast) => Some("priority"),
@@ -100,14 +107,79 @@ pub struct Model {
     pub max_tokens: u64,
     #[serde(default)]
     pub compat: Compat,
+    /// Prompt-cache lifetimes; unset derives them from `api` (see `Model::cache_lifetimes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<ModelPromptCache>,
+    /// How a provider-encoded model takes tool-list changes. Rejected on every other
+    /// `api`, whose support follows from `compat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_changes: Option<TranscriptToolSupport>,
+    /// Place among similar matches in model lists: lower sorts first, unset is 0. One scale
+    /// across all providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    /// Short note model lists show next to the model, such as "preset".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Prompt-cache lifetimes in seconds per retention tier; an unset tier is unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPromptCache {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long: Option<u64>,
+    /// The route honours `SimpleStreamOptions::warm`: a request that refreshes the cached
+    /// prefix and generates nothing. Valid only where such a request exists: on an
+    /// `anthropic-messages` model and on a `provider-encoded` one, whose provider stream
+    /// implements it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm: bool,
 }
 
 impl Model {
+    /// The model's prompt-cache lifetimes: `prompt_cache` when set, else Anthropic's (5
+    /// minutes, 1 hour, warmable) for Anthropic Messages rows and unknown for the rest.
+    pub fn cache_lifetimes(&self) -> ModelPromptCache {
+        match (self.prompt_cache, self.api) {
+            (Some(cache), _) => cache,
+            (None, ApiKind::AnthropicMessages) => ModelPromptCache {
+                short: Some(300),
+                long: Some(3600),
+                warm: true,
+            },
+            (None, _) => ModelPromptCache::default(),
+        }
+    }
+
+    /// What is wrong with `prompt_cache`: a zero lifetime, or `warm` on a wire format
+    /// with no warm request, where each warm would be a full generation.
+    pub(crate) fn check_prompt_cache(&self) -> Result<(), &'static str> {
+        let Some(cache) = self.prompt_cache else {
+            return Ok(());
+        };
+        if cache.short == Some(0) || cache.long == Some(0) {
+            return Err("promptCache lifetimes must be positive");
+        }
+        if cache.warm
+            && !matches!(
+                self.api,
+                ApiKind::AnthropicMessages | ApiKind::ProviderEncoded
+            )
+        {
+            return Err("promptCache.warm needs an anthropic-messages or provider-encoded model");
+        }
+        Ok(())
+    }
+
     /// How this model takes tool-list changes after the first request without losing its cached prefix.
     pub fn tool_support(&self) -> TranscriptToolSupport {
         let on = |flag: Option<bool>| flag.unwrap_or(false);
         let compat = &self.compat;
         match self.api {
+            ApiKind::ProviderEncoded => self.tool_changes.unwrap_or(TranscriptToolSupport::None),
             ApiKind::AnthropicMessages
                 if on(compat.supports_mid_convo_system_messages)
                     && on(compat.supports_mid_convo_tool_changes) =>
@@ -134,9 +206,11 @@ impl Model {
     }
 
     /// `tier` when this model can be sent it, else `Standard`. Anthropic Messages has one
-    /// speed switch, so only `Fast` is sendable there.
+    /// speed switch, so only `Fast` is sendable there; a provider-encoded model takes
+    /// every tier it lists.
     pub fn effective_tier(&self, tier: ServiceTier) -> ServiceTier {
-        if tier_wire(self.api, tier).is_some() && self.service_tiers.contains_key(&tier) {
+        let sendable = self.api == ApiKind::ProviderEncoded || tier_wire(self.api, tier).is_some();
+        if sendable && self.service_tiers.contains_key(&tier) {
             tier
         } else {
             ServiceTier::Standard
@@ -202,6 +276,15 @@ pub struct Compat {
     pub requires_tool_result_name: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_assistant_after_tool_result: Option<bool>,
+    /// Send `""` instead of `null` as the content of an assistant message without text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_non_null_assistant_content: Option<bool>,
+    /// Send `tools: []` when the history has tool calls or results but no tool is offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_tools_with_tool_history: Option<bool>,
+    /// Whether to send `prompt_cache_key`; unset sends it to OpenAI's own API only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key_mode: Option<PromptCacheKeyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_thinking_as_text: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +388,14 @@ pub enum ThinkingTokenBudgetField {
 #[serde(rename_all = "lowercase")]
 pub enum CacheControlFormat {
     Anthropic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptCacheKeyMode {
+    Auto,
+    Enabled,
+    Disabled,
 }
 
 /// A `chat_template_kwargs`/`chat_template_args` value: a literal, or a variable the

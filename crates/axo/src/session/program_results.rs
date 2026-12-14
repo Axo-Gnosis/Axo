@@ -37,11 +37,11 @@ pub(super) async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Ses
     .unwrap();
     let api = Arc::new(ScriptedApi::new(vec![]));
     api.lane("child", turns);
+    axo_ai::testing::serve_scripted(&models, api);
     let host = Axo::builder(
         Arc::new(models),
         Arc::new(JsonlStore::new(dir.path().join("sessions"))),
     )
-    .streamer(api)
     .build();
     let cwd = dir.path().join("work");
     std::fs::create_dir(&cwd).unwrap();

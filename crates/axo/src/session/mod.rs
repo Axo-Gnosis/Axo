@@ -106,7 +106,7 @@ pub struct SessionOptions {
     /// A model selector (`provider/model`, `@role`, or thinking and tier suffixes alone);
     /// falls back to the session's last model, then the root agent's `model`, then `defaultModel`.
     pub model: Option<String>,
-    /// Overrides the host's model registry (and default streamer) for this session, its forks,
+    /// Overrides the host's model registry for this session, its forks,
     /// and its spawned children. `None` uses `Axo::models()`.
     pub models: Option<Arc<Models>>,
     /// The root agent by name. `None` keeps the session's recorded agent (none for a new

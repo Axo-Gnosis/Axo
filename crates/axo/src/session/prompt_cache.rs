@@ -1,8 +1,10 @@
 //! Prompt-cache state, policy and warming.
 //!
-//! A paused session re-sends its last Anthropic request's
-//! prefix with `max_tokens: 0` every 270 s, so its 5-minute cache survives tool calls,
-//! waits and short idles; a warm is journaled as `cache_warm` usage and is never a turn.
+//! A paused session re-sends its last request as a warm (on Anthropic Messages, the same
+//! prefix with `max_tokens: 0`) shortly before the model's short cache lifetime runs out
+//! (every 270 s for 5 minutes), so the cache survives tool calls, waits and short idles; a
+//! warm is journaled as `cache_warm` usage and is never a turn. Lifetimes and whether a
+//! route can be warmed come from `Model::cache_lifetimes`.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
@@ -19,8 +21,8 @@ use tracing::warn;
 use super::SessionHooks;
 use crate::config::{CacheTtl, CacheWarming};
 
-/// A warm lands before the 5-minute TTL runs out, with room for the request itself.
-const INTERVAL: Duration = Duration::from_secs(270);
+/// Room a warm leaves before the lifetime runs out, for the request itself.
+const WARM_MARGIN: Duration = Duration::from_secs(10);
 /// How long after its request a cache is kept warm during a run's pauses.
 const IN_RUN_CAP: Duration = Duration::from_secs(60 * 60);
 /// How long after its request an idle root session's cache is kept warm.
@@ -33,9 +35,17 @@ const MIN_SAVING: f64 = 12_500.0;
 const SUBSCRIPTION_RATIOS: (f64, f64) = (1.25, 0.1);
 const FIRST_PARTY: &str = "https://api.anthropic.com";
 
-/// The TTL of 5-minute cache breakpoints, and of 1-hour ones.
-const SHORT_TTL: Duration = Duration::from_secs(300);
-const LONG_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long after a request or warm the next warm is due for a cache living `lifetime`:
+/// nine tenths of it, and at least `WARM_MARGIN` before the end (270 s for 5 minutes).
+/// `None` when the lifetime is too short to warm.
+fn warm_interval(lifetime: Duration) -> Option<Duration> {
+    (lifetime > WARM_MARGIN).then(|| (lifetime * 9 / 10).min(lifetime - WARM_MARGIN))
+}
+
+/// The short cache lifetime of `model`, when known.
+fn short_lifetime(model: &Model) -> Option<Duration> {
+    model.cache_lifetimes().short.map(Duration::from_secs)
+}
 
 /// One session's prompt-cache state.
 #[derive(Default)]
@@ -81,13 +91,13 @@ impl SessionHooks {
         );
     }
 
-    /// Whether the Anthropic prompt cache has expired since the last touch. Without one
-    /// (just opened or resumed), the last assistant message's time with a 5-minute TTL;
-    /// with no assistant message, cold. Other APIs are never cold.
+    /// Whether the prompt cache has expired since the last touch. Without one (just opened
+    /// or resumed), the last assistant message's time with the model's short lifetime;
+    /// with no assistant message, cold. A model with unknown lifetimes is never cold.
     pub(super) fn cache_cold(&self) -> bool {
-        if self.effective_model().api != ApiKind::AnthropicMessages {
+        let Some(short) = short_lifetime(&self.effective_model()) else {
             return false;
-        }
+        };
         let mut expires = self.cache.expires_ms.load(Ordering::Acquire);
         if expires == 0 {
             let view = self.journal.view();
@@ -105,13 +115,14 @@ impl SessionHooks {
             else {
                 return true;
             };
-            expires = timestamp.saturating_add(SHORT_TTL.as_millis() as i64);
+            expires = timestamp.saturating_add(short.as_millis() as i64);
         }
         axo_ai::now_ms() > expires
     }
 
     /// The cache policy of a request to `model`: its TTL from settings and the route, and
-    /// whether the agent keeps it for warming. Starts the cache clock on Anthropic.
+    /// whether the agent keeps it for warming. Starts the cache clock when the model's
+    /// lifetime for that TTL is known.
     pub(super) fn cache_policy(&self, model: &Model) -> RequestCache {
         let settings = &self.inherited.config.settings;
         let ttl = if self.child.is_some() {
@@ -123,16 +134,21 @@ impl SessionHooks {
                 CacheTtl::Short
             })
         };
-        let anthropic = model.api == ApiKind::AnthropicMessages;
-        if anthropic {
-            self.touch_cache(match ttl {
-                CacheTtl::Short => SHORT_TTL,
-                CacheTtl::Long => LONG_TTL,
-            });
+        let lifetimes = model.cache_lifetimes();
+        let lifetime = match ttl {
+            CacheTtl::Short => lifetimes.short,
+            CacheTtl::Long => lifetimes.long,
+        };
+        if let Some(lifetime) = lifetime {
+            self.touch_cache(Duration::from_secs(lifetime));
         }
         RequestCache {
             retention: ttl.into(),
-            keep_warm: anthropic
+            keep_warm: lifetimes.warm
+                && lifetime
+                    .map(Duration::from_secs)
+                    .and_then(warm_interval)
+                    .is_some()
                 && ttl == CacheTtl::Short
                 && settings.cache_warming != CacheWarming::Off
                 && !self.cache.warm_refused.load(Ordering::Acquire),
@@ -222,10 +238,13 @@ impl SessionHooks {
                     Next::Stop
                 }
             }
-            _ => {
-                self.touch_cache(SHORT_TTL);
-                Next::Again
-            }
+            _ => match short_lifetime(&sent.model) {
+                Some(lifetime) => {
+                    self.touch_cache(lifetime);
+                    Next::Again
+                }
+                None => Next::Stop,
+            },
         }
     }
 }
@@ -246,9 +265,13 @@ pub(super) async fn keep_warm(
         };
         let started = Instant::from_std(sent.started);
         let mut touched = started;
+        let interval = short_lifetime(&sent.model).and_then(warm_interval);
         let stop = loop {
+            let Some(interval) = interval else {
+                break true;
+            };
             tokio::select! {
-                () = tokio::time::sleep_until(touched + INTERVAL) => {}
+                () = tokio::time::sleep_until(touched + interval) => {}
                 changed = requests.changed() => {
                     if changed.is_err() {
                         return;
@@ -278,6 +301,15 @@ pub(super) async fn keep_warm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_interval_leaves_room_before_the_lifetime_ends() {
+        let seconds = |lifetime| warm_interval(Duration::from_secs(lifetime)).map(|i| i.as_secs());
+        assert_eq!(seconds(300), Some(270));
+        assert_eq!(seconds(3600), Some(3240));
+        assert_eq!(seconds(60), Some(50));
+        assert_eq!(seconds(10), None);
+    }
 
     #[test]
     fn warm_gate_prices_in_multipliers() {

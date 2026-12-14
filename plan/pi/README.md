@@ -12,3 +12,5 @@ These are port references for axo's core. They are studies of pi's source, made 
 Each note has the same six sections: concepts, types, behavior, skip list, Rust port notes, and size. Claims marked `[INFERENCE]` were not verified against source.
 
 [`../design.md`](../design.md) records what axo takes from these notes and where it deliberately differs.
+
+[`sync.md`](sync.md) is the ledger of how far `crates/axo-ai` has since been reconciled with pi-ai: the pi commit per area, deliberate differences, and what is not ported.

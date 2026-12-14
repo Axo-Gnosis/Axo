@@ -815,6 +815,7 @@ async fn responses_declares_codemode_as_custom_and_runs_raw_javascript() {
         .register(
             "test",
             Provider {
+                stream: None,
                 id: "test".into(),
                 models: vec![models.find("test/m").unwrap()],
                 env: Vec::new(),

@@ -10,6 +10,10 @@ use crate::types::{SystemMessage, TextBlock};
 
 fn model() -> Model {
     Model {
+        prompt_cache: None,
+        tool_changes: None,
+        rank: None,
+        label: None,
         id: "claude-sonnet-4-5".into(),
         name: "Prefix fixture".into(),
         api: ApiKind::AnthropicMessages,
@@ -420,4 +424,78 @@ fn warm_body_is_non_streaming_zero_tokens_without_thinking() {
     // Budget thinking changes the body in ways the cache does not survive: refused.
     model.compat.force_adaptive_thinking = None;
     assert!(prepare_request(&model, &transcript, &opts, ServiceTier::Standard).is_err());
+}
+
+#[test]
+fn non_strict_tool_schema_keeps_dialect_definitions_and_extra_argument_rule() {
+    let (model, transcript) = breakpoint_fixture();
+    let mut messages = transcript.into_messages();
+    let Message::System(system) = &mut messages[0] else {
+        panic!("no system message");
+    };
+    system.tools_added[0].parameters = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"item": {"$ref": "#/$defs/item"}},
+        "additionalProperties": false,
+        "$defs": {"item": {"type": "string"}},
+        "definitions": {"old": {"type": "number"}},
+        "anyOf": [{"required": ["item"]}],
+    });
+    let body = prepare(&model, &Transcript::new(messages)).request.body;
+    assert_eq!(
+        body["tools"][0]["input_schema"],
+        json!({
+            "type": "object",
+            "properties": {"item": {"$ref": "#/$defs/item"}},
+            "required": [],
+            "additionalProperties": false,
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$defs": {"item": {"type": "string"}},
+            "definitions": {"old": {"type": "number"}},
+        })
+    );
+}
+
+#[test]
+fn system_update_is_held_past_an_assistant_reply_with_nothing_to_send() {
+    let (mut model, transcript) = breakpoint_fixture();
+    model.reasoning = true;
+    model.compat.supports_mid_convo_effort = Some(true);
+    let mut messages = transcript.into_messages();
+    messages.push(Message::System(SystemMessage {
+        content: vec![TextBlock {
+            text: "Update.".into(),
+        }],
+        ..Default::default()
+    }));
+    messages.push(Message::Assistant(AssistantMessage::empty(&model)));
+    messages.push(Message::User(crate::types::UserMessage {
+        content: vec![UserBlock::Text {
+            text: "again".into(),
+        }],
+        timestamp: 0,
+    }));
+    let mut opts = options();
+    opts.simple.thinking = ThinkingLevel::High;
+    let body = prepare_request(
+        &model,
+        &Transcript::new(messages),
+        &opts,
+        ServiceTier::Standard,
+    )
+    .unwrap()
+    .request
+    .body;
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    // The update follows both user turns; the trailing system item is the effort marker.
+    assert_eq!(roles, ["user", "user", "system", "system"]);
+    // The cached top-level effort stays fixed and low; the marker carries the level.
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["messages"][3]["output_config"]["effort"], "high");
 }

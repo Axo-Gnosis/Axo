@@ -203,6 +203,10 @@ fn catalog_model(provider_id: &str, model_id: &str, dev: DevModel, today: &str) 
         .any(|kind| kind == "image" || kind.starts_with("image/"));
     let limit = &dev.limit;
     Some(Model {
+        prompt_cache: None,
+        tool_changes: None,
+        rank: None,
+        label: None,
         id: model_id.to_owned(),
         name: dev
             .name

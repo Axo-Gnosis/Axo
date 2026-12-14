@@ -12,6 +12,10 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn accumulator_reproduces_done_message() {
     let model = Model {
+        prompt_cache: None,
+        tool_changes: None,
+        rank: None,
+        label: None,
         id: "scripted".to_owned(),
         name: "Scripted".to_owned(),
         api: ApiKind::AnthropicMessages,

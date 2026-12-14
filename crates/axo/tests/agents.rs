@@ -426,7 +426,6 @@ async fn harness_name_renames_self_references() {
     )
     .config(host.config.clone())
     .cache_dir(dir.join("cache-axome"))
-    .streamer(host.api.clone())
     .name("axome")
     .unwrap()
     .build();

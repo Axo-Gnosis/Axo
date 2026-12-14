@@ -4,16 +4,26 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{ABORTED, Api, SimpleStreamOptions, StreamOptions, Streamer};
+use crate::api::{
+    ABORTED, Api, ProviderStream, ProviderStreamRequest, SimpleStreamOptions, StreamOptions,
+    Streamer, error_event,
+};
 use crate::auth::resolve::resolve_auth;
 use crate::error::Error;
 use crate::event::{AssistantEvent, timed};
 use crate::model::{ApiKind, Model};
 use crate::transcript::Transcript;
 use crate::transform::transform_messages;
-use crate::types::{AssistantMessage, ProviderFailure, StopReason};
+use crate::types::{AssistantMessage, StopReason};
 
 use super::Models;
+use super::guard::guarded;
+
+/// Who performs a request: the provider's own stream, or axo's adapter for the wire.
+enum Route {
+    Provider(Arc<dyn ProviderStream>),
+    Api(Arc<dyn Api>),
+}
 
 impl Streamer for Models {
     fn stream(
@@ -28,12 +38,27 @@ impl Streamer for Models {
             Err(error) => return setup_failed(model, &error),
         };
         let transcript = transform_messages(transcript, &request.model);
-        let observe = self.view.shared.observer(&request);
-        let api: Arc<dyn Api> = match request.model.api {
-            ApiKind::AnthropicMessages => self.anthropic.clone(),
-            ApiKind::OpenAiCompletions => self.completions.clone(),
-            ApiKind::OpenAiResponses => self.responses.clone(),
-            ApiKind::GoogleGenerativeAi => self.google.clone(),
+        // A provider stream serves every model of its provider, whatever wire the row names.
+        let route = match (&request.stream, request.model.api) {
+            (Some(stream), _) => Route::Provider(stream.clone()),
+            (None, ApiKind::AnthropicMessages) => Route::Api(self.anthropic.clone()),
+            (None, ApiKind::OpenAiCompletions) => Route::Api(self.completions.clone()),
+            (None, ApiKind::OpenAiResponses) => Route::Api(self.responses.clone()),
+            (None, ApiKind::GoogleGenerativeAi) => Route::Api(self.google.clone()),
+            (None, ApiKind::ProviderEncoded) => {
+                return setup_failed(
+                    &request.model,
+                    &Error::Config(format!(
+                        "provider {}: no stream for provider-encoded model {}",
+                        request.model.provider, request.model.id
+                    )),
+                );
+            }
+        };
+        // No response headers reach axo on a provider stream, so there is nothing to observe.
+        let observe = match route {
+            Route::Api(_) => self.view.shared.observer(&request),
+            Route::Provider(_) => None,
         };
         let auth = resolve_auth(
             request.auth,
@@ -48,8 +73,8 @@ impl Streamer for Models {
                 () = cancel.cancelled() => None,
                 auth = auth => Some(auth),
             };
-            match auth {
-                Some(Ok(auth)) => timed(api.stream(
+            match (auth, route) {
+                (Some(Ok(auth)), Route::Api(api)) => timed(api.stream(
                     &request.model,
                     transcript,
                     StreamOptions {
@@ -61,13 +86,21 @@ impl Streamer for Models {
                     },
                     cancel,
                 )),
-                Some(Err(error)) => setup_failed(&request.model, &error),
-                None => failed(
-                    &request.model,
-                    StopReason::Aborted,
-                    ABORTED.to_owned(),
-                    None,
-                ),
+                (Some(Ok(auth)), Route::Provider(stream)) => timed(guarded(
+                    request.model.clone(),
+                    stream.stream(
+                        &request.model,
+                        transcript,
+                        ProviderStreamRequest {
+                            options: opts,
+                            auth,
+                        },
+                        cancel.clone(),
+                    ),
+                    cancel,
+                )),
+                (Some(Err(error)), _) => setup_failed(&request.model, &error),
+                (None, _) => aborted(&request.model),
             }
         })
         .flatten()
@@ -78,23 +111,16 @@ impl Streamer for Models {
 /// A setup error as the terminal event, with `Error::provider_failure` so an unavailable
 /// provider is never retried.
 fn setup_failed(model: &Model, error: &Error) -> BoxStream<'static, AssistantEvent> {
-    failed(
-        model,
-        StopReason::Error,
-        error.to_string(),
-        error.provider_failure(),
-    )
+    stream::iter([error_event(model, error)]).boxed()
 }
 
-fn failed(
-    model: &Model,
-    reason: StopReason,
-    error: String,
-    failure: Option<ProviderFailure>,
-) -> BoxStream<'static, AssistantEvent> {
+fn aborted(model: &Model) -> BoxStream<'static, AssistantEvent> {
     let mut message = AssistantMessage::empty(model);
-    message.stop_reason = reason;
-    message.error_message = Some(error);
-    message.failure = failure;
-    stream::iter([AssistantEvent::Error { reason, message }]).boxed()
+    message.stop_reason = StopReason::Aborted;
+    message.error_message = Some(ABORTED.to_owned());
+    stream::iter([AssistantEvent::Error {
+        reason: StopReason::Aborted,
+        message,
+    }])
+    .boxed()
 }

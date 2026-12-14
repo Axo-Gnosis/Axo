@@ -40,7 +40,7 @@ pub struct CompletionRequest {
 
 #[expose(block = AXO_MODELS, object = "host")]
 impl Axo {
-    /// Streams one request through the host's configured streamer. Cancel the token to stop it.
+    /// Streams one request through the host's models. Cancel the token to stop it.
     #[ext(skip = "live stream; served as models.stream")]
     pub fn stream(
         &self,
@@ -51,7 +51,6 @@ impl Axo {
     }
 
     /// Streams one request resolved against `models` (for example a scoped `Models` view).
-    /// Uses `AxoBuilder::streamer` if set, otherwise streams through `models`.
     #[ext(skip = "live stream; served as models.stream")]
     pub fn stream_with(
         &self,
@@ -59,13 +58,7 @@ impl Axo {
         request: CompletionRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, AssistantEvent>, Error> {
-        stream_request(
-            &*self.config,
-            models,
-            self.custom_streamer.as_ref(),
-            request,
-            cancel,
-        )
+        stream_request(&*self.config, models, request, cancel)
     }
 
     /// Collects one request's events into the final assistant message.
@@ -81,31 +74,16 @@ impl Axo {
         models: &Arc<Models>,
         request: CompletionRequest,
     ) -> Result<AssistantMessage, Error> {
-        complete(
-            &*self.config,
-            models,
-            self.custom_streamer.as_ref(),
-            request,
-        )
-        .await
+        complete(&*self.config, models, request).await
     }
-}
-
-pub(crate) fn streamer_for(
-    models: &Arc<Models>,
-    custom_streamer: Option<&Arc<dyn Streamer>>,
-) -> Arc<dyn Streamer> {
-    custom_streamer.cloned().unwrap_or_else(|| models.clone())
 }
 
 fn stream_request(
     config: &dyn ConfigSource,
     models: &Arc<Models>,
-    custom_streamer: Option<&Arc<dyn Streamer>>,
     request: CompletionRequest,
     cancel: CancellationToken,
 ) -> Result<BoxStream<'static, AssistantEvent>, Error> {
-    let streamer = streamer_for(models, custom_streamer);
     // `modelRoles` is user-only, so the project layer (and with it the cwd) never matters.
     let settings =
         EffectiveConfig::resolve(config, Path::new(""), Some(ProjectAccess::Ignore))?.settings;
@@ -114,7 +92,7 @@ fn stream_request(
         selector: request.model.clone(),
         message: "a completion needs a model, not only a thinking level".into(),
     })?;
-    Ok(streamer.stream(
+    Ok(models.stream(
         &model,
         Transcript::new(request.messages),
         SimpleStreamOptions {
@@ -132,11 +110,10 @@ fn stream_request(
 async fn complete(
     config: &dyn ConfigSource,
     models: &Arc<Models>,
-    custom_streamer: Option<&Arc<dyn Streamer>>,
     request: CompletionRequest,
 ) -> Result<AssistantMessage, Error> {
     let cancel = CancellationToken::new();
-    let stream = stream_request(config, models, custom_streamer, request, cancel.clone())?;
+    let stream = stream_request(config, models, request, cancel.clone())?;
     collect_completion(stream, cancel).await
 }
 
@@ -163,7 +140,6 @@ async fn collect_completion(
 pub(crate) struct ModelsTarget {
     pub(crate) models: Arc<Models>,
     pub(crate) config: Arc<dyn ConfigSource>,
-    pub(crate) custom_streamer: Option<Arc<dyn Streamer>>,
 }
 
 struct ModelsWire<'a> {
@@ -224,12 +200,6 @@ impl ModelsWire<'_> {
     /// Sends a one-off request and returns the final assistant message.
     #[ext]
     pub async fn complete(&self, request: CompletionRequest) -> Result<AssistantMessage, Error> {
-        complete(
-            &*self.target.config,
-            &self.target.models,
-            self.target.custom_streamer.as_ref(),
-            request,
-        )
-        .await
+        complete(&*self.target.config, &self.target.models, request).await
     }
 }

@@ -21,15 +21,17 @@ use tokio_util::sync::CancellationToken;
 use crate::api::http::{dispatch, read_sse};
 use crate::api::sse::SseEvent;
 use crate::api::{
-    ABORTED, Api, ProviderRequest, Reply, SimpleStreamOptions, StreamOptions, respond, served_tier,
+    ABORTED, Api, CacheRetention, ProviderRequest, Reply, SimpleStreamOptions, StreamOptions,
+    respond, served_tier,
 };
-use crate::cost::calculate_cost;
+use crate::cost::{apply_billed_total, calculate_cost, is_open_router};
 use crate::estimate::clamp_max_tokens_to_context;
 use crate::event::AssistantEvent;
 use crate::json::parse_tool_arguments;
 use crate::model::{
     ApiKind, CacheControlFormat, ChatTemplateValue, InputKind, MaxTokensField, Model,
-    SessionAffinityFormat, ThinkingFormat, ThinkingTokenBudgetField, ThinkingVar, tier_wire,
+    PromptCacheKeyMode, SessionAffinityFormat, ThinkingFormat, ThinkingTokenBudgetField,
+    ThinkingVar, tier_wire,
 };
 use crate::thinking::{MIN_ANSWER_TOKENS, clamp_level, default_thinking_budget, provider_value};
 use crate::transcript::{
@@ -90,6 +92,11 @@ struct ResolvedCompat {
     max_tokens_field: MaxTokensField,
     requires_tool_result_name: bool,
     requires_assistant_after_tool_result: bool,
+    requires_non_null_assistant_content: bool,
+    requires_tools_with_tool_history: bool,
+    prompt_cache_key_mode: PromptCacheKeyMode,
+    /// OpenRouter reports the upstream finish reason next to its own.
+    is_open_router: bool,
     requires_thinking_as_text: bool,
     requires_reasoning_content_on_assistant_messages: bool,
     thinking_format: ThinkingFormat,
@@ -115,7 +122,7 @@ fn resolve_compat(model: &Model, base_url: &str) -> ResolvedCompat {
     let is_moonshot = provider == "moonshotai"
         || provider == "moonshotai-cn"
         || base_url.contains("api.moonshot.");
-    let is_open_router = provider == "openrouter" || base_url.contains("openrouter.ai");
+    let is_open_router = is_open_router(provider, base_url);
     let is_cloudflare_workers_ai =
         provider == "cloudflare-workers-ai" || base_url.contains("api.cloudflare.com");
     let is_cloudflare_ai_gateway =
@@ -148,8 +155,8 @@ fn resolve_compat(model: &Model, base_url: &str) -> ResolvedCompat {
         || is_nvidia
         || is_ant_ling
         || is_zai;
-    let open_router_developer_role =
-        is_open_router && (model.id.starts_with("anthropic/") || model.id.starts_with("openai/"));
+    // The developer role is OpenAI's own; every host accepts `system`.
+    let is_open_ai = provider == "openai" || base_url.contains("api.openai.com");
     let detected_thinking_format = if is_deepseek {
         ThinkingFormat::Deepseek
     } else if is_zai {
@@ -167,9 +174,7 @@ fn resolve_compat(model: &Model, base_url: &str) -> ResolvedCompat {
     let compat = &model.compat;
     ResolvedCompat {
         supports_store: compat.supports_store.unwrap_or(!non_standard),
-        supports_developer_role: compat
-            .supports_developer_role
-            .unwrap_or(open_router_developer_role || (!non_standard && !is_open_router)),
+        supports_developer_role: compat.supports_developer_role.unwrap_or(is_open_ai),
         supports_reasoning_effort: compat.supports_reasoning_effort.unwrap_or(
             !is_grok
                 && !is_zai
@@ -190,6 +195,14 @@ fn resolve_compat(model: &Model, base_url: &str) -> ResolvedCompat {
         requires_assistant_after_tool_result: compat
             .requires_assistant_after_tool_result
             .unwrap_or(false),
+        requires_non_null_assistant_content: compat
+            .requires_non_null_assistant_content
+            .unwrap_or(false),
+        requires_tools_with_tool_history: compat.requires_tools_with_tool_history.unwrap_or(false),
+        prompt_cache_key_mode: compat
+            .prompt_cache_key_mode
+            .unwrap_or(PromptCacheKeyMode::Auto),
+        is_open_router,
         requires_thinking_as_text: compat.requires_thinking_as_text.unwrap_or(false),
         requires_reasoning_content_on_assistant_messages: compat
             .requires_reasoning_content_on_assistant_messages
@@ -265,9 +278,9 @@ fn build_params(
     });
     let mut tools = if !transcript_tools.request_tools.is_empty() {
         Some(convert_tools(&transcript_tools.request_tools, compat))
-    } else if has_tool_history {
+    } else if compat.requires_tools_with_tool_history && has_tool_history {
         // Anthropic behind LiteLLM-style proxies requires `tools` when the history has
-        // tool calls or results.
+        // tool calls or results; other servers reject an empty list.
         Some(Vec::new())
     } else {
         None
@@ -291,7 +304,13 @@ fn build_params(
     if let Some(choice) = simple.tool_choice {
         params.insert("tool_choice".into(), choice.as_str().into());
     }
-    if base_url.contains("api.openai.com")
+    let cache_key = match compat.prompt_cache_key_mode {
+        PromptCacheKeyMode::Enabled => true,
+        PromptCacheKeyMode::Disabled => false,
+        PromptCacheKeyMode::Auto => base_url.contains("api.openai.com"),
+    };
+    if cache_key
+        && simple.cache_retention != CacheRetention::None
         && let Some(session_id) = &simple.session_id
     {
         params.insert(
@@ -719,7 +738,8 @@ fn convert_assistant(
     // Some providers reject null content.
     message.insert(
         "content".into(),
-        if compat.requires_assistant_after_tool_result {
+        if compat.requires_assistant_after_tool_result || compat.requires_non_null_assistant_content
+        {
             "".into()
         } else {
             Value::Null
@@ -752,6 +772,16 @@ fn convert_assistant(
         }
         _ => None,
     });
+    // Copilot sends one opaque value per reasoning segment; the latest one is replayed.
+    let opaque = match &preserved_details {
+        Some(_) => None,
+        None => thinking.iter().rev().find_map(|(_, replay)| match replay {
+            Some(ReasoningReplay::ReasoningOpaque { opaque, field }) if !opaque.is_empty() => {
+                Some((opaque.as_str(), field.as_deref()))
+            }
+            _ => None,
+        }),
+    };
     let non_empty_thinking: Vec<&(&str, Option<&ReasoningReplay>)> = thinking
         .iter()
         .filter(|(text, _)| !text.trim().is_empty())
@@ -779,16 +809,21 @@ fn convert_assistant(
             }
             // Replay reasoning under the field the server streamed it in, unless the
             // structured `reasoning_details` carry it.
+            let field = match (opaque, first_replay) {
+                (Some((_, field)), _) => field,
+                (None, Some(ReasoningReplay::ReasoningField(field))) => Some(field.as_str()),
+                _ => None,
+            };
             if preserved_details.is_none()
-                && let Some(ReasoningReplay::ReasoningField(field)) = first_replay
-                && REASONING_FIELDS.contains(&field.as_str())
+                && let Some(field) = field
+                && REASONING_FIELDS.contains(&field)
             {
                 let reasoning = non_empty_thinking
                     .iter()
                     .map(|(text, _)| *text)
                     .collect::<Vec<_>>()
                     .join("\n");
-                message.insert(field.clone(), reasoning.into());
+                message.insert(field.to_owned(), reasoning.into());
             }
         }
     } else if !assistant_text.is_empty() {
@@ -814,6 +849,8 @@ fn convert_assistant(
     }
     if let Some(details) = preserved_details {
         message.insert("reasoning_details".into(), details);
+    } else if let Some((opaque, _)) = opaque {
+        message.insert("reasoning_opaque".into(), opaque.into());
     }
     if compat.requires_reasoning_content_on_assistant_messages
         && model.reasoning
@@ -912,16 +949,49 @@ fn is_reasoning_detail(detail: &Value) -> bool {
         }
 }
 
-/// Append a streamed `reasoning_details` delta: consecutive text or summary deltas merge
-/// into one logical entry; encrypted entries stay discrete.
+/// A streamed `reasoning_details` delta pi knows how to replay; a signature-only
+/// `reasoning.text` delta is kept with empty text.
+fn parse_reasoning_detail(detail: &Value) -> Option<Value> {
+    if is_reasoning_detail(detail) {
+        return Some(detail.clone());
+    }
+    let fields = detail.as_object()?;
+    let signature_only = fields.get("type").and_then(Value::as_str) == Some("reasoning.text")
+        && fields.get("text").is_none_or(Value::is_null)
+        && fields
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|signature| !signature.is_empty());
+    let mut detail = fields.clone();
+    detail.insert("text".into(), "".into());
+    let detail = Value::Object(detail);
+    (signature_only && is_reasoning_detail(&detail)).then_some(detail)
+}
+
+/// Append a streamed `reasoning_details` delta: consecutive text or summary deltas of the
+/// same entry merge into one logical entry; entries with another `index` and encrypted
+/// entries stay discrete.
 fn append_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
     let kind = detail.get("type").and_then(Value::as_str);
+    let index = |detail: &Value| {
+        detail
+            .get("index")
+            .filter(|index| !index.is_null())
+            .cloned()
+    };
+    let same_index = details
+        .last()
+        .is_some_and(|last| match (index(last), index(detail)) {
+            (Some(last), Some(new)) => last.as_f64() == new.as_f64(),
+            _ => true,
+        });
     let merged_field = match kind {
         Some("reasoning.text") => Some("text"),
         Some("reasoning.summary") => Some("summary"),
         _ => None,
     };
-    if let Some(field) = merged_field
+    if same_index
+        && let Some(field) = merged_field
         && let Some(source) = detail.as_object()
         && let Some(Value::Object(last)) = details.last_mut()
         && last.get("type").and_then(Value::as_str) == kind
@@ -1097,6 +1167,12 @@ struct Response {
     thinking: Option<usize>,
     /// Merged `reasoning_details`, written to the thinking block when it finishes.
     reasoning_details: Option<Vec<Value>>,
+    /// The latest Copilot `reasoning_opaque`, written to the thinking block when it
+    /// finishes unless `reasoning_details` were streamed.
+    reasoning_opaque: Option<String>,
+    /// The latest OpenRouter `native_finish_reason`.
+    native_finish_reason: Option<String>,
+    is_open_router: bool,
     tools: Vec<ToolState>,
     tools_by_id: HashMap<String, usize>,
     stop_reason: Option<StopReason>,
@@ -1111,6 +1187,9 @@ impl Response {
             text: None,
             thinking: None,
             reasoning_details: None,
+            reasoning_opaque: None,
+            native_finish_reason: None,
+            is_open_router: false,
             tools: Vec::new(),
             tools_by_id: HashMap::new(),
             stop_reason: None,
@@ -1128,6 +1207,7 @@ impl Response {
     ) -> Result<StopReason, String> {
         let base_url = opts.base_url(&self.model);
         let compat = resolve_compat(&self.model, base_url);
+        self.is_open_router = compat.is_open_router;
         let mut headers = build_headers(&compat, opts)?;
         // `RequestBuilder::json` set this only when absent; the rewrite sees the final headers.
         headers
@@ -1173,6 +1253,7 @@ impl Response {
                 StopReason::Stop
             });
         }
+        self.flag_empty_open_router_stop();
         if self.stop_reason == Some(StopReason::Error) {
             return Err(self
                 .reply
@@ -1256,7 +1337,18 @@ impl Response {
         if usage.is_some() || tier_changed {
             calculate_cost(&self.model, message);
         }
+        if let Some(raw) = usage {
+            apply_billed_total(self.is_open_router, message, raw);
+        }
         let Some(choice) = choice else { return };
+        if self.is_open_router
+            && let Some(native) = choice
+                .get("native_finish_reason")
+                .and_then(Value::as_str)
+                .filter(|native| !native.is_empty())
+        {
+            self.native_finish_reason = Some(native.to_owned());
+        }
         if let Some(reason) = choice
             .get("finish_reason")
             .and_then(Value::as_str)
@@ -1267,6 +1359,21 @@ impl Response {
             self.stop_reason = Some(stop_reason);
             if error_message.is_some() {
                 self.reply.message.error_message = error_message;
+            }
+            // The upstream reason is appended, not substituted: retry matching relies on
+            // the `finish_reason` message prefix.
+            if let Some(native) = self
+                .native_finish_reason
+                .as_deref()
+                .filter(|n| *n != reason)
+            {
+                let message = &mut self.reply.message;
+                message.raw_stop_reason = Some(format!("{reason}.{native}"));
+                if stop_reason == StopReason::Error
+                    && let Some(error) = &mut message.error_message
+                {
+                    error.push_str(&format!(" (native_finish_reason: {native})"));
+                }
             }
             self.has_finish_reason = true;
         }
@@ -1294,10 +1401,18 @@ impl Response {
                 delta: text.to_owned(),
             });
         }
+        if let Some(opaque) = delta
+            .get("reasoning_opaque")
+            .and_then(Value::as_str)
+            .filter(|opaque| !opaque.is_empty())
+        {
+            self.thinking_block(None);
+            self.reasoning_opaque = Some(opaque.to_owned());
+        }
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-            for detail in details.iter().filter(|detail| is_reasoning_detail(detail)) {
+            for detail in details.iter().filter_map(parse_reasoning_detail) {
                 self.thinking_block(None);
-                append_reasoning_detail(self.reasoning_details.get_or_insert_default(), detail);
+                append_reasoning_detail(self.reasoning_details.get_or_insert_default(), &detail);
             }
         }
         if let Some(text) = delta
@@ -1341,6 +1456,14 @@ impl Response {
     /// the reasoning text arrived in, kept for replay.
     fn thinking_block(&mut self, field: Option<&str>) -> usize {
         if let Some(index) = self.thinking {
+            // A block opened by replay data alone learns its field from the first text.
+            if let Some(field) = field
+                && let Some(AssistantBlock::Thinking { replay, .. }) =
+                    self.reply.message.content.get_mut(index)
+                && replay.is_none()
+            {
+                *replay = Some(ReasoningReplay::ReasoningField(field.to_owned()));
+            }
             return index;
         }
         let index = self.reply.message.content.len();
@@ -1430,15 +1553,49 @@ impl Response {
 
     /// Store merged `reasoning_details` as the thinking block's replay data.
     fn apply_reasoning_details(&mut self) {
-        let Some(details) = &self.reasoning_details else {
-            return;
-        };
         for block in &mut self.reply.message.content {
-            if let AssistantBlock::Thinking { replay, .. } = block {
+            let AssistantBlock::Thinking { replay, .. } = block else {
+                continue;
+            };
+            if let Some(details) = &self.reasoning_details {
                 *replay = Some(ReasoningReplay::ReasoningDetails(Value::Array(
                     details.clone(),
                 )));
+            } else if let Some(opaque) = &self.reasoning_opaque {
+                let field = match replay.take() {
+                    Some(ReasoningReplay::ReasoningField(field)) => Some(field),
+                    Some(ReasoningReplay::ReasoningOpaque { field, .. }) => field,
+                    _ => None,
+                };
+                *replay = Some(ReasoningReplay::ReasoningOpaque {
+                    opaque: opaque.clone(),
+                    field,
+                });
             }
+        }
+    }
+
+    /// OpenRouter reports Gemini's transient `MALFORMED_RESPONSE` as a `stop` once
+    /// reasoning has streamed; with no visible output that is a retryable failure.
+    fn flag_empty_open_router_stop(&mut self) {
+        let Some(native) = &self.native_finish_reason else {
+            return;
+        };
+        if self.stop_reason != Some(StopReason::Stop)
+            || !native.eq_ignore_ascii_case("malformed_response")
+        {
+            return;
+        }
+        let visible = self.reply.message.content.iter().any(|block| match block {
+            AssistantBlock::ToolCall(_) => true,
+            AssistantBlock::Text { text, .. } => !text.trim().is_empty(),
+            _ => false,
+        });
+        if !visible {
+            self.stop_reason = Some(StopReason::Error);
+            self.reply.message.error_message = Some(format!(
+                "OpenRouter returned an empty response (native_finish_reason: {native})"
+            ));
         }
     }
 
@@ -1465,6 +1622,10 @@ mod tests {
     #[test]
     fn routed_result_uses_the_assistant_call_name() {
         let model = Model {
+            prompt_cache: None,
+            tool_changes: None,
+            rank: None,
+            label: None,
             id: "test".into(),
             name: "Test".into(),
             api: ApiKind::OpenAiCompletions,

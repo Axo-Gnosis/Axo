@@ -1274,14 +1274,13 @@ async fn sessions_follow_registry_changes_but_keep_host_copies() {
     .await;
     let session = host.axo.create_session(options(dir.path())).await.unwrap();
     let config = |window: u32| {
-        serde_json::from_value(json!({"providers": {"test": {
+        json!({"providers": {"test": {
             "api": "openai-completions",
             "baseUrl": "http://127.0.0.1:9/v1",
             "models": [{"id": "m", "contextWindow": window}],
-        }}}))
-        .unwrap()
+        }}})
     };
-    host.models.reload(config(50_000), false).await.unwrap();
+    host.reload(config(50_000)).await;
     within(session.prompt("first")).await.unwrap();
     assert_eq!(session.model().context_window, 50_000);
     let lines = common::journal(&session);
@@ -1301,7 +1300,7 @@ async fn sessions_follow_registry_changes_but_keep_host_copies() {
     session.set_model(copy).await.unwrap();
     within(session.prompt("second")).await.unwrap();
     assert_eq!(session.model().context_window, 30_000);
-    host.models.reload(config(70_000), false).await.unwrap();
+    host.reload(config(70_000)).await;
     within(session.prompt("third")).await.unwrap();
     assert_eq!(session.model().context_window, 70_000);
     let windows: Vec<_> = host
@@ -1310,7 +1309,9 @@ async fn sessions_follow_registry_changes_but_keep_host_copies() {
         .iter()
         .map(|request| request.model.context_window)
         .collect();
-    assert_eq!(windows, [50_000, 30_000, 70_000]);
+    // A host copy shapes the session's budget; the request itself always runs with the
+    // registry's definition.
+    assert_eq!(windows, [50_000, 50_000, 70_000]);
 }
 
 #[tokio::test]

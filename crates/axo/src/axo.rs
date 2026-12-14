@@ -42,7 +42,6 @@ pub struct Axo {
     models: Arc<Models>,
     /// Test/host override for streaming; when `None`, each session or completion streams
     /// through its own `Models` (the host's or its scoped view).
-    pub(crate) custom_streamer: Option<Arc<dyn Streamer>>,
     pub(crate) store: Arc<dyn SessionStore>,
     /// Sampled at every `create_session`, `open_session`, `schemes`, `catalog` and model completion.
     pub(crate) config: Arc<dyn ConfigSource>,
@@ -100,7 +99,6 @@ pub struct AxoBuilder {
     store: Arc<dyn SessionStore>,
     config: Option<Arc<dyn ConfigSource>>,
     cache_dir: Option<PathBuf>,
-    streamer: Option<Arc<dyn Streamer>>,
     supervision: Option<Supervision>,
     script_pool: Option<crate::script::Pool>,
 }
@@ -145,14 +143,6 @@ impl AxoBuilder {
         self
     }
 
-    /// Streams every session's requests through `streamer` instead of `Models`; models
-    /// are still looked up in `Models`. For tests (e.g. `axo_ai::ScriptedApi`).
-    #[ext(skip = "host construction")]
-    pub fn streamer(mut self, streamer: Arc<dyn Streamer>) -> Self {
-        self.streamer = Some(streamer);
-        self
-    }
-
     /// Defaults to [`Supervision::ProcessGroup`].
     #[ext(skip = "host construction")]
     pub fn supervision(mut self, supervision: Supervision) -> Self {
@@ -178,7 +168,6 @@ impl AxoBuilder {
         Axo {
             name: self.name,
             models: self.models,
-            custom_streamer: self.streamer,
             store: self.store,
             config: self.config.unwrap_or_else(|| Arc::new(NoConfig)),
             cache_dir: self.cache_dir,
@@ -200,7 +189,6 @@ impl Axo {
             store,
             config: None,
             cache_dir: None,
-            streamer: None,
             supervision: None,
             script_pool: None,
         }
@@ -236,7 +224,6 @@ impl Axo {
         let target = crate::models::ModelsTarget {
             models,
             config: self.config.clone(),
-            custom_streamer: self.custom_streamer.clone(),
         };
         MODELS.invoke(&target, method, args, caller).await
     }
@@ -512,7 +499,7 @@ impl Axo {
             recovery: _,
         } = options;
         let models = models.unwrap_or_else(|| self.models.clone());
-        let streamer = crate::models::streamer_for(&models, self.custom_streamer.as_ref());
+        let streamer: Arc<dyn Streamer> = models.clone();
 
         let config = Arc::new(EffectiveConfig::resolve(
             &*self.config,

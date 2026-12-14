@@ -253,9 +253,8 @@ impl Host {
                 "---\ndescription: Review changes\ndisable-model-invocation: true\n---\nReview $1 with $2.",
             )
             .unwrap();
-            builder = builder
-                .config(Arc::new(SessionConfig { skill_root }))
-                .streamer(streamer);
+            axo_ai::testing::serve_scripted(&models, streamer);
+            builder = builder.config(Arc::new(SessionConfig { skill_root }));
         }
         let axo = Arc::new(builder.build());
         let extensions = Arc::new(

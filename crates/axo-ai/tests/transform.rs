@@ -9,6 +9,10 @@ use serde_json::json;
 
 fn model(api: ApiKind, provider: &str, id: &str, input: Vec<InputKind>) -> Model {
     Model {
+        prompt_cache: None,
+        tool_changes: None,
+        rank: None,
+        label: None,
         id: id.to_owned(),
         name: id.to_owned(),
         api,

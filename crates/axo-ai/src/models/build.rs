@@ -51,6 +51,7 @@ pub(super) async fn build(
     attempted: Option<&mut HashSet<String>>,
 ) -> Result<Loaded, Error> {
     let config = candidate.config;
+    config.reject_provider_encoded()?;
     let (mut models, envs) = rules::build(candidate.catalog);
     if !candidate.extended_context {
         models.iter_mut().for_each(rules::cap_at_price_tier);
@@ -147,6 +148,10 @@ pub(super) async fn build(
                 ))
             })?;
             Ok::<_, Error>(Arc::new(Model {
+                prompt_cache: None,
+                tool_changes: None,
+                rank: None,
+                label: None,
                 id: id.to_owned(),
                 name: id.to_owned(),
                 api,
@@ -298,6 +303,9 @@ fn apply_patch(
             service_tiers: None,
             context_window: None,
             max_tokens: None,
+            prompt_cache: None,
+            rank: None,
+            label: None,
             compat: None,
             headers: _
         }

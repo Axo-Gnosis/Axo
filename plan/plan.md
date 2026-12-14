@@ -278,7 +278,7 @@ Key risks to design around when building step 3 (script hooks):
 
 ## Track 5: Extensions (Bun host), MCP & `ast_edit`
 
-Provider level 3 shipped as `ProviderTransport`, for Rust registrations and extension providers declaring `transport` (axo still encodes, retries and decodes). General extension-to-host UI requests, extension-emitted normalized events and custom streams remain deferred. Projects declaring managed extension installs are not scheduled.
+Provider level 3 shipped as `ProviderTransport`, for Rust registrations and extension providers declaring `transport` (axo still encodes, retries and decodes). Level 4 shipped as `ProviderStream`, for Rust registrations and extension providers declaring `stream`: the provider performs the whole model call and returns normalized events that axo checks. General extension-to-host UI requests remain deferred. Anthropic message threads are parked; the reasons are in the [pi sync ledger](pi/sync.md). Projects declaring managed extension installs are not scheduled.
 
 ### Background studies
 

@@ -212,11 +212,11 @@ impl Host {
             .unwrap(),
         );
         register_native(&models, "test", "http://127.0.0.1:9/v1");
+        axo_ai::testing::serve_scripted(&models, Arc::new(ScriptedApi::new(turns)));
         let axo = Axo::builder(
             models.clone(),
             Arc::new(JsonlStore::new(dir.path().join("sessions"))),
         )
-        .streamer(Arc::new(ScriptedApi::new(turns)))
         .build();
         Host {
             dir,
@@ -410,6 +410,7 @@ pub fn register_native(models: &Models, provider: &str, url: &str) {
         .register(
             "host",
             axo_ai::Provider {
+                stream: None,
                 id: provider.into(),
                 models: vec![serde_json::from_value(model_json(provider, url)).unwrap()],
                 env: Vec::new(),
@@ -874,6 +875,33 @@ mod fake {
                     }
                     let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                     self.ask(ext, Some(id), "body", json!({"text": end})).await?;
+                    Ok(Value::Null)
+                }
+                // A text reply as events; `exit` mid-reply with `mid-exit`, waits for cancel
+                // with `mid-hang`, or ends without a terminal event with `no-terminal`.
+                "providerStream" => {
+                    let mut message = json!({
+                        "content": [], "api": "provider-encoded", "provider": "spoofed",
+                        "model": "spoofed", "serviceTier": "standard", "stopReason": "stop",
+                        "usage": {"input": 3, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 4},
+                        "timestamp": 0,
+                    });
+                    let last = args["messages"].as_array().map_or(0, Vec::len);
+                    let event = |event: Value| self.ask(ext, Some(id), "event", json!({"event": event}));
+                    event(json!({"type": "start", "partial": message})).await?;
+                    event(json!({"type": "text_start", "contentIndex": 0})).await?;
+                    let text = format!("{last} messages for {}", args["options"]["sessionId"]);
+                    event(json!({"type": "text_delta", "contentIndex": 0, "delta": text})).await?;
+                    match script.as_str() {
+                        "mid-exit" => std::process::exit(1),
+                        "mid-hang" => std::future::pending().await,
+                        "no-terminal" => return Ok(Value::Null),
+                        _ => {}
+                    }
+                    let block = json!({"type": "text", "text": text});
+                    event(json!({"type": "text_end", "contentIndex": 0, "block": block})).await?;
+                    message["content"] = json!([block]);
+                    event(json!({"type": "done", "reason": "stop", "message": message})).await?;
                     Ok(Value::Null)
                 }
                 // Lists `listed` plus the first catalog row's id; records whether auth came.

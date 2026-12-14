@@ -6,14 +6,14 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Wea
 
 use tokio::sync::watch;
 
-use crate::api::{ProviderTransport, RequestRewrite};
+use crate::api::{ProviderStream, ProviderTransport, RequestRewrite};
 use crate::auth::provider::{LoginInteraction, Provider, ProviderModels, ProviderUsage};
 use crate::auth::resolve::{
     ProviderAuth, RESERVED_CREDENTIAL_FIELDS, credential_source, resolve_auth,
 };
 use crate::auth::{Credential, CredentialSource, ModelAuth};
 use crate::error::Error;
-use crate::model::Model;
+use crate::model::{ApiKind, Model};
 
 use super::build::Loaded;
 use super::{Models, ProviderInfo, ProviderLayer, ProviderOrigin, Shared};
@@ -327,6 +327,16 @@ impl View {
 /// A winning provider whose models axo lists: its auth (and so its slot) and its listing.
 pub(super) type Lister = (Arc<ProviderAuth>, Arc<dyn ProviderModels>);
 
+impl View {
+    /// Whether `id`'s winning runtime provider in this view streams its own requests.
+    pub(super) fn streams(&self, id: &str) -> bool {
+        self.with_registry(|base, scope| {
+            Self::runtime(base, scope, id)
+                .is_some_and(|(registered, _)| registered.stream.is_some())
+        })
+    }
+}
+
 fn lister((registered, unavailable): (&Registered, Option<&str>)) -> Option<Lister> {
     let list = registered
         .list_models
@@ -340,8 +350,23 @@ struct Registered {
     models: Vec<Arc<Model>>,
     rewrite: Option<Arc<dyn RequestRewrite>>,
     transport: Option<Arc<dyn ProviderTransport>>,
+    stream: Option<Arc<dyn ProviderStream>>,
     list_models: Option<Arc<dyn ProviderModels>>,
     usage: Option<Arc<dyn ProviderUsage>>,
+}
+
+/// A provider-encoded model can only run through its provider's own stream.
+pub(super) fn require_stream(id: &str, models: &[Model], stream: bool) -> Result<(), Error> {
+    match models
+        .iter()
+        .find(|model| !stream && model.api == ApiKind::ProviderEncoded)
+    {
+        Some(model) => Err(Error::Config(format!(
+            "provider {id}: model {} is provider-encoded but the provider has no stream",
+            model.id
+        ))),
+        None => Ok(()),
+    }
 }
 
 impl Registered {
@@ -350,6 +375,7 @@ impl Registered {
             return Err(Error::Config("credential owner must not be empty".into()));
         }
         provider.validate()?;
+        require_stream(&provider.id, &provider.models, provider.stream.is_some())?;
         if provider.oauth_only && provider.login.is_none() {
             return Err(Error::Config(format!(
                 "provider {}: OAuth-only requires a login handler",
@@ -366,6 +392,7 @@ impl Registered {
             login,
             rewrite,
             transport,
+            stream,
             list_models,
             usage,
         } = provider;
@@ -386,6 +413,7 @@ impl Registered {
                 models: models.into_iter().map(Arc::new).collect(),
                 rewrite,
                 transport,
+                stream,
                 list_models,
                 usage,
             },
@@ -399,6 +427,7 @@ impl Registered {
             headers: BTreeMap::new(),
             rewrite: self.rewrite.clone(),
             transport: self.transport.clone(),
+            stream: self.stream.clone(),
             usage: self.usage.clone(),
             config_base_url: false,
         }
@@ -433,15 +462,33 @@ impl Provider {
                 "provider {id}: request metadata key {key:?} is empty or a reserved credential field"
             )));
         }
+        if self.stream.is_some() && (self.rewrite.is_some() || self.transport.is_some()) {
+            return Err(Error::Config(format!(
+                "provider {id}: a stream replaces rewrite and transport"
+            )));
+        }
         validate_models(id, &self.models)
     }
 }
 
-/// Every model names provider `id`, has a unique id, and has valid service tiers.
+/// Every model names provider `id`, has a unique id, and has valid service tiers, cache
+/// lifetimes and tool-change support.
 pub(super) fn validate_models(id: &str, models: &[Model]) -> Result<(), Error> {
     let mut seen = HashSet::new();
     for model in models {
         model.validate_service_tiers()?;
+        if model.tool_changes.is_some() && model.api != ApiKind::ProviderEncoded {
+            return Err(Error::Config(format!(
+                "provider {id}: model {}: toolChanges is only for provider-encoded models",
+                model.id
+            )));
+        }
+        if let Err(what) = model.check_prompt_cache() {
+            return Err(Error::Config(format!(
+                "provider {id}: model {}: {what}",
+                model.id
+            )));
+        }
         if model.provider != id {
             return Err(Error::Config(format!(
                 "provider {id}: model {} belongs to provider {}",
@@ -471,6 +518,7 @@ pub(super) struct Request {
     pub(super) headers: BTreeMap<String, String>,
     pub(super) rewrite: Option<Arc<dyn RequestRewrite>>,
     pub(super) transport: Option<Arc<dyn ProviderTransport>>,
+    pub(super) stream: Option<Arc<dyn ProviderStream>>,
     pub(super) usage: Option<Arc<dyn ProviderUsage>>,
     pub(super) config_base_url: bool,
 }
@@ -716,6 +764,7 @@ impl Models {
                     .unwrap_or_default(),
                 rewrite: None,
                 transport: None,
+                stream: None,
                 usage: None,
                 config_base_url: base.loaded.config_base_urls.contains(&key),
             })
@@ -932,6 +981,7 @@ mod tests {
                     .register(
                         "test",
                         Provider {
+                            stream: None,
                             id: "local".into(),
                             models: Vec::new(),
                             env: Vec::new(),

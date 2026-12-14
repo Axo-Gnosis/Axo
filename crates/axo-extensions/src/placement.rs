@@ -517,7 +517,8 @@ impl Shared {
             .map(|d| {
                 json!({
                     "id": d.id, "login": d.login, "rewrite": d.rewrite,
-                    "transport": d.transport, "listModels": d.list_models,
+                    "transport": d.transport, "stream": d.stream,
+                    "listModels": d.list_models,
                 })
             })
             .collect();

@@ -1,5 +1,6 @@
 //! axo's LLM layer: the message model, streaming provider adapters, the model catalog
-//! and auth. A port of pi's `@earendil-works/pi-ai` (v1.3.0).
+//! and auth. A port of pi's `@earendil-works/pi-ai` that loosely tracks it; `plan/pi/sync.md`
+//! records the pi commit each area was last reconciled with and where axo differs on purpose.
 
 pub mod api;
 pub mod auth;
@@ -26,8 +27,9 @@ pub use api::google::GoogleApi;
 pub use api::http::DEFAULT_IDLE_TIMEOUT;
 pub use api::openai_responses::ResponsesApi;
 pub use api::{
-    Api, CacheRetention, ProviderRequest, ProviderResponse, ProviderTransport, RequestContext,
-    RequestRewrite, ResponseObserver, SimpleStreamOptions, StreamOptions, Streamer, ToolChoice,
+    Api, CacheRetention, ProviderRequest, ProviderResponse, ProviderStream, ProviderStreamRequest,
+    ProviderTransport, RequestContext, RequestRewrite, ResponseObserver, SimpleStreamOptions,
+    StreamOptions, Streamer, ToolChoice, error_event, idle_events,
 };
 pub use auth::provider::{
     AccountUsage, DeviceCode, LoginInteraction, LoginOption, LoginPrompt, LoginSelect,
@@ -39,7 +41,10 @@ pub use auth::{Credential, CredentialSource, CredentialStore, ModelAuth};
 pub use error::Error;
 pub use event::{Accumulator, AssistantEvent};
 pub use json::parse_streaming;
-pub use model::{ApiKind, Compat, Cost, CostTier, InputKind, Model, ThinkingLevelMap};
+pub use model::{
+    ApiKind, Compat, Cost, CostTier, InputKind, Model, ModelPromptCache, PromptCacheKeyMode,
+    ThinkingLevelMap,
+};
 pub use models::config::ModelsConfig;
 pub use models::{Models, ModelsOptions, ProviderInfo, ProviderLayer, ProviderOrigin};
 pub use overflow::{is_context_overflow, is_overflow_diagnostic, is_recoverable_length};

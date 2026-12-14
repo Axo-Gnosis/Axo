@@ -34,7 +34,11 @@ pub fn estimate_blocks_tokens(content: &[UserBlock]) -> u64 {
 /// describes the prefix, plus estimates for the messages after it.
 pub(crate) fn estimate_context_tokens(messages: &[Message]) -> u64 {
     let context_tokens = |usage: &Usage| match usage.total_tokens {
-        0 => usage.input + usage.output + usage.cache_read + usage.cache_write,
+        0 => usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write),
         total => total,
     };
     let mut latest_prefix_timestamp = i64::MIN;

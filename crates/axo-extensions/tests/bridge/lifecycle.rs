@@ -33,6 +33,7 @@ pub const CASES: &[Case] = &[
     case!(setup_failure_recovers_on_the_next_configure),
     case!(reload_replaces_a_warm_runner),
     case!(extension_transport_streams_the_response),
+    case!(extension_stream_carries_events_for_a_provider_encoded_model),
     case!(extension_lists_models_after_login),
 ];
 
@@ -853,6 +854,76 @@ async fn extension_transport_streams_the_response() {
     host.script("lab-provider", "send", "mid-exit");
     let text = super::error_text(&request(&host, "lab").await);
     assert!(text.contains("provider unavailable"), "{text}");
+    extensions.shutdown().await;
+}
+
+async fn extension_stream_carries_events_for_a_provider_encoded_model() {
+    let host = Host::new().await;
+    let mut model = crate::common::model_json("lab", "");
+    model["api"] = "provider-encoded".into();
+    flagged_package(
+        &host,
+        serde_json::json!({"models": [model], "stream": true}),
+    );
+    let extensions = host.manager();
+    extensions
+        .configure(&enabled(&[("lab-provider", None)]))
+        .await
+        .unwrap();
+
+    // The events arrive in order, and axo stamps the identity the runner got wrong.
+    let event = request(&host, "lab").await;
+    let AssistantEvent::Done { message, .. } = &event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(message.text(), "1 messages for null");
+    assert_eq!(
+        (message.provider.as_str(), message.model.as_str()),
+        ("lab", "m")
+    );
+    assert_eq!(message.usage.input, 3);
+    assert_eq!(host.calls("lab-provider"), ["activate", "providerStream"]);
+
+    // A reply that ends without a terminal event is an error that keeps the partial text.
+    host.script("lab-provider", "providerStream", "no-terminal");
+    let event = request(&host, "lab").await;
+    assert_eq!(
+        super::error_text(&event),
+        "Provider stream ended without a terminal event"
+    );
+
+    // Cancelling the stream withdraws the call.
+    host.script("lab-provider", "providerStream", "mid-hang");
+    let model = find(&host.models, "lab").unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stopper = cancel.clone();
+    let calls = host.calls("lab-provider").len();
+    let (event, _) = tokio::join!(super::stream_with(&host.models, &model, cancel), async {
+        host.wait_calls("lab-provider", calls + 1).await;
+        stopper.cancel();
+    });
+    let AssistantEvent::Error { reason, .. } = &event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(*reason, axo_ai::StopReason::Aborted);
+    wait_for("cancel frame", || {
+        host.canceled("lab-provider") == ["providerStream"]
+    })
+    .await;
+
+    // A runner exit mid-reply fails it without a retry.
+    host.script("lab-provider", "providerStream", "mid-exit");
+    let event = request(&host, "lab").await;
+    assert!(
+        super::error_text(&event).contains("the runner stopped"),
+        "{event:?}"
+    );
+    let AssistantEvent::Error { message, .. } = &event else {
+        unreachable!()
+    };
+    assert!(!axo_ai::is_retryable_error(message));
+    // What streamed before the exit is kept.
+    assert_eq!(message.text(), "1 messages for null");
     extensions.shutdown().await;
 }
 

@@ -1228,3 +1228,73 @@ async fn reopening_old_terminal_response_uses_new_identity_before_classification
         )));
     }
 }
+
+#[tokio::test]
+async fn provider_encoded_session_reopens_and_replays_provider_owned_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = reply_text("one");
+    first.content.insert(
+        0,
+        AssistantBlock::Thinking {
+            thinking: String::new(),
+            replay: Some(axo_ai::ReasoningReplay::ProviderOwned(
+                json!({"blob": "b1"}),
+            )),
+            redacted: false,
+        },
+    );
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(first),
+            ScriptedTurn::Reply(reply_text("two")),
+        ],
+    )
+    .await;
+    // The same rows, now encoded by the provider itself.
+    let mut encoded = (*host.models.lookup("test", "m").unwrap()).clone();
+    encoded.api = axo_ai::ApiKind::ProviderEncoded;
+    host.models.unregister("test");
+    host.models
+        .register(
+            "script",
+            axo_ai::Provider {
+                id: "test".into(),
+                models: vec![encoded],
+                env: Vec::new(),
+                requires_key: false,
+                oauth_only: false,
+                request_metadata_keys: Vec::new(),
+                login: None,
+                rewrite: None,
+                transport: None,
+                stream: Some(axo_ai::testing::scripted_stream(host.api.clone())),
+                list_models: None,
+                usage: None,
+            },
+        )
+        .unwrap();
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(session.prompt("first")).await.unwrap();
+    assert_eq!(session.model().api, axo_ai::ApiKind::ProviderEncoded);
+    let session = common::reopen(&host.axo, session, || options(dir.path())).await;
+    within(session.prompt("second")).await.unwrap();
+    let requests = host.api.requests();
+    let replayed = requests[1]
+        .transcript
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant.content[0].clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            &replayed,
+            AssistantBlock::Thinking { replay: Some(axo_ai::ReasoningReplay::ProviderOwned(value)), .. }
+                if value == &json!({"blob": "b1"})
+        ),
+        "{replayed:?}"
+    );
+}

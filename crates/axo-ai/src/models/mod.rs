@@ -9,6 +9,7 @@ pub mod rules;
 
 mod build;
 mod feeds;
+mod guard;
 mod listing;
 mod registry;
 mod stream;

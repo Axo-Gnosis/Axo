@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 
 use crate::error::Error;
 use crate::model::{
-    ApiKind, CostTier, InputKind, Model, STANDARD_TIER_MULTIPLIER_ERROR, ThinkingLevelMap,
+    ApiKind, CostTier, InputKind, Model, ModelPromptCache, STANDARD_TIER_MULTIPLIER_ERROR,
+    ThinkingLevelMap,
 };
 use crate::types::ServiceTier;
 
@@ -27,6 +28,30 @@ pub struct ModelsConfig {
 }
 
 impl ModelsConfig {
+    /// A provider-encoded model has no wire axo can send; only a registered provider with
+    /// its own stream can serve one.
+    pub(crate) fn reject_provider_encoded(&self) -> Result<(), Error> {
+        let encoded = |api: Option<ApiKind>| api == Some(ApiKind::ProviderEncoded);
+        for provider in self.providers.values() {
+            if encoded(provider.api)
+                || provider
+                    .models
+                    .iter()
+                    .flatten()
+                    .any(|model| encoded(model.patch.api))
+                || provider
+                    .model_overrides
+                    .values()
+                    .any(|patch| encoded(patch.api))
+            {
+                return Err(Error::Config(
+                    "models.jsonc: api \"provider-encoded\" needs a registered provider; it cannot be configured".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parse `models.jsonc` text (comments and trailing commas allowed). Empty text is
     /// the default config.
     pub fn parse_jsonc(text: &str) -> Result<ModelsConfig, Error> {
@@ -97,6 +122,12 @@ pub struct ModelPatch {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub prompt_cache: Option<ModelPromptCache>,
+    #[serde(default)]
+    pub rank: Option<i32>,
+    #[serde(default)]
+    pub label: Option<String>,
     /// Raw config values, resolved at request time.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
@@ -181,6 +212,19 @@ impl ModelPatch {
         }
         if let Some(max_tokens) = self.max_tokens {
             model.max_tokens = max_tokens;
+        }
+        if let Some(cache) = self.prompt_cache {
+            model.prompt_cache = Some(cache);
+        }
+        // Also after a patched `api`: the row's own `warm` may not fit the new wire.
+        model
+            .check_prompt_cache()
+            .map_err(|what| Error::Config(what.into()))?;
+        if let Some(rank) = self.rank {
+            model.rank = Some(rank);
+        }
+        if let Some(label) = &self.label {
+            model.label = Some(label.clone());
         }
         headers.extend(self.headers.iter().map(|(k, v)| (k.clone(), v.clone())));
         merge_compat(model, self.compat.as_ref())

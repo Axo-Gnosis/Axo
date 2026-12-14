@@ -59,6 +59,10 @@ pub struct ProviderDecl {
     pub rewrite: bool,
     #[serde(default)]
     pub transport: bool,
+    /// The extension streams this provider's requests itself; excludes `rewrite` and
+    /// `transport`.
+    #[serde(default)]
+    pub stream: bool,
     #[serde(default)]
     pub list_models: bool,
 }
@@ -71,6 +75,7 @@ impl ProviderDecl {
     /// The catalog metadata alone, without callbacks.
     pub fn provider(&self) -> Provider {
         Provider {
+            stream: None,
             id: self.id.clone(),
             models: self.models.clone(),
             env: self.env.clone(),
@@ -368,6 +373,23 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
             decl.provider()
                 .validate()
                 .map_err(|error| error.to_string())?;
+            if decl.stream && (decl.rewrite || decl.transport) {
+                return Err(format!(
+                    "provider {:?}: a stream replaces rewrite and transport",
+                    decl.id
+                ));
+            }
+            if !decl.stream
+                && let Some(model) = decl
+                    .models
+                    .iter()
+                    .find(|model| model.api == axo_ai::ApiKind::ProviderEncoded)
+            {
+                return Err(format!(
+                    "provider {:?}: model {} is provider-encoded but the provider declares no stream",
+                    decl.id, model.id
+                ));
+            }
             if decl.oauth_only && !decl.login {
                 return Err(format!(
                     "OAuth-only provider {:?} must declare login",
@@ -780,6 +802,19 @@ mod tests {
                 true,
             ),
             (json!({ "id": "missing-login", "oauthOnly": true }), false),
+            (json!({ "id": "streams", "stream": true }), true),
+            (
+                json!({ "id": "both", "stream": true, "transport": true }),
+                false,
+            ),
+            (
+                json!({ "id": "encoded", "models": [{
+                    "id": "m", "name": "m", "api": "provider-encoded", "provider": "encoded",
+                    "baseUrl": "", "reasoning": false, "input": ["text"],
+                    "contextWindow": 1000, "maxTokens": 100,
+                }] }),
+                false,
+            ),
             (
                 json!({
                     "id": "keyless", "oauthOnly": true, "login": true, "requiresKey": false

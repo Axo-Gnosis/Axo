@@ -405,10 +405,7 @@ async fn registry_clamp_preserves_mode_restore() {
         "api":"openai-completions", "baseUrl":"http://127.0.0.1:9/v1",
         "models":[{"id":"m","reasoning":true}, {"id":"planner","reasoning":false}]
     }}});
-    host.models
-        .reload(serde_json::from_value(config).unwrap(), false)
-        .await
-        .unwrap();
+    host.reload(config).await;
     within(session.prompt("Plan.")).await.unwrap();
     assert_eq!(session.model().id, "planner");
     assert_eq!(session.thinking(), ThinkingLevel::Off);

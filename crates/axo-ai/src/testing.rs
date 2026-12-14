@@ -12,13 +12,69 @@ use futures::stream::{self, BoxStream};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{ABORTED, SimpleStreamOptions, Streamer};
+use crate::api::{ABORTED, ProviderStream, ProviderStreamRequest, SimpleStreamOptions, Streamer};
+use crate::auth::provider::Provider;
 use crate::event::AssistantEvent;
 use crate::model::{ApiKind, Compat, Cost, InputKind, Model};
+use crate::models::Models;
 use crate::transcript::Transcript;
 use crate::types::{
     AssistantBlock, AssistantMessage, ServiceTier, StopReason, ToolCall, Usage, now_ms,
 };
+
+/// `streamer` (such as a [`ScriptedApi`]) as a provider's own stream.
+pub fn scripted_stream(
+    streamer: std::sync::Arc<dyn Streamer>,
+) -> std::sync::Arc<dyn ProviderStream> {
+    std::sync::Arc::new(Scripted(streamer))
+}
+
+struct Scripted(std::sync::Arc<dyn Streamer>);
+
+impl ProviderStream for Scripted {
+    fn stream(
+        &self,
+        model: &Model,
+        transcript: Transcript,
+        request: ProviderStreamRequest,
+        cancel: CancellationToken,
+    ) -> BoxStream<'static, AssistantEvent> {
+        self.0.stream(model, transcript, request.options, cancel)
+    }
+}
+
+/// Answers every model `models` lists now from `streamer` instead of the network: each
+/// provider is registered again as a keyless runtime provider (owner `script`) with the
+/// same models and `streamer` as its stream. A registration hides later `Models::reload`
+/// changes to its provider; `Models::unregister` it and call this again to pick them up.
+pub fn serve_scripted(models: &Models, streamer: std::sync::Arc<dyn Streamer>) {
+    let mut providers: HashMap<String, Vec<Model>> = HashMap::new();
+    for model in models.all().iter() {
+        providers
+            .entry(model.provider.clone())
+            .or_default()
+            .push(Model::clone(model));
+    }
+    for (id, models_) in providers {
+        let provider = Provider {
+            id,
+            models: models_,
+            env: Vec::new(),
+            requires_key: false,
+            oauth_only: false,
+            request_metadata_keys: Vec::new(),
+            login: None,
+            rewrite: None,
+            transport: None,
+            stream: Some(scripted_stream(streamer.clone())),
+            list_models: None,
+            usage: None,
+        };
+        models
+            .register("script", provider)
+            .expect("listed models are valid");
+    }
+}
 
 /// A keyless model with stable limits for deterministic scripted sessions.
 pub fn scripted_model() -> Model {
@@ -42,6 +98,10 @@ pub fn fixture_model(
     context_window: u64,
 ) -> Model {
     Model {
+        prompt_cache: None,
+        tool_changes: None,
+        rank: None,
+        label: None,
         id: id.into(),
         name: name.into(),
         api,
@@ -162,6 +222,20 @@ pub fn read_http_request_parts(stream: &mut TcpStream) -> (String, serde_json::V
     (
         String::from_utf8(bytes[..head_end].to_vec()).unwrap(),
         serde_json::from_slice(&bytes[body_start..body_start + length]).unwrap(),
+    )
+}
+
+/// A complete HTTP response whose body is `frames` as server-sent `data:` events, closed
+/// by `data: [DONE]` when `done`. For [`serve_http`].
+pub fn sse_response(frames: &[Value], done: bool) -> String {
+    let body: String = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .chain(done.then(|| "data: [DONE]\n\n".to_owned()))
+        .collect();
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     )
 }
 
@@ -363,9 +437,10 @@ fn reply_events(message: AssistantMessage) -> Vec<AssistantEvent> {
             }
         }
     }
-    events.push(AssistantEvent::Done {
-        reason: message.stop_reason,
-        message,
+    let reason = message.stop_reason;
+    events.push(match reason {
+        StopReason::Error | StopReason::Aborted => AssistantEvent::Error { reason, message },
+        _ => AssistantEvent::Done { reason, message },
     });
     events
 }

@@ -639,7 +639,11 @@ impl Run<'_> {
                 transcript,
                 options,
                 started: sent_at,
-                prompt_tokens: usage.input + usage.cache_read + usage.cache_write,
+                // A provider stream reports usage unchecked.
+                prompt_tokens: usage
+                    .input
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_write),
             })));
         }
         Ok(Some((message, model)))

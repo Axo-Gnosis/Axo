@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use crate::api::{ProviderTransport, RequestRewrite};
+use crate::api::{ProviderStream, ProviderTransport, RequestRewrite};
 use crate::auth::{Credential, ModelAuth};
 use crate::error::Error;
 use crate::model::Model;
@@ -30,6 +30,9 @@ pub struct Provider {
     pub rewrite: Option<Arc<dyn RequestRewrite>>,
     /// Sends this provider's requests instead of axo's HTTP client. Runs after `rewrite`.
     pub transport: Option<Arc<dyn ProviderTransport>>,
+    /// Streams this provider's requests itself, for every model it has; axo's adapters do
+    /// not run. Excludes `rewrite` and `transport`. Required by provider-encoded models.
+    pub stream: Option<Arc<dyn ProviderStream>>,
     /// Supplies the provider's models at runtime; `models` is then the list used until the
     /// first successful listing and after logout.
     pub list_models: Option<Arc<dyn ProviderModels>>,
@@ -169,6 +172,17 @@ pub struct DeviceCode {
     pub verification_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_in_seconds: Option<u64>,
+    /// Offer to open the verification URL when the user confirms. Hosts may ignore it.
+    #[serde(default = "yes")]
+    pub open_browser_on_confirm: bool,
+    /// Offer to copy the code, replacing the clipboard, when the user confirms. Hosts may
+    /// ignore it.
+    #[serde(default = "yes")]
+    pub copy_code_on_confirm: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Type)]
@@ -186,6 +200,10 @@ pub struct LoginPrompt {
 pub struct LoginSelect {
     pub message: String,
     pub options: Vec<LoginOption>,
+    /// The option (a `LoginOption::id`) a host may pick without asking, such as a browser
+    /// login over a headless one. Hosts that ignore it ask as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Type)]

@@ -51,6 +51,7 @@ fn model(provider: &str, id: &str, api: ApiKind, base_url: &str) -> Model {
 
 fn provider(id: &str, models: Vec<Model>) -> Provider {
     Provider {
+        stream: None,
         id: id.into(),
         models,
         env: Vec::new(),
@@ -2307,4 +2308,94 @@ async fn request_metadata_keys_reject_reserved_names_and_non_string_logins() {
         Err(Error::Auth(_))
     ));
     assert_eq!(store.get(&slot).await.unwrap(), Some(working));
+}
+
+#[tokio::test]
+async fn responses_carry_effort_in_configuration_updates_and_session_headers() {
+    let mut model = model("lab", "only", ApiKind::OpenAiResponses, "http://unused");
+    model.reasoning = true;
+    model.compat.supports_mid_convo_effort = Some(true);
+    let mut earlier = axo_ai::AssistantMessage::empty(&model);
+    earlier.content.push(axo_ai::AssistantBlock::Text {
+        text: "hi".into(),
+        text_signature: None,
+    });
+    earlier.provider_thinking_level = Some("low".into());
+    let user = |text: &str| {
+        Message::User(axo_ai::UserMessage {
+            content: vec![axo_ai::UserBlock::Text { text: text.into() }],
+            timestamp: 0,
+        })
+    };
+    let messages = vec![user("a"), Message::Assistant(earlier), user("b")];
+    let run = |model: Model, thinking, cache_retention| {
+        let messages = messages.clone();
+        async move {
+            let transport = Arc::new(ScriptedTransport::default());
+            transport
+                .attempts
+                .lock()
+                .unwrap()
+                .push_back(Attempt::Sse(RESPONSES_COMPLETED));
+            let events = ResponsesApi::new(reqwest::Client::new())
+                .stream(
+                    &model,
+                    Transcript::new(messages),
+                    StreamOptions {
+                        simple: SimpleStreamOptions {
+                            thinking,
+                            cache_retention,
+                            session_id: Some("session-1".into()),
+                            ..Default::default()
+                        },
+                        transport: Some(transport.clone()),
+                        ..Default::default()
+                    },
+                    CancellationToken::new(),
+                )
+                .collect::<Vec<_>>()
+                .await;
+            let Some(AssistantEvent::Done { message, .. }) = events.into_iter().last() else {
+                panic!("not done");
+            };
+            let (request, _) = transport.seen.lock().unwrap().pop().unwrap();
+            (request, message)
+        }
+    };
+
+    let (request, message) = run(
+        model.clone(),
+        axo_ai::ThinkingLevel::High,
+        axo_ai::CacheRetention::Short,
+    )
+    .await;
+    let update =
+        |effort: &str| json!({"type": "configuration_update", "reasoning": {"effort": effort}});
+    let input = request.body["input"].as_array().unwrap();
+    assert_eq!(input[1], update("low"));
+    assert_eq!(input.last().unwrap(), &update("high"));
+    assert_eq!(request.body["reasoning"]["effort"], "medium");
+    assert_eq!(message.provider_thinking_level.as_deref(), Some("high"));
+    assert_eq!(request.headers["session-id"], "session-1");
+    assert_eq!(request.headers["x-client-request-id"], "session-1");
+    assert_eq!(request.body["prompt_cache_key"], "session-1");
+
+    // Unflagged rows send the level as the request effort; without a cache the session
+    // id is not sent at all.
+    model.compat.supports_mid_convo_effort = None;
+    let (request, message) = run(
+        model,
+        axo_ai::ThinkingLevel::High,
+        axo_ai::CacheRetention::None,
+    )
+    .await;
+    assert!(
+        !request.body["input"]
+            .to_string()
+            .contains("configuration_update")
+    );
+    assert_eq!(request.body["reasoning"]["effort"], "high");
+    assert_eq!(message.provider_thinking_level, None);
+    assert!(request.headers.get("session-id").is_none());
+    assert!(request.body.get("prompt_cache_key").is_none());
 }

@@ -278,6 +278,16 @@ pub enum ReasoningReplay {
     ReasoningDetails(Value),
     /// Google `thoughtSignature` of a thought part.
     GoogleThoughtSignature(String),
+    /// GitHub Copilot `reasoning_opaque`, with the delta field the reasoning text
+    /// arrived in, if any.
+    ReasoningOpaque {
+        opaque: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+    },
+    /// Replay data only the producing provider understands: stored as is and returned
+    /// unchanged to the same provider, API and model.
+    ProviderOwned(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
@@ -316,6 +326,8 @@ impl Default for Usage {
 
 impl std::ops::AddAssign<&Usage> for Usage {
     fn add_assign(&mut self, next: &Usage) {
+        // Rollups start from `Usage::default()`, which must not decide the flag.
+        let fresh = self.total_tokens == 0 && self.cost.is_some_and(|cost| cost.total == 0.0);
         self.input = self.input.saturating_add(next.input);
         self.output = self.output.saturating_add(next.output);
         self.cache_read = self.cache_read.saturating_add(next.cache_read);
@@ -334,6 +346,11 @@ impl std::ops::AddAssign<&Usage> for Usage {
                 a.cache_read += b.cache_read;
                 a.cache_write += b.cache_write;
                 a.total += b.total;
+                a.total_from_provider = if fresh {
+                    b.total_from_provider
+                } else {
+                    a.total_from_provider && b.total_from_provider
+                };
                 Some(a)
             }
             _ => None,
@@ -350,6 +367,10 @@ pub struct UsageCost {
     pub cache_read: f64,
     pub cache_write: f64,
     pub total: f64,
+    /// `total` is the amount the provider billed, not the sum of the components, which
+    /// stay catalog estimates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub total_from_provider: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]

@@ -16,13 +16,14 @@
 //                                              While the socket is blocked an unsent pong is
 //                                              replaced by the newest one; any pong proves liveness.
 // Rust -> runner methods (arguments supplied by the same-build parent):
-//   activate {entry,dataDir,providers:[{id,login,rewrite,transport,listModels}],
+//   activate {entry,dataDir,providers:[{id,login,rewrite,transport,stream,listModels}],
 //             session:{tools:[{name,..}],schemes:[{name,..}],commands:[{name,..}],
 //                      toolPolicy:["before"|"after"],spawnHook,events},
 //             methods:{<object>:[<invokable method>]}} -> null
 //   login {provider} -> Credential; refresh {provider,credential} -> Credential;
 //   rewrite {provider,model,request} -> ProviderRequest
 //   send {provider,model,request,context} -> null once the body is sent (context: SDK RequestContext)
+//   providerStream {provider,model,messages,options,auth} -> null once the reply is sent
 //   listModels {provider,auth} -> Model[]
 //   tool {tool,session,invocation,call:{id,name,arguments}} -> {content,details?,isError?,terminate?}
 //   policyBefore {scope,cx:{assistantMessage,toolCall}} -> null | {block:true,reason?,terminate?}
@@ -35,10 +36,12 @@
 //   stream {sub,event} | {sub,lagged} | {sub,closed:true} -> null
 // Runner -> Rust methods with `parent` = a live call of the same `ext`:
 //   under login: openUrl {url,instructions?} -> null; deviceCode {userCode,verificationUrl,
-//   expiresInSeconds?} -> null; prompt {message,placeholder?,secret} -> string;
-//   select {message,options:[{id,label}]} -> string; progress {message} -> null.
+//   expiresInSeconds?,openBrowserOnConfirm?,copyCodeOnConfirm?} -> null;
+//   prompt {message,placeholder?,secret} -> string;
+//   select {message,options:[{id,label}],default?} -> string; progress {message} -> null.
 //   under tool: update {content,details?} -> null; invoke {object:"tools",method,args} -> method result.
 //   under send: head {status,headers:[[name,value]]} -> null (once, first); body {text} -> null.
+//   under providerStream: event {event} -> null (event: SDK AssistantEvent).
 //   under listModels: catalog {provider} -> Model[].
 // A login replies only after every display/progress callback it made was acknowledged; an
 // error reply to one fails the login. A tool replies only after every update it sent was
@@ -68,6 +71,7 @@ import type {
   Handlers,
   HostHandle,
   LoginInteraction,
+  Message_Serialize,
   Model,
   ModelAuth,
   ModelsHandle,
@@ -79,6 +83,7 @@ import type {
   SeqEntry,
   SessionHandle,
   SessionStreamEvent,
+  SimpleStreamOptions_Serialize,
   SpawnContext,
   SpawnHook,
   ToolHandler,
@@ -432,6 +437,7 @@ const handlers: Record<string, Handler> = {
   refresh: providerCall,
   rewrite: providerCall,
   send: providerCall,
+  providerStream: providerCall,
   listModels: providerCall,
   async tool(id, call, raw) {
     const args = raw as ToolRunArgs;
@@ -558,6 +564,8 @@ async function providerCall(id: string, call: Call, raw: unknown): Promise<unkno
     request: ProviderRequest;
     context: RequestContext;
     auth: ModelAuth | null;
+    messages: Message_Serialize[];
+    options: SimpleStreamOptions_Serialize;
   };
   const handlers = extensions.get(ext)?.providers.get(args.provider);
   switch (method) {
@@ -589,6 +597,22 @@ async function providerCall(id: string, call: Call, raw: unknown): Promise<unkno
       );
       if (!Array.isArray(models)) invalidReply();
       return models;
+    }
+    case "providerStream": {
+      if (!handlers?.stream) throw new Fail("unsupported");
+      const parent: Parent = { id, signal };
+      const events = handlers.stream(
+        freeze(args.model),
+        { messages: args.messages, options: args.options, auth: freeze(args.auth ?? { headers: {} }) },
+        signal,
+      );
+      // Each event is acknowledged before the next is read (backpressure). Nothing is read
+      // after the terminal event: leaving the loop closes the iterable.
+      for await (const event of events) {
+        await callHost(ext, "event", { event }, parent);
+        if (event?.type === "done" || event?.type === "error") break;
+      }
+      return null;
     }
     default: {
       if (!handlers?.send) throw new Fail("unsupported");
@@ -832,7 +856,9 @@ function single<T>(value: unknown, declared: boolean, bind: (handler: unknown) =
   return (value === undefined ? undefined : bind(value)) ?? fail();
 }
 
-type DeclaredProvider = { id: string; login: boolean; rewrite: boolean; transport: boolean; listModels: boolean };
+type DeclaredProvider = {
+  id: string; login: boolean; rewrite: boolean; transport: boolean; stream: boolean; listModels: boolean;
+};
 
 function providers(value: unknown, declared: DeclaredProvider[]): Map<string, ProviderHandlers> {
   const returned: Frame =
@@ -843,7 +869,7 @@ function providers(value: unknown, declared: DeclaredProvider[]): Map<string, Pr
   const out = new Map<string, ProviderHandlers>();
   for (const p of declared) {
     const value = Object.hasOwn(returned, p.id) ? returned[p.id] : undefined;
-    if (value === undefined && !p.login && !p.rewrite && !p.transport && !p.listModels) continue;
+    if (value === undefined && !p.login && !p.rewrite && !p.transport && !p.stream && !p.listModels) continue;
     if (typeof value !== "object" || value === null) fail();
     const h = value as Record<string, unknown>;
     const wants: Record<string, boolean> = {
@@ -851,6 +877,7 @@ function providers(value: unknown, declared: DeclaredProvider[]): Map<string, Pr
       refresh: p.login,
       rewrite: p.rewrite,
       send: p.transport,
+      stream: p.stream,
       listModels: p.listModels,
     };
     for (const key of Object.keys(h)) {
@@ -987,6 +1014,8 @@ function interaction(ext: string, parent: Parent, notices: { pending: Set<Promis
   };
   const optional = (value: unknown, what: string): string | undefined =>
     value === undefined ? undefined : local(typeof value === "string", what, value as string);
+  const flag = (value: unknown, what: string): boolean | undefined =>
+    value === undefined ? undefined : local(typeof value === "boolean", what, value as boolean);
   return {
     openUrl: (url, instructions) =>
       notify("openUrl", () => ({
@@ -1004,6 +1033,8 @@ function interaction(ext: string, parent: Parent, notices: { pending: Set<Promis
             expires == null
               ? expires
               : local(Number.isSafeInteger(expires) && expires >= 0, "deviceCode expiresInSeconds", expires),
+          openBrowserOnConfirm: flag(c.openBrowserOnConfirm, "deviceCode openBrowserOnConfirm"),
+          copyCodeOnConfirm: flag(c.copyCodeOnConfirm, "deviceCode copyCodeOnConfirm"),
         };
       }),
     async prompt(prompt, signal) {
@@ -1030,10 +1061,12 @@ function interaction(ext: string, parent: Parent, notices: { pending: Set<Promis
           label: local(typeof o.label === "string", "select option label", o.label),
         };
       });
+      const chosen = optional(s.default ?? undefined, "select default");
+      local(chosen === undefined || options.some((o) => o.id === chosen), "select default", chosen);
       return answer(
         await ask(
           "select",
-          { message: local(typeof s.message === "string", "select message", s.message), options },
+          { message: local(typeof s.message === "string", "select message", s.message), options, default: chosen },
           signal,
         ),
       );

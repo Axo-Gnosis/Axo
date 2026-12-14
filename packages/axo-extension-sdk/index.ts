@@ -22,8 +22,9 @@
 // match both ways:
 // - `providers` is keyed by the provider IDs declared there. A provider declared with
 //   `"login": true` must supply both `login` and `refresh`; `"rewrite": true` requires
-//   `rewrite`, `"transport": true` requires `send`, `"listModels": true` requires
-//   `listModels`. A provider with none of these flags may omit its handler entry.
+//   `rewrite`, `"transport": true` requires `send`, `"stream": true` requires `stream`,
+//   `"listModels": true` requires `listModels`. A provider with none of these flags may omit
+//   its handler entry.
 // - `tools`, `schemes` and `commands` are keyed by the declared names, one handler each.
 // - `toolPolicy` is present exactly when the manifest's `"toolPolicy"` lists hooks, and defines
 //   exactly the listed hooks (`"before"`, `"after"`). `spawnHook` and `onEntry` are present
@@ -31,11 +32,11 @@
 // Unknown keys, undeclared names and missing handlers fail activation.
 
 import type {
-  AfterToolCall, AssistantEvent, BeforeToolCall, CompletionDetails, CompletionRequest, CredentialInput, CredentialOutput,
-  DeviceCodeInput, Host, HostErrorCode, HostLifecycle, LoginPromptInput, LoginSelectInput, Model, ModelAuth, Models,
-  PolicyBlockInput, PolicyOverrideInput, RequestContext, SchemeResolutionInput, SeqEntry, Session, SessionEvent,
-  SessionEventKind, SpawnContext, SpawnReplyInput, ToolCall, ToolResultInput, ToolScope, Tools,
-  UserBlock, Value,
+  AfterToolCall, AssistantEvent, AssistantEventInput, BeforeToolCall, CompletionDetails, CompletionRequest,
+  CredentialInput, CredentialOutput, DeviceCodeInput, Host, HostErrorCode, HostLifecycle, LoginPromptInput,
+  LoginSelectInput, Message_Serialize, Model, ModelAuth, Models, PolicyBlockInput, PolicyOverrideInput, RequestContext,
+  SchemeResolutionInput, SeqEntry, Session, SessionEvent, SessionEventKind, SimpleStreamOptions_Serialize, SpawnContext,
+  SpawnReplyInput, ToolCall, ToolResultInput, ToolScope, Tools, UserBlock, Value,
 } from "./bindings.ts";
 export type * from "./bindings.ts";
 
@@ -105,6 +106,28 @@ interface TransportHandler {
   send?(model: Readonly<Model>, request: ProviderRequest, context: RequestContext, signal: AbortSignal): Promise<Response>;
 }
 
+interface StreamHandler {
+  /**
+   * Performs the whole request and yields axo's events: `start`, then each block's start,
+   * deltas and end, then exactly one `done` or `error`. axo runs no adapter, rewrite or
+   * transport for this provider; it stamps the model identity on `start` and the terminal
+   * message, and ends the reply with an error when the order is broken or the iterable ends
+   * without a terminal event. Report a provider failure as an `error` event whose message
+   * has `failure` filled, so axo can decide on a retry. `signal` aborts when axo drops the
+   * reply.
+   */
+  stream?(model: Readonly<Model>, request: ProviderStreamRequest, signal: AbortSignal): AsyncIterable<AssistantEventInput>;
+}
+
+/** What a provider stream receives. */
+export interface ProviderStreamRequest {
+  /** The transcript, already adapted for this model. */
+  messages: Message_Serialize[];
+  options: SimpleStreamOptions_Serialize;
+  /** The provider's resolved credential; without one, only empty `headers`. */
+  auth: Readonly<ModelAuth>;
+}
+
 interface ListModelsHandler {
   /** The provider's current models, each naming this provider; a rejection keeps the list axo has. */
   listModels?(request: ModelsRequest, signal: AbortSignal): Promise<Model[]>;
@@ -118,7 +141,7 @@ export interface ModelsRequest {
   catalog(provider: string): Promise<Model[]>;
 }
 
-export type ProviderHandlers = LoginHandlers & RewriteHandler & TransportHandler & ListModelsHandler;
+export type ProviderHandlers = LoginHandlers & RewriteHandler & TransportHandler & StreamHandler & ListModelsHandler;
 
 // ---- Sessions ----
 

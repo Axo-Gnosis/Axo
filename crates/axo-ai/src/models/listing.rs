@@ -10,7 +10,7 @@ use crate::auth::resolve::resolve_auth;
 use crate::error::Error;
 use crate::model::Model;
 
-use super::registry::{Listed, Lister, View, validate_models};
+use super::registry::{Listed, Lister, View, require_stream, validate_models};
 use super::{Shared, catalog};
 
 const FILE: &str = "provider-models.json";
@@ -86,7 +86,9 @@ impl View {
                 return;
             }
         };
-        if let Err(error) = validate_models(&id, &models) {
+        if let Err(error) = validate_models(&id, &models)
+            .and_then(|()| require_stream(&id, &models, self.streams(&id)))
+        {
             tracing::warn!(
                 "model listing for provider {id} is invalid, keeping its previous models: {error}"
             );

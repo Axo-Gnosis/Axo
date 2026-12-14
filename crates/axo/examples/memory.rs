@@ -68,14 +68,14 @@ async fn main() -> Result<(), Error> {
             credentials: Arc::new(FileCredentialStore::new(temp.path().join("auth.json"))),
         })
         .await?;
+        axo_ai::testing::serve_scripted(
+            &models,
+            Arc::new(ScriptedApi::new(vec![ScriptedTurn::HangUntilCancel; n])),
+        );
         Axo::builder(
             Arc::new(models),
             Arc::new(JsonlStore::new(temp.path().join("sessions"))),
         )
-        .streamer(Arc::new(ScriptedApi::new(vec![
-            ScriptedTurn::HangUntilCancel;
-            n
-        ])))
         .build()
     } else {
         dir_host::builder(dir.ok_or("--model needs --dir")?)

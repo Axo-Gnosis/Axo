@@ -62,6 +62,29 @@ fn transient_patterns_and_exclusions_preserve_pi_precedence() {
         "ResourceExhausted",
         "subscription_sharing_usage_unavailable",
         "subscription_sharing_user_unavailable",
+        "reaching this model's admission ceiling of 60s",
+        "Throttling error: slow down",
+        "rate increased too quickly",
+        "525 SSL handshake failed",
+        "The provider is temporarily unavailable. Retry shortly.",
+        r#"{"type":"error","error":{"type": "api_error","message":"Unable to complete"}}"#,
+        "upstream_error: upstream SSE stream failed",
+        "Connection closed.",
+        "read ECONNRESET",
+        "connect ETIMEDOUT 1.2.3.4:443",
+        "write EPIPE",
+        "connection reset by peer",
+        "websocket_connection_limit_reached",
+        "Provider finish_reason: error",
+        "Provider stopped with: error",
+        "Provider stopped with: MALFORMED_RESPONSE",
+        "Provider returned an empty response",
+        "The model stopped before completing the response.",
+        "was cut short after the reply had begun",
+        "The provider ended the response before it was complete.",
+        "connection to the provider was reset",
+        "reported a failure while generating the response",
+        "Unable to process request. Repeat the request later.",
     ] {
         assert!(is_retryable_error(&failure(text)), "{text}");
     }
@@ -76,6 +99,11 @@ fn transient_patterns_and_exclusions_preserve_pi_precedence() {
         "billing",
         "subscription_sharing_usage_limit_exceeded",
         "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        r#""code": "1308""#,
+        r#""code":1308}"#,
+        "You have reached your monthly plan allowance",
+        "Monthly Google AI Ultra allowance reached",
+        "gemini-x is not available on the Google AI Ultra plan",
     ] {
         let mut message = failure(&format!("503 overloaded: {text}"));
         assert!(!is_retryable_error(&message), "{text}");
@@ -93,6 +121,8 @@ fn transient_patterns_and_exclusions_preserve_pi_precedence() {
         "bytes 15000",
         "id429",
         "524xyz",
+        "req_525abc",
+        "MY_EPIPE_FLAG",
         "authentication failed",
     ] {
         assert!(!is_retryable_error(&failure(text)), "{text}");
@@ -128,6 +158,8 @@ fn overflow_signals_do_not_confuse_throttling_with_context_pressure() {
         "too many tokens",
         "token limit exceeded",
         "413: failed to parse request",
+        "decoded body exceeds 50331648 bytes",
+        "ContextWindowExceededError: context window exceeded",
     ] {
         assert!(is_context_overflow(&failure(text), 100), "{text}");
     }
@@ -137,6 +169,7 @@ fn overflow_signals_do_not_confuse_throttling_with_context_pressure() {
         "rate limit: too many tokens",
         "too many requests: too many tokens",
         "upstream body mentioned 413",
+        "plugin_request_too_large_hint",
     ] {
         assert!(!is_context_overflow(&failure(text), 100), "{text}");
     }
@@ -168,4 +201,14 @@ fn overflow_signals_do_not_confuse_throttling_with_context_pressure() {
     message.stop_reason = StopReason::Stop;
     message.raw_stop_reason = Some("model_context_window_exceeded".into());
     assert!(is_context_overflow(&message, 0));
+}
+
+#[test]
+fn plan_limit_code_is_not_a_prefix_of_a_longer_number() {
+    assert!(is_retryable_error(&failure(
+        r#"429 rate limit {"code": 13080}"#
+    )));
+    assert!(!is_retryable_error(&failure(
+        r#"429 rate limit {"code": 1308}"#
+    )));
 }

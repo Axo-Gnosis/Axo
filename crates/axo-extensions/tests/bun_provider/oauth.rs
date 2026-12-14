@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use axo::Supervision;
 use axo_ai::{
-    AssistantEvent, Credential, CredentialStore, DeviceCode, Error, LoginInteraction, LoginPrompt,
-    LoginSelect, StopReason, now_ms,
+    AssistantEvent, Credential, CredentialStore, DeviceCode, Error, LoginInteraction, LoginOption,
+    LoginPrompt, LoginSelect, StopReason, now_ms,
 };
 use axo_extensions::ExtensionPhase;
 use tokio_util::sync::CancellationToken;
@@ -73,7 +73,14 @@ impl LoginInteraction for Recorder {
 
     async fn select(&self, select: &LoginSelect) -> Result<String, Error> {
         self.push(Asked::Select(select.clone()));
-        Err(Error::Auth("the lab login has nothing to select".into()))
+        match self.1 {
+            Answer::Approve => Ok(select
+                .default
+                .clone()
+                .expect("the lab select has a default")),
+            Answer::NoInput => Err(Error::InputUnavailable),
+            Answer::Cancel => Err(Error::Auth("cancelled".into())),
+        }
     }
 
     async fn progress(&self, message: &str) {
@@ -140,11 +147,27 @@ pub async fn login(host: &Host) {
                 user_code: "LAB-CODE".into(),
                 verification_url: format!("{}/verify", host.server.url),
                 expires_in_seconds: None,
+                open_browser_on_confirm: true,
+                copy_code_on_confirm: false,
             }),
             Asked::Prompt(LoginPrompt {
                 message: "Enter the lab approval".into(),
                 placeholder: None,
                 secret: false,
+            }),
+            Asked::Select(LoginSelect {
+                message: "Pick a lab region".into(),
+                options: vec![
+                    LoginOption {
+                        id: "near".into(),
+                        label: "Near".into(),
+                    },
+                    LoginOption {
+                        id: "far".into(),
+                        label: "Far".into(),
+                    },
+                ],
+                default: Some("far".into()),
             }),
             Asked::Progress("Exchanging lab approval".into()),
         ]

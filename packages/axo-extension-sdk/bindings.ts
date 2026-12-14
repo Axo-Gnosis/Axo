@@ -249,7 +249,9 @@ export type Answer_Serialize = {
 };
 
 /**  The wire API a model is served through. */
-export type ApiKind = "anthropic-messages" | "openai-completions" | "openai-responses" | "google-generative-ai";
+export type ApiKind = "anthropic-messages" | "openai-completions" | "openai-responses" | "google-generative-ai" | 
+/**  Encoded and decoded by the provider's own `ProviderStream`; axo has no wire for it. */
+"provider-encoded";
 
 /**  The reserved numeric id and path for a session artifact. */
 export type ArtifactSlot = {
@@ -300,7 +302,7 @@ export type AssistantBlock_Deserialize = ({ type: "text"; text: string;
 /**  Provider message metadata, e.g. an OpenAI Responses `TextSignatureV1` JSON string. */
 textSignature?: string | null }) & { redacted?: never; replay?: never; thinking?: never } | ({ type: "thinking"; thinking: string; 
 /**  Opaque data the producing API needs back on the next request. */
-replay?: ReasoningReplay | null; 
+replay?: ReasoningReplay_Deserialize | null; 
 /**  The thinking was redacted by safety filters; the encrypted payload is in `replay`. */
 redacted?: boolean }) & { text?: never; textSignature?: never } | {
 	type: "toolCall",
@@ -310,7 +312,7 @@ export type AssistantBlock_Serialize = ({ type: "text"; text: string;
 /**  Provider message metadata, e.g. an OpenAI Responses `TextSignatureV1` JSON string. */
 textSignature?: string }) & { redacted?: never; replay?: never; thinking?: never } | ({ type: "thinking"; thinking: string; 
 /**  Opaque data the producing API needs back on the next request. */
-replay?: ReasoningReplay; 
+replay?: ReasoningReplay_Serialize; 
 /**  The thinking was redacted by safety filters; the encrypted payload is in `replay`. */
 redacted?: boolean }) & { text?: never; textSignature?: never } | {
 	type: "toolCall",
@@ -521,6 +523,15 @@ export type BridgeCode = "no_lifecycle" | "no_subscription" | "unsupported" | "s
 "input_unavailable";
 
 export type CacheControlFormat = "anthropic";
+
+/**  Prompt-cache breakpoints a request carries (pi `cacheRetention`). */
+export type CacheRetention = 
+/**  5-minute breakpoints. */
+"short" | 
+/**  1-hour breakpoints. */
+"long" | 
+/**  No breakpoints. */
+"none";
 
 /**  One Anthropic prompt-cache lifetime. */
 export type CacheTtl = "5m" | "1h";
@@ -954,6 +965,12 @@ export type Compat_Deserialize = {
 	maxTokensField?: MaxTokensField | null,
 	requiresToolResultName?: boolean | null,
 	requiresAssistantAfterToolResult?: boolean | null,
+	/**  Send `""` instead of `null` as the content of an assistant message without text. */
+	requiresNonNullAssistantContent?: boolean | null,
+	/**  Send `tools: []` when the history has tool calls or results but no tool is offered. */
+	requiresToolsWithToolHistory?: boolean | null,
+	/**  Whether to send `prompt_cache_key`; unset sends it to OpenAI's own API only. */
+	promptCacheKeyMode?: PromptCacheKeyMode | null,
 	requiresThinkingAsText?: boolean | null,
 	requiresReasoningContentOnAssistantMessages?: boolean | null,
 	thinkingFormat?: ThinkingFormat | null,
@@ -1006,6 +1023,12 @@ export type Compat_Serialize = {
 	maxTokensField?: MaxTokensField,
 	requiresToolResultName?: boolean,
 	requiresAssistantAfterToolResult?: boolean,
+	/**  Send `""` instead of `null` as the content of an assistant message without text. */
+	requiresNonNullAssistantContent?: boolean,
+	/**  Send `tools: []` when the history has tool calls or results but no tool is offered. */
+	requiresToolsWithToolHistory?: boolean,
+	/**  Whether to send `prompt_cache_key`; unset sends it to OpenAI's own API only. */
+	promptCacheKeyMode?: PromptCacheKeyMode,
 	requiresThinkingAsText?: boolean,
 	requiresReasoningContentOnAssistantMessages?: boolean,
 	thinkingFormat?: ThinkingFormat,
@@ -1228,12 +1251,26 @@ export type DeviceCode_Deserialize = {
 	userCode: string,
 	verificationUrl: string,
 	expiresInSeconds?: number | null,
+	/**  Offer to open the verification URL when the user confirms. Hosts may ignore it. */
+	openBrowserOnConfirm?: boolean,
+	/**
+	 *  Offer to copy the code, replacing the clipboard, when the user confirms. Hosts may
+	 *  ignore it.
+	 */
+	copyCodeOnConfirm?: boolean,
 };
 
 export type DeviceCode_Serialize = {
 	userCode: string,
 	verificationUrl: string,
 	expiresInSeconds?: number,
+	/**  Offer to open the verification URL when the user confirms. Hosts may ignore it. */
+	openBrowserOnConfirm: boolean,
+	/**
+	 *  Offer to copy the code, replacing the clipboard, when the user confirms. Hosts may
+	 *  ignore it.
+	 */
+	copyCodeOnConfirm: boolean,
 };
 
 /**  A non-fatal problem found while loading context resources. */
@@ -2825,9 +2862,26 @@ export type LoginPrompt_Serialize = {
 	secret: boolean,
 };
 
-export type LoginSelect = {
+export type LoginSelect = LoginSelect_Serialize | LoginSelect_Deserialize;
+
+export type LoginSelect_Deserialize = {
 	message: string,
 	options: LoginOption[],
+	/**
+	 *  The option (a `LoginOption::id`) a host may pick without asking, such as a browser
+	 *  login over a headless one. Hosts that ignore it ask as before.
+	 */
+	default?: string | null,
+};
+
+export type LoginSelect_Serialize = {
+	message: string,
+	options: LoginOption[],
+	/**
+	 *  The option (a `LoginOption::id`) a host may pick without asking, such as a browser
+	 *  login over a headless one. Hosts that ignore it ask as before.
+	 */
+	default?: string,
 };
 
 export type MaintenanceKind = "compact" | "shake" | "branchSummary";
@@ -3033,6 +3087,35 @@ export type ModelAuth_Serialize = {
 	credentialMetadata?: { [key in string]: string },
 };
 
+/**  Prompt-cache lifetimes in seconds per retention tier; an unset tier is unknown. */
+export type ModelPromptCache = ModelPromptCache_Serialize | ModelPromptCache_Deserialize;
+
+/**  Prompt-cache lifetimes in seconds per retention tier; an unset tier is unknown. */
+export type ModelPromptCache_Deserialize = {
+	short?: number | null,
+	long?: number | null,
+	/**
+	 *  The route honours `SimpleStreamOptions::warm`: a request that refreshes the cached
+	 *  prefix and generates nothing. Valid only where such a request exists: on an
+	 *  `anthropic-messages` model and on a `provider-encoded` one, whose provider stream
+	 *  implements it.
+	 */
+	warm?: boolean,
+};
+
+/**  Prompt-cache lifetimes in seconds per retention tier; an unset tier is unknown. */
+export type ModelPromptCache_Serialize = {
+	short?: number,
+	long?: number,
+	/**
+	 *  The route honours `SimpleStreamOptions::warm`: a request that refreshes the cached
+	 *  prefix and generates nothing. Valid only where such a request exists: on an
+	 *  `anthropic-messages` model and on a `provider-encoded` one, whose provider stream
+	 *  implements it.
+	 */
+	warm?: boolean,
+};
+
 export type Model_Deserialize = {
 	id: string,
 	name: string,
@@ -3058,6 +3141,20 @@ export type Model_Deserialize = {
 	contextWindow: number,
 	maxTokens: number,
 	compat?: Compat_Deserialize,
+	/**  Prompt-cache lifetimes; unset derives them from `api` (see `Model::cache_lifetimes`). */
+	promptCache?: ModelPromptCache_Deserialize | null,
+	/**
+	 *  How a provider-encoded model takes tool-list changes. Rejected on every other
+	 *  `api`, whose support follows from `compat`.
+	 */
+	toolChanges?: TranscriptToolSupport | null,
+	/**
+	 *  Place among similar matches in model lists: lower sorts first, unset is 0. One scale
+	 *  across all providers.
+	 */
+	rank?: number | null,
+	/**  Short note model lists show next to the model, such as "preset". */
+	label?: string | null,
 };
 
 export type Model_Serialize = {
@@ -3085,6 +3182,20 @@ export type Model_Serialize = {
 	contextWindow: number,
 	maxTokens: number,
 	compat: Compat_Serialize,
+	/**  Prompt-cache lifetimes; unset derives them from `api` (see `Model::cache_lifetimes`). */
+	promptCache?: ModelPromptCache_Serialize,
+	/**
+	 *  How a provider-encoded model takes tool-list changes. Rejected on every other
+	 *  `api`, whose support follows from `compat`.
+	 */
+	toolChanges?: TranscriptToolSupport,
+	/**
+	 *  Place among similar matches in model lists: lower sorts first, unset is 0. One scale
+	 *  across all providers.
+	 */
+	rank?: number,
+	/**  Short note model lists show next to the model, such as "preset". */
+	label?: string,
 };
 
 export type ModelsAllResult = ModelsAllResult_Serialize | ModelsAllResult_Deserialize;
@@ -3400,6 +3511,8 @@ export type Projection_Serialize = {
 
 export type Promotion = "async" | "timer" | "steer" | "host";
 
+export type PromptCacheKeyMode = "auto" | "enabled" | "disabled";
+
 /**  A user message as parts; plain strings (`&str`, `String`, `&String`) convert to one `Text` part. */
 export type PromptInput = PromptInput_Serialize | PromptInput_Deserialize;
 
@@ -3638,7 +3751,13 @@ export type ReadSettings_Serialize = {
  *  Opaque provider data needed to replay reasoning, tagged with its kind so data from
  *  one API can never be mistaken for another's.
  */
-export type ReasoningReplay = 
+export type ReasoningReplay = ReasoningReplay_Serialize | ReasoningReplay_Deserialize;
+
+/**
+ *  Opaque provider data needed to replay reasoning, tagged with its kind so data from
+ *  one API can never be mistaken for another's.
+ */
+export type ReasoningReplay_Deserialize = 
 /**  Anthropic `signature` of a thinking block. */
 { type: "anthropicSignature"; value: string } | 
 /**  Anthropic `redacted_thinking` data. */
@@ -3653,7 +3772,54 @@ export type ReasoningReplay =
 /**  OpenRouter-style `reasoning_details`. */
 { type: "reasoningDetails"; value: Value } | 
 /**  Google `thoughtSignature` of a thought part. */
-{ type: "googleThoughtSignature"; value: string };
+{ type: "googleThoughtSignature"; value: string } | 
+/**
+ *  GitHub Copilot `reasoning_opaque`, with the delta field the reasoning text
+ *  arrived in, if any.
+ */
+{ type: "reasoningOpaque"; value: {
+	opaque: string,
+	field?: string | null,
+} } | 
+/**
+ *  Replay data only the producing provider understands: stored as is and returned
+ *  unchanged to the same provider, API and model.
+ */
+{ type: "providerOwned"; value: Value };
+
+/**
+ *  Opaque provider data needed to replay reasoning, tagged with its kind so data from
+ *  one API can never be mistaken for another's.
+ */
+export type ReasoningReplay_Serialize = 
+/**  Anthropic `signature` of a thinking block. */
+{ type: "anthropicSignature"; value: string } | 
+/**  Anthropic `redacted_thinking` data. */
+{ type: "anthropicRedacted"; value: string } | 
+/**  The whole OpenAI Responses reasoning item. */
+{ type: "openAiReasoningItem"; value: Value } | 
+/**
+ *  The delta field name an OpenAI-compatible server used for reasoning
+ *  (`reasoning_content`, `reasoning` or `reasoning_text`).
+ */
+{ type: "reasoningField"; value: string } | 
+/**  OpenRouter-style `reasoning_details`. */
+{ type: "reasoningDetails"; value: Value } | 
+/**  Google `thoughtSignature` of a thought part. */
+{ type: "googleThoughtSignature"; value: string } | 
+/**
+ *  GitHub Copilot `reasoning_opaque`, with the delta field the reasoning text
+ *  arrived in, if any.
+ */
+{ type: "reasoningOpaque"; value: {
+	opaque: string,
+	field?: string,
+} } | 
+/**
+ *  Replay data only the producing provider understands: stored as is and returned
+ *  unchanged to the same provider, API and model.
+ */
+{ type: "providerOwned"; value: Value };
 
 /**  The persona and mode an assistant reply ran under. */
 export type ReplySetup = ReplySetup_Serialize | ReplySetup_Deserialize;
@@ -5052,6 +5218,57 @@ export type SideUpdate_Serialize = { type: "start"; prompt: string; replyTo: Ent
 /**  `entry_id` names the saved `side` entry of a recorded success. */
 { type: "end"; entryId: EntryId | null; error: string | null; aborted: boolean };
 
+/**  Request options shared by every API. */
+export type SimpleStreamOptions = SimpleStreamOptions_Serialize | SimpleStreamOptions_Deserialize;
+
+/**  Request options shared by every API. */
+export type SimpleStreamOptions_Deserialize = {
+	thinking: ThinkingLevel,
+	/**  The chosen tier; adapters send `Model::effective_tier` of it. */
+	serviceTier: ServiceTier,
+	maxTokens?: number | null,
+	temperature?: number | null,
+	toolChoice?: ToolChoice | null,
+	/**  Stable id for prompt-cache keys and session-affinity headers. */
+	sessionId?: string | null,
+	/**  Extra request headers; `None` deletes a default header, but not a resolved credential. */
+	headers: { [key in string]: string | null },
+	/**
+	 *  Cache breakpoints: 5-minute (default), 1-hour, or none, on Anthropic Messages
+	 *  and Anthropic-format Completions.
+	 */
+	cacheRetention: CacheRetention,
+	/**
+	 *  A cache-refresh request: Anthropic Messages only. Same prefix, `max_tokens: 0`,
+	 *  non-streaming, no thinking.
+	 */
+	warm: boolean,
+};
+
+/**  Request options shared by every API. */
+export type SimpleStreamOptions_Serialize = {
+	thinking: ThinkingLevel,
+	/**  The chosen tier; adapters send `Model::effective_tier` of it. */
+	serviceTier: ServiceTier,
+	maxTokens: number | null,
+	temperature: number | null,
+	toolChoice: ToolChoice | null,
+	/**  Stable id for prompt-cache keys and session-affinity headers. */
+	sessionId: string | null,
+	/**  Extra request headers; `None` deletes a default header, but not a resolved credential. */
+	headers: { [key in string]: string | null },
+	/**
+	 *  Cache breakpoints: 5-minute (default), 1-hour, or none, on Anthropic Messages
+	 *  and Anthropic-format Completions.
+	 */
+	cacheRetention: CacheRetention,
+	/**
+	 *  A cache-refresh request: Anthropic Messages only. Same prefix, `max_tokens: 0`,
+	 *  non-streaming, no thinking.
+	 */
+	warm: boolean,
+};
+
 /**  One discovered skill. */
 export type Skill = Skill_Serialize | Skill_Deserialize;
 
@@ -6068,15 +6285,49 @@ export type ToolsWriteScopeResult_Deserialize = WriteScope | null;
 
 export type ToolsWriteScopeResult_Serialize = WriteScope | null;
 
+/**  How a transport can express tool changes after the first request. */
+export type TranscriptToolSupport = 
+/**  Only the top-level tool list exists; it always holds the current tools. */
+"none" | 
+/**  Tools can be added at a later message, but not removed or redefined. */
+"additions" | 
+/**
+ *  Every tool, including the initial ones, is declared in place; a later same-name
+ *  declaration replaces the earlier one.
+ */
+"changes";
+
 export type Usage = Usage_Serialize | Usage_Deserialize;
 
 /**  Cost of one response in USD. */
-export type UsageCost = {
+export type UsageCost = UsageCost_Serialize | UsageCost_Deserialize;
+
+/**  Cost of one response in USD. */
+export type UsageCost_Deserialize = {
 	input: number | null,
 	output: number | null,
 	cacheRead: number | null,
 	cacheWrite: number | null,
 	total: number | null,
+	/**
+	 *  `total` is the amount the provider billed, not the sum of the components, which
+	 *  stay catalog estimates.
+	 */
+	totalFromProvider?: boolean,
+};
+
+/**  Cost of one response in USD. */
+export type UsageCost_Serialize = {
+	input: number | null,
+	output: number | null,
+	cacheRead: number | null,
+	cacheWrite: number | null,
+	total: number | null,
+	/**
+	 *  `total` is the amount the provider billed, not the sum of the components, which
+	 *  stay catalog estimates.
+	 */
+	totalFromProvider?: boolean,
 };
 
 export type Usage_Deserialize = {
@@ -6090,7 +6341,7 @@ export type Usage_Deserialize = {
 	reasoning?: number | null,
 	totalTokens: number,
 	/**  Cost of this usage in USD; `None` when any contributing model's price is unknown. */
-	cost?: UsageCost | null,
+	cost?: UsageCost_Deserialize | null,
 };
 
 export type Usage_Serialize = {
@@ -6104,7 +6355,7 @@ export type Usage_Serialize = {
 	reasoning?: number,
 	totalTokens: number,
 	/**  Cost of this usage in USD; `None` when any contributing model's price is unknown. */
-	cost?: UsageCost,
+	cost?: UsageCost_Serialize,
 };
 
 /**  Content of user messages and tool results. */
@@ -6225,12 +6476,13 @@ export type text = {
 export type CredentialInput = Credential_Deserialize;
 export type DeviceCodeInput = DeviceCode_Deserialize;
 export type LoginPromptInput = LoginPrompt_Deserialize;
-export type LoginSelectInput = LoginSelect;
+export type LoginSelectInput = LoginSelect_Deserialize;
 export type ToolResultInput = ToolResult_Deserialize;
 export type PolicyBlockInput = PolicyBlock_Deserialize;
 export type PolicyOverrideInput = PolicyOverride_Deserialize;
 export type SpawnReplyInput = SpawnReply_Deserialize;
 export type SchemeResolutionInput = SchemeResolution_Deserialize;
+export type AssistantEventInput = AssistantEvent_Deserialize;
 export type CredentialOutput = Credential_Serialize;
 
 export interface Session {

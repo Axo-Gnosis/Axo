@@ -14,13 +14,17 @@ use crate::api::http::{dispatch, read_sse};
 use crate::api::responses::{
     ConvertOptions, ResponsesStream, convert_messages, convert_tools, raw_tool_inputs,
 };
-use crate::api::{Api, ProviderRequest, ProviderResponse, Reply, StreamOptions, respond};
+use crate::api::{
+    Api, CacheRetention, ProviderRequest, ProviderResponse, Reply, StreamOptions, respond,
+};
 use crate::event::AssistantEvent;
-use crate::model::{ApiKind, Model, tier_wire};
+use crate::model::{ApiKind, Model, PromptCacheKeyMode, SessionAffinityFormat, tier_wire};
 use crate::thinking::clamp_level;
 use crate::transcript::{Transcript, resolve_transcript_tools, system_message_text};
 use crate::types::{ServiceTier, StopReason, ThinkingLevel};
 
+/// The fixed `reasoning.effort` while `configuration_update` items carry the level.
+const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
 /// pi `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`.
 const PROMPT_CACHE_KEY_MAX_CHARS: usize = 64;
 /// Statuses kept on terminal responses; anything else is treated as absent.
@@ -58,7 +62,8 @@ impl Api for ResponsesApi {
         let owned_model = model.clone();
         respond(model, tier, cancel, move |mut reply, cancel| async move {
             let result = async {
-                let (request, raw_inputs) = request?;
+                let (request, raw_inputs, level) = request?;
+                reply.message.provider_thinking_level = level;
                 let response = dispatch(
                     &http,
                     &opts,
@@ -77,19 +82,51 @@ impl Api for ResponsesApi {
     }
 }
 
+/// The request, the raw-input property of each custom tool, and the effort sent in
+/// `configuration_update` items, if any (for `provider_thinking_level`).
+type Built = (ProviderRequest, HashMap<String, String>, Option<String>);
+
 fn build_request(
     model: &Model,
     transcript: &Transcript,
     opts: &StreamOptions,
     tier: ServiceTier,
-) -> Result<(ProviderRequest, HashMap<String, String>), String> {
-    let session_id: Option<String> = opts
+) -> Result<Built, String> {
+    let compat = &model.compat;
+    // No cache, no session: the id only serves cache routing.
+    let session_id = opts
         .simple
         .session_id
         .as_deref()
+        .filter(|_| opts.simple.cache_retention != CacheRetention::None);
+    let cache_key: Option<String> = session_id
+        .filter(|_| compat.prompt_cache_key_mode != Some(PromptCacheKeyMode::Disabled))
         .map(|id| id.chars().take(PROMPT_CACHE_KEY_MAX_CHARS).collect());
-    let (body, raw_inputs) =
-        build_request_body(model, transcript, opts, session_id.as_deref(), tier);
+    let effort = configuration_update_effort(model, opts);
+    let (body, raw_inputs) = build_request_body(
+        model,
+        transcript,
+        opts,
+        cache_key.as_deref(),
+        tier,
+        effort.as_deref(),
+    );
+    let open_router = crate::cost::is_open_router(&model.provider, opts.base_url(model));
+    let format = compat.session_affinity_format.unwrap_or(if open_router {
+        SessionAffinityFormat::Openrouter
+    } else {
+        SessionAffinityFormat::Openai
+    });
+    let affinity: &[&str] = match format {
+        SessionAffinityFormat::Openrouter => &["x-session-id"],
+        SessionAffinityFormat::Openai => &["session-id", "x-client-request-id"],
+        _ => &["x-client-request-id"],
+    };
+    let affinity = session_id.into_iter().flat_map(|id| {
+        affinity
+            .iter()
+            .map(move |name| ((*name).to_owned(), Some(id.to_owned())))
+    });
     let headers = opts.request_headers(
         [
             ("accept".to_owned(), Some("text/event-stream".to_owned())),
@@ -97,7 +134,9 @@ fn build_request(
                 "content-type".to_owned(),
                 Some("application/json".to_owned()),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(affinity),
         [],
         "authorization",
         |key| format!("Bearer {key}"),
@@ -107,7 +146,29 @@ fn build_request(
         headers,
         body,
     };
-    Ok((request, raw_inputs))
+    Ok((request, raw_inputs, effort))
+}
+
+/// The effort to send in `configuration_update` items, or `None` to send it as
+/// `reasoning.effort` (pi `getConfigurationUpdateEffort`).
+fn configuration_update_effort(model: &Model, opts: &StreamOptions) -> Option<String> {
+    let level = clamp_level(model, opts.simple.thinking);
+    // Sign in with ChatGPT sends an access token, not an `sk-` key, straight to OpenAI and
+    // rejects these items.
+    let chatgpt_sign_in = model.provider == "openai"
+        && model.base_url == "https://api.openai.com/v1"
+        && opts
+            .auth
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.starts_with("sk-"));
+    if model.compat.supports_mid_convo_effort != Some(true)
+        || level == ThinkingLevel::Off
+        || chatgpt_sign_in
+    {
+        return None;
+    }
+    crate::thinking::provider_value(model, level)
 }
 
 /// pi `buildRequestBody`, with `streamSimple`'s thinking-level handling.
@@ -117,9 +178,11 @@ fn build_request_body(
     opts: &StreamOptions,
     prompt_cache_key: Option<&str>,
     tier: ServiceTier,
+    configuration_update_effort: Option<&str>,
 ) -> (Value, HashMap<String, String>) {
     let compat = &model.compat;
     let options = ConvertOptions {
+        configuration_update_effort,
         supports_mid_convo_system_messages: compat
             .supports_mid_convo_system_messages
             .unwrap_or(false),
@@ -198,6 +261,11 @@ fn build_request_body(
                 Some(mapped) => mapped.as_deref(),
                 None => Some(level.as_str()),
             } {
+                let effort = if configuration_update_effort.is_some() {
+                    CONFIGURATION_UPDATE_REQUEST_EFFORT
+                } else {
+                    effort
+                };
                 body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
             }
         }

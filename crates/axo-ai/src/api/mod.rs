@@ -74,7 +74,10 @@ impl ToolChoice {
 }
 
 /// Prompt-cache breakpoints a request carries (pi `cacheRetention`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum CacheRetention {
     /// 5-minute breakpoints.
     #[default]
@@ -97,7 +100,8 @@ impl CacheRetention {
 }
 
 /// Request options shared by every API.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct SimpleStreamOptions {
     pub thinking: ThinkingLevel,
     /// The chosen tier; adapters send `Model::effective_tier` of it.
@@ -117,7 +121,9 @@ pub struct SimpleStreamOptions {
     pub warm: bool,
     /// Longest silence before a request fails as timed out (retryable): waiting for the
     /// response headers, then between body chunks. `None` uses [`DEFAULT_IDLE_TIMEOUT`](http::DEFAULT_IDLE_TIMEOUT);
-    /// `Duration::ZERO` disables it.
+    /// `Duration::ZERO` disables it. Not part of the serialized options.
+    #[serde(skip)]
+    #[specta(skip)]
     pub idle_timeout: Option<Duration>,
 }
 
@@ -326,6 +332,75 @@ pub trait ProviderTransport: Send + Sync {
         request: &ProviderRequest,
         context: &RequestContext,
     ) -> Result<ProviderResponse, Error>;
+}
+
+/// What a [`ProviderStream`] receives besides the model and the transcript.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderStreamRequest {
+    pub options: SimpleStreamOptions,
+    /// The provider's resolved credential; empty for a keyless provider.
+    pub auth: ModelAuth,
+}
+
+/// Owns a provider's whole exchange: it receives the transcript (already through
+/// `transform_messages`) and returns normalized events. axo does not encode, send, retry
+/// at the HTTP level, decode, or observe response headers for it, so the provider's
+/// `RequestRewrite`, `ProviderTransport` and `ProviderUsage::observe` never run.
+///
+/// The stream follows the order `AssistantEvent` documents. axo stamps the model identity
+/// on `Start` and the terminal message, ends the stream with an error when the order is
+/// broken or the stream stops without a terminal event, and ends it as aborted when
+/// `cancel` fires. A terminal `Error` without content is given the content streamed
+/// before it. The provider enforces `SimpleStreamOptions::idle_timeout` (see
+/// [`idle_events`]) and decides what `SimpleStreamOptions::warm` means; a model should
+/// advertise `ModelPromptCache::warm` only when a warm request generates nothing.
+///
+/// Report a failure as a terminal `Error` with `AssistantMessage::failure` filled, so turn
+/// retry and overflow recovery can classify it. Dropping the stream cancels the request.
+pub trait ProviderStream: Send + Sync {
+    fn stream(
+        &self,
+        model: &Model,
+        transcript: Transcript,
+        request: ProviderStreamRequest,
+        cancel: CancellationToken,
+    ) -> BoxStream<'static, AssistantEvent>;
+}
+
+/// `stream` ending with a retryable timeout error once no event arrives within `timeout`.
+/// `None` uses [`DEFAULT_IDLE_TIMEOUT`](http::DEFAULT_IDLE_TIMEOUT); `Duration::ZERO`
+/// disables the guard. For `ProviderStream` implementations.
+pub fn idle_events(
+    model: &Model,
+    stream: BoxStream<'static, AssistantEvent>,
+    timeout: Option<Duration>,
+) -> BoxStream<'static, AssistantEvent> {
+    let Some(timeout) = http::idle_timeout(timeout) else {
+        return stream;
+    };
+    let mut message = AssistantMessage::empty(model);
+    message.stop_reason = StopReason::Error;
+    message.error_message = Some(format!(
+        "Provider stream timed out after {} s without an event",
+        timeout.as_secs_f64()
+    ));
+    http::idle_guard(stream, timeout, move || AssistantEvent::Error {
+        reason: StopReason::Error,
+        message,
+    })
+}
+
+/// `error` as the terminal event of a stream that produced nothing, with
+/// `Error::provider_failure` so an unavailable provider is never retried.
+pub fn error_event(model: &Model, error: &Error) -> AssistantEvent {
+    let mut message = AssistantMessage::empty(model);
+    message.stop_reason = StopReason::Error;
+    message.error_message = Some(error.to_string());
+    message.failure = error.provider_failure();
+    AssistantEvent::Error {
+        reason: StopReason::Error,
+        message,
+    }
 }
 
 pub(crate) struct Reply {

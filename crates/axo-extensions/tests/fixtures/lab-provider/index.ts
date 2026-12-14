@@ -90,7 +90,7 @@ const activate: Extension = ({ id, dataDir }) => {
     if (typeof userCode !== "string" || typeof verificationUrl !== "string") {
       throw new Error("lab /device: malformed reply");
     }
-    await ui.deviceCode({ userCode, verificationUrl });
+    await ui.deviceCode({ userCode, verificationUrl, copyCodeOnConfirm: false });
     // Without host input the device approval is the only channel; the lab approves it.
     // Any other rejection (a cancellation) ends the login.
     const answer = await ui
@@ -98,6 +98,22 @@ const activate: Extension = ({ id, dataDir }) => {
       .catch((error: unknown) => {
         if ((error as { code?: unknown } | null)?.code === "input_unavailable") return "approved";
         throw error;
+      });
+    // The choice changes nothing; it shows the default reaching the host.
+    await ui
+      .select(
+        {
+          message: "Pick a lab region",
+          options: [
+            { id: "near", label: "Near" },
+            { id: "far", label: "Far" },
+          ],
+          default: "far",
+        },
+        signal,
+      )
+      .catch((error: unknown) => {
+        if ((error as { code?: unknown } | null)?.code !== "input_unavailable") throw error;
       });
     await ui.progress("Exchanging lab approval");
     const { access, refresh } = tokens(await post("/token", { answer }, signal), "/token");

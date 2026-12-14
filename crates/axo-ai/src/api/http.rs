@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use futures::StreamExt;
-
+use futures::stream::BoxStream;
 use reqwest::header::HeaderMap;
 use tokio_util::sync::CancellationToken;
 
@@ -32,9 +32,10 @@ pub fn client() -> reqwest::Client {
 /// that a stalled stream reaches turn retry instead of holding the run.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The effective idle timeout of `opts`; `None` when disabled.
-fn idle_timeout(opts: &StreamOptions) -> Option<Duration> {
-    match opts.simple.idle_timeout {
+/// The effective idle timeout of a `SimpleStreamOptions::idle_timeout`; `None` when
+/// disabled.
+pub(crate) fn idle_timeout(timeout: Option<Duration>) -> Option<Duration> {
+    match timeout {
         None => Some(DEFAULT_IDLE_TIMEOUT),
         Some(Duration::ZERO) => None,
         Some(timeout) => Some(timeout),
@@ -49,16 +50,17 @@ fn idle_error(what: &str, timeout: Duration) -> String {
     )
 }
 
-/// `body` failing with a timeout error once a chunk takes longer than `timeout`.
-fn idle_guard(
-    body: futures::stream::BoxStream<'static, Result<bytes::Bytes, String>>,
+/// `stream` ending with `timed_out()` once an item takes longer than `timeout`.
+pub(crate) fn idle_guard<T: Send + 'static>(
+    stream: BoxStream<'static, T>,
     timeout: Duration,
-) -> futures::stream::BoxStream<'static, Result<bytes::Bytes, String>> {
-    futures::stream::unfold(Some(body), move |body| async move {
-        let mut body = body?;
-        match tokio::time::timeout(timeout, body.next()).await {
-            Ok(chunk) => Some((chunk?, Some(body))),
-            Err(_) => Some((Err(idle_error("data", timeout)), None)),
+    timed_out: impl FnOnce() -> T + Send + 'static,
+) -> BoxStream<'static, T> {
+    futures::stream::unfold(Some((stream, timed_out)), move |state| async move {
+        let (mut stream, timed_out) = state?;
+        match tokio::time::timeout(timeout, stream.next()).await {
+            Ok(item) => Some((item?, Some((stream, timed_out)))),
+            Err(_) => Some((timed_out(), None)),
         }
     })
     .boxed()
@@ -253,7 +255,7 @@ pub(crate) async fn dispatch(
             body: request.body.to_string().into(),
         },
     };
-    let idle = idle_timeout(opts);
+    let idle = idle_timeout(opts.simple.idle_timeout);
     let mut response = send_with_retry(&sender, idle, cancel)
         .await
         .map_err(|unsent| {
@@ -263,7 +265,7 @@ pub(crate) async fn dispatch(
             unsent.message
         })?;
     if let Some(idle) = idle {
-        response.body = idle_guard(response.body, idle);
+        response.body = idle_guard(response.body, idle, move || Err(idle_error("data", idle)));
     }
     if let Some(observe) = &opts.observe {
         observe(response.status, &response.headers);

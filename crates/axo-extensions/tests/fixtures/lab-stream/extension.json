@@ -1,0 +1,25 @@
+{
+  "id": "lab-stream",
+  "entry": "index.ts",
+  "providers": [
+    {
+      "id": "lab-stream",
+      "models": [
+        {
+          "id": "m",
+          "name": "m",
+          "api": "provider-encoded",
+          "provider": "lab-stream",
+          "baseUrl": "",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 200000,
+          "maxTokens": 4096,
+          "toolChanges": "additions"
+        }
+      ],
+      "requiresKey": false,
+      "stream": true
+    }
+  ]
+}

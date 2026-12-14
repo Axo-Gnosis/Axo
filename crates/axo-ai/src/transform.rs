@@ -200,6 +200,8 @@ fn normalize_tool_call_id(id: &str, model: &Model, source: &AssistantMessage) ->
             .collect()
     };
     match model.api {
+        // The provider owns its wire and any id rules it has.
+        ApiKind::ProviderEncoded => id.to_owned(),
         // Anthropic requires ^[a-zA-Z0-9_-]+$, at most 64 chars; Gemini function-call ids too.
         ApiKind::AnthropicMessages | ApiKind::GoogleGenerativeAi => {
             sanitize(id).chars().take(64).collect()

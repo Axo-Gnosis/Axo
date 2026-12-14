@@ -208,6 +208,19 @@ pub struct Host {
     pub config: Arc<TestConfig>,
 }
 
+impl Host {
+    /// Reloads `models.jsonc` as `config` and scripts provider `test` again, so its new
+    /// definitions are the ones served.
+    pub async fn reload(&self, config: Value) {
+        self.models
+            .reload(serde_json::from_value(config).unwrap(), false)
+            .await
+            .unwrap();
+        self.models.unregister("test");
+        axo_ai::testing::serve_scripted(&self.models, self.api.clone());
+    }
+}
+
 /// A host over `dir` with [`TestConfig::for_dir`] and `<dir>/cache` as its cache
 /// directory.
 pub async fn host_with(
@@ -292,10 +305,10 @@ pub async fn axo_with(
         .unwrap(),
     );
     let config = Arc::new(TestConfig::for_dir(dir, settings));
+    axo_ai::testing::serve_scripted(&models, streamer);
     let axo = Axo::builder(models.clone(), store)
         .config(config.clone())
         .cache_dir(dir.join("cache"))
-        .streamer(streamer)
         .build();
     (axo, models, config)
 }

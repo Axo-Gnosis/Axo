@@ -15,7 +15,7 @@ use crate::api::{
     ABORTED, Api, CacheRetention, ProviderRequest, Reply, SimpleStreamOptions, StreamOptions,
     respond, served_tier,
 };
-use crate::cost::calculate_cost;
+use crate::cost::{apply_billed_total, calculate_cost, is_open_router};
 use crate::estimate::clamp_max_tokens_to_context;
 use crate::event::AssistantEvent;
 use crate::json::{parse_tool_arguments, parse_with_repair};
@@ -97,10 +97,10 @@ struct AnthropicCompat {
 }
 
 impl AnthropicCompat {
-    fn of(model: &Model) -> Self {
+    /// `base_url` is the URL the request goes to.
+    fn of(model: &Model, base_url: &str) -> Self {
         let compat = &model.compat;
-        let open_router =
-            model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+        let open_router = is_open_router(&model.provider, base_url);
         Self {
             eager_tool_input_streaming: compat.supports_eager_tool_input_streaming.unwrap_or(true),
             send_session_affinity_headers: compat
@@ -205,7 +205,7 @@ fn prepare_request(
     opts: &StreamOptions,
     tier: ServiceTier,
 ) -> Result<PreparedRequest, String> {
-    let compat = AnthropicCompat::of(model);
+    let compat = AnthropicCompat::of(model, opts.base_url(model));
     let options = request_options(model, transcript, &opts.simple, tier);
     let names = model
         .compat
@@ -288,6 +288,7 @@ async fn run(
 
     let mut blocks = BlockMapper {
         tool_names: prepared.tool_names,
+        open_router: is_open_router(&model.provider, opts.base_url(model)),
         ..Default::default()
     };
     read_sse(response, cancel, |sse| {
@@ -347,6 +348,8 @@ fn read_start_usage(usage: &Value, model: &Model, output: &mut AssistantMessage)
 struct BlockMapper {
     /// With a tool-name prefix, only active tools may enter the canonical event stream.
     tool_names: Option<HashMap<String, String>>,
+    /// Whether the response is OpenRouter's, whose usage carries the billed total.
+    open_router: bool,
     /// Anthropic `index` of each content block; `None` once the block stopped.
     index: Vec<Option<u64>>,
     /// Stop reason from `message_delta`; `None` is pi's `pending`.
@@ -432,6 +435,8 @@ impl BlockMapper {
                     output.usage.reasoning = Some(value);
                 }
                 update_cost(model, output);
+                // OpenRouter adds its billing fields to `message_delta` usage.
+                apply_billed_total(self.open_router, output, usage);
             }
             "message_stop" => self.saw_stop = true,
             _ => {}
@@ -750,7 +755,10 @@ fn build_params(
             "display": "summarized",
             "block_binding": { "prefix_mismatch_behavior": "drop_block" },
         });
-        params["output_config"] = json!({ "effort": "high" });
+        // Effort markers set the level of every reply. The top-level effort is part of the
+        // cached prompt, so it stays fixed; it is "low" because organizations can cap effort
+        // and reject a higher top-level value.
+        params["output_config"] = json!({ "effort": "low" });
     } else if model.reasoning && options.thinking_enabled {
         if model.compat.force_adaptive_thinking == Some(true) {
             params["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
@@ -875,11 +883,20 @@ fn convert_tools(
             if eager {
                 definition["eager_input_streaming"] = Value::Bool(true);
             }
-            definition["input_schema"] = json!({
+            let mut schema = json!({
                 "type": "object",
                 "properties": tool.parameters.get("properties").cloned().unwrap_or_else(|| json!({})),
                 "required": tool.parameters.get("required").cloned().unwrap_or_else(|| json!([])),
             });
+            // Keep the declared dialect, shared definitions for property `$ref`s and
+            // `additionalProperties`. Other root keywords stay out: Anthropic rejects a root
+            // `anyOf`/`oneOf`/`allOf`.
+            for key in ["additionalProperties", "$schema", "$defs", "definitions"] {
+                if let Some(value) = tool.parameters.get(key) {
+                    schema[key] = value.clone();
+                }
+            }
+            definition["input_schema"] = schema;
             if let Some(cache_control) = cache_control
                 && index + 1 == tools.len()
             {
@@ -1024,7 +1041,6 @@ fn convert_messages(
                 }
             }
             Message::Assistant(assistant) => {
-                params.append(&mut pending_system);
                 let mut blocks = Vec::new();
                 for block in &assistant.content {
                     match block {
@@ -1082,7 +1098,10 @@ fn convert_messages(
                         })),
                     }
                 }
+                // An assistant message with nothing to send is dropped; flushing before it
+                // would put the update ahead of the next user message, which is rejected.
                 if !blocks.is_empty() {
+                    params.append(&mut pending_system);
                     if let Some(provider) = managed_provider
                         && assistant.api == ApiKind::AnthropicMessages
                         && assistant.provider == provider

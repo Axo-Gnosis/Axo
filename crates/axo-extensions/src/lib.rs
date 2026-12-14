@@ -84,6 +84,8 @@ pub fn wire_types(types: specta::Types) -> specta::Types {
         .register::<axo::SpawnContext<'static>>()
         .register::<axo::CompletionRequest>()
         .register::<axo_ai::AssistantEvent>()
+        .register::<axo_ai::Message>()
+        .register::<axo_ai::SimpleStreamOptions>()
 }
 
 /// Host choices for an [`Extensions`] manager. Every path must be absolute; nothing is

@@ -231,11 +231,11 @@ async fn no_cache_dir_omits_bundled_docs() {
     let api = Arc::new(ScriptedApi::new(vec![ScriptedTurn::Reply(reply_text(
         "bare",
     ))]));
+    axo_ai::testing::serve_scripted(&host.models, api.clone());
     let bare = Axo::builder(
         host.models.clone(),
         Arc::new(JsonlStore::new(root.path().join("bare/sessions"))),
     )
-    .streamer(api.clone())
     .build();
     let session = bare.create_session(options(root.path())).await.unwrap();
     assert_eq!(

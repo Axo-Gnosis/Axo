@@ -1,8 +1,10 @@
 mod auth;
 mod classification;
+mod completions;
 mod google;
 mod models;
 mod provider_safety;
+mod provider_stream;
 mod providers;
 mod streaming;
 mod transform;

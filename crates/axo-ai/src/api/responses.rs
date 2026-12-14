@@ -3,9 +3,8 @@
 //! and `processResponsesStream`.
 //!
 //! Unconstrained custom tools are supported. Not ported: grammar formats and strict
-//! JSON-schema tools, which need pi's `constrainedSampling` metadata; `configuration_update`
-//! effort items; tool-call namespaces. Tool-call ids are already normalized by
-//! `transform_messages`.
+//! JSON-schema tools, which need pi's `constrainedSampling` metadata; tool-call namespaces.
+//! Tool-call ids are already normalized by `transform_messages`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,7 +27,11 @@ use crate::types::{
 
 /// Options of [`convert_messages`] (pi `ConvertResponsesMessagesOptions`).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ConvertOptions {
+pub(crate) struct ConvertOptions<'a> {
+    /// Send the thinking level as `configuration_update` items: one before each replayed
+    /// reply of this model with the level recorded on it, and one with this effort at the
+    /// end. A changing top-level `reasoning.effort` would invalidate the prompt cache.
+    pub configuration_update_effort: Option<&'a str>,
     /// Later system messages are sent in place; otherwise the caller collapsed them.
     pub supports_mid_convo_system_messages: bool,
     pub supports_strict_mode: bool,
@@ -60,9 +63,11 @@ pub(crate) fn raw_tool_inputs(messages: &[Message]) -> HashMap<&str, &str> {
 pub(crate) fn convert_messages(
     model: &Model,
     messages: &[Message],
-    options: &ConvertOptions,
+    options: &ConvertOptions<'_>,
     raw_inputs: &HashMap<&str, &str>,
 ) -> Vec<Value> {
+    let configuration_update =
+        |effort: &str| json!({ "type": "configuration_update", "reasoning": { "effort": effort } });
     let support = model.tool_support();
     let transcript_tools = resolve_transcript_tools(messages, support);
     let instruction_role = if model.reasoning && model.compat.supports_developer_role != Some(false)
@@ -289,6 +294,13 @@ pub(crate) fn convert_messages(
                 if output.is_empty() {
                     continue;
                 }
+                if options.configuration_update_effort.is_some()
+                    && same_provider_and_api
+                    && !different_model
+                    && let Some(level) = &assistant.provider_thinking_level
+                {
+                    input.push(configuration_update(level));
+                }
                 input.extend(output);
             }
             Message::ToolResult(result) => {
@@ -341,6 +353,9 @@ pub(crate) fn convert_messages(
         if !leading {
             msg_index += 1;
         }
+    }
+    if let Some(effort) = options.configuration_update_effort {
+        input.push(configuration_update(effort));
     }
     input
 }

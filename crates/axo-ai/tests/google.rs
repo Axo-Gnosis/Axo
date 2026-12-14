@@ -12,14 +12,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 fn sse(frames: &[Value]) -> String {
-    let body: String = frames
-        .iter()
-        .map(|frame| format!("data: {frame}\n\n"))
-        .collect();
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
+    axo_ai::testing::sse_response(frames, false)
 }
 
 fn gemini(url: &str, id: &str, mapped: bool) -> Model {
@@ -371,7 +364,7 @@ async fn google_replays_signed_parts_and_parallel_results_without_merging() {
     ]);
     let reply = sse(&[
         json!({"response": {"candidates": [{"content": {"parts": signed}}]}}),
-        json!({"response": {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [
+        json!({"response": {"candidates": [{"finishReason": "STOP", "content": {"parts": [
             {"functionCall": {"name": "read", "args": {"path": "a"}}, "thoughtSignature": "c2lnNQ=="},
             {"functionCall": {"name": "read", "args": {"path": "b"}}}
         ]}}]}}),
@@ -389,7 +382,7 @@ async fn google_replays_signed_parts_and_parallel_results_without_merging() {
     });
     let first = terminal(&run(&model, Transcript::new(vec![user.clone()])).await).clone();
     assert_eq!(first.stop_reason, StopReason::ToolUse);
-    assert_eq!(first.raw_stop_reason.as_deref(), Some("MAX_TOKENS"));
+    assert_eq!(first.raw_stop_reason.as_deref(), Some("STOP"));
     let ids: Vec<String> = first.tool_calls().map(|call| call.id.clone()).collect();
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
@@ -429,11 +422,13 @@ async fn google_does_not_promote_blocked_or_continued_calls() {
             "finishReason": reason, "content": {"parts": [{"functionCall": {"name": "read"}}]}
         }]}})])
     };
-    let (url, server) = serve_http([reply("SAFETY"), reply("CONTINUATION")].into_iter());
+    let (url, server) =
+        serve_http([reply("SAFETY"), reply("CONTINUATION"), reply("MAX_TOKENS")].into_iter());
     let model = gemini(&url, "fixture", false);
     for (raw, expected) in [
         ("SAFETY", StopReason::Error),
         ("CONTINUATION", StopReason::Length),
+        ("MAX_TOKENS", StopReason::Length),
     ] {
         let events = run(&model, Transcript::default()).await;
         let message = terminal(&events);
@@ -441,7 +436,55 @@ async fn google_does_not_promote_blocked_or_continued_calls() {
         assert_eq!(message.raw_stop_reason.as_deref(), Some(raw));
         assert_eq!(message.tool_calls().count(), 1);
     }
-    assert_eq!(server.join().unwrap().len(), 2);
+    assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn google_failed_finish_keeps_usage_and_prompt_blocks_wait_for_the_end() {
+    let failed = sse(&[json!({
+        "candidates": [{"finishReason": "MALFORMED_RESPONSE", "content": {"parts": [{"text": "x"}]}}],
+        "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2, "totalTokenCount": 9},
+    })]);
+    let blocked = sse(&[json!({
+        "candidates": [{"content": {"parts": [{"text": "x"}]}}],
+        "promptFeedback": {
+            "blockReason": "SAFETY", "blockReasonMessage": "nope",
+            "safetyRatings": [{"category": "HARM", "probability": "HIGH"}, {"category": "OTHER"}],
+        },
+    })]);
+    let block_then_finish = sse(&[
+        json!({"promptFeedback": {"blockReason": "OTHER"}}),
+        json!({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]}),
+    ]);
+    let cut = sse(&[json!({"candidates": [{"content": {"parts": [{"text": "x"}]}}]})]);
+    let (url, server) = serve_http([failed, blocked, block_then_finish, cut].into_iter());
+    let model = gemini(&url, "fixture", false);
+
+    let events = run(&model, Transcript::default()).await;
+    let message = terminal(&events);
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("Provider stopped with: MALFORMED_RESPONSE")
+    );
+    assert_eq!((message.usage.input, message.usage.output), (7, 2));
+    assert!(axo_ai::is_retryable_error(message));
+
+    let events = run(&model, Transcript::default()).await;
+    assert_eq!(
+        terminal(&events).error_message.as_deref(),
+        Some("Google prompt blocked: SAFETY. nope. Safety ratings: HARM (HIGH), OTHER")
+    );
+
+    let events = run(&model, Transcript::default()).await;
+    assert_eq!(terminal(&events).stop_reason, StopReason::Stop);
+
+    let events = run(&model, Transcript::default()).await;
+    assert_eq!(
+        terminal(&events).error_message.as_deref(),
+        Some("Google stream ended without a finish reason after receiving 1 chunk")
+    );
+    assert_eq!(server.join().unwrap().len(), 4);
 }
 
 #[tokio::test]

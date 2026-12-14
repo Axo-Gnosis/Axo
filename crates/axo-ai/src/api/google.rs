@@ -168,15 +168,15 @@ fn build_request(
     Ok((ProviderRequest { url, headers, body }, sent_level))
 }
 
-/// A replayable signature: Gemini rejects anything that is not base64.
+/// A replayable signature: Gemini rejects anything that is not base64. Both the standard
+/// and the URL-safe alphabet are accepted; some Gemini-compatible hosts return the latter.
 fn valid_signature(signature: Option<&str>) -> Option<&str> {
     signature.filter(|signature| {
         !signature.is_empty()
             && signature.len() % 4 == 0
-            && signature
-                .trim_end_matches('=')
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+            && signature.trim_end_matches('=').bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_')
+            })
             && signature.len() - signature.trim_end_matches('=').len() <= 2
     })
 }
@@ -397,6 +397,10 @@ struct Decoder<'a> {
     open: Option<usize>,
     ids: HashSet<String>,
     finished: Option<StopReason>,
+    /// Frames decoded so far, reported when the stream ends early.
+    frames: usize,
+    /// The first prompt block, reported only when the stream ends without a finish reason.
+    prompt_block: Option<String>,
 }
 
 impl<'a> Decoder<'a> {
@@ -408,6 +412,8 @@ impl<'a> Decoder<'a> {
             open: None,
             ids: HashSet::new(),
             finished: None,
+            frames: 0,
+            prompt_block: None,
         }
     }
 
@@ -434,13 +440,15 @@ impl<'a> Decoder<'a> {
             self.reply.message.failure = failure;
             return Err(diagnostic);
         }
+        self.frames += 1;
         let candidate = frame.pointer("/candidates/0");
-        if candidate.is_none()
-            && let Some(reason) = frame
-                .pointer("/promptFeedback/blockReason")
-                .and_then(Value::as_str)
+        if self.prompt_block.is_none()
+            && let Some(feedback) = frame.get("promptFeedback")
+            && feedback["blockReason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
         {
-            return Err(format!("Request blocked by Google ({reason})"));
+            self.prompt_block = Some(prompt_block_error(feedback));
         }
         let message = &mut self.reply.message;
         if message.response_id.is_none()
@@ -465,10 +473,11 @@ impl<'a> Decoder<'a> {
         if let Some(reason) = candidate.and_then(|candidate| candidate["finishReason"].as_str()) {
             self.reply.message.raw_stop_reason = Some(reason.to_owned());
             // ponytail: CONTINUATION ends the turn as Length; resume with the continuation token when a provider needs it
+            // Any other reason fails the turn in `finish`, after this frame's usage is read.
             self.finished = Some(match reason {
                 "STOP" => StopReason::Stop,
                 "MAX_TOKENS" | "CONTINUATION" => StopReason::Length,
-                other => return Err(format!("Provider stopped with: {other}")),
+                _ => StopReason::Error,
             });
         }
         if let Some(usage) = frame.get("usageMetadata") {
@@ -637,21 +646,68 @@ impl<'a> Decoder<'a> {
 
     fn finish(mut self) -> Result<StopReason, String> {
         self.close();
-        let reason = self
-            .finished
-            .ok_or_else(|| "Google stream ended without a finish reason".to_owned())?;
-        Ok(
-            if matches!(
-                self.reply.message.raw_stop_reason.as_deref(),
-                Some("STOP" | "MAX_TOKENS")
-            ) && self.reply.message.tool_calls().next().is_some()
-            {
-                StopReason::ToolUse
-            } else {
-                reason
-            },
-        )
+        let Some(reason) = self.finished else {
+            return Err(self.prompt_block.take().unwrap_or_else(|| {
+                format!(
+                    "Google stream ended without a finish reason after receiving {} {}",
+                    self.frames,
+                    if self.frames == 1 { "chunk" } else { "chunks" }
+                )
+            }));
+        };
+        match reason {
+            StopReason::Error => Err(format!(
+                "Provider stopped with: {}",
+                self.reply
+                    .message
+                    .raw_stop_reason
+                    .as_deref()
+                    .unwrap_or_default()
+            )),
+            // A truncated reply stays `Length` even when it holds a complete tool call.
+            StopReason::Stop if self.reply.message.tool_calls().next().is_some() => {
+                Ok(StopReason::ToolUse)
+            }
+            reason => Ok(reason),
+        }
     }
+}
+
+/// Prompt-block metadata Google returns instead of candidates (pi
+/// `formatGooglePromptBlockError`).
+fn prompt_block_error(feedback: &Value) -> String {
+    let mut details = vec![format!(
+        "Google prompt blocked: {}",
+        feedback["blockReason"].as_str().unwrap_or("unknown reason")
+    )];
+    if let Some(message) = feedback["blockReasonMessage"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+    {
+        details.push(message.to_owned());
+    }
+    let ratings: Vec<String> = feedback["safetyRatings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|rating| {
+            let category = rating["category"].as_str().filter(|c| !c.is_empty())?;
+            Some(
+                match rating["probability"].as_str().filter(|p| !p.is_empty()) {
+                    Some(probability) => format!("{category} ({probability})"),
+                    None => category.to_owned(),
+                },
+            )
+        })
+        .collect();
+    if !ratings.is_empty() {
+        details.push(format!(
+            "Safety rating{}: {}",
+            if ratings.len() == 1 { "" } else { "s" },
+            ratings.join(", ")
+        ));
+    }
+    details.join(". ")
 }
 
 /// In-band errors may echo request data. Keep only numeric error codes, canonical RPC

@@ -1,17 +1,19 @@
 //! The provider a winning extension contributes: its static catalog plus login, refresh,
-//! rewrite, transport and model-listing callbacks routed through the owning placement's
-//! live peer.
+//! rewrite, transport, stream and model-listing callbacks routed through the owning
+//! placement's live peer.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axo_ai::{
-    Credential, Error, LoginInteraction, LoginSelect, Model, ModelsRequest, Provider,
-    ProviderLogin, ProviderModels, ProviderRequest, ProviderResponse, ProviderTransport,
-    RequestContext, RequestRewrite,
+    AssistantEvent, Credential, Error, LoginInteraction, LoginSelect, Model, ModelsRequest,
+    Provider, ProviderLogin, ProviderModels, ProviderRequest, ProviderResponse, ProviderStream,
+    ProviderStreamRequest, ProviderTransport, RequestContext, RequestRewrite, Transcript,
+    error_event,
 };
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -49,6 +51,9 @@ pub fn bind(
     if desc.transport {
         provider.transport = Some(Arc::new(Transport(bridge.clone())));
     }
+    if desc.stream {
+        provider.stream = Some(Arc::new(Stream(bridge.clone())));
+    }
     if desc.list_models {
         provider.list_models = Some(bridge);
     }
@@ -68,6 +73,9 @@ pub(super) fn unready(descriptor: &ProviderDecl, reason: String) -> Provider {
     }
     if descriptor.transport {
         provider.transport = Some(unready.clone());
+    }
+    if descriptor.stream {
+        provider.stream = Some(unready.clone());
     }
     if descriptor.list_models {
         provider.list_models = Some(unready);
@@ -109,6 +117,18 @@ impl ProviderTransport for Unready {
         _: &RequestContext,
     ) -> Result<ProviderResponse, Error> {
         Err(self.error())
+    }
+}
+
+impl ProviderStream for Unready {
+    fn stream(
+        &self,
+        model: &Model,
+        _: Transcript,
+        _: ProviderStreamRequest,
+        _: CancellationToken,
+    ) -> BoxStream<'static, AssistantEvent> {
+        futures::stream::iter([error_event(model, &self.error())]).boxed()
     }
 }
 
@@ -335,21 +355,98 @@ impl ProviderTransport for Transport {
                 return Err(unavailable(format!("no response head within {secs}s")));
             }
         };
-        let mut body_rx = body_rx;
-        // The body owns the call: dropping it aborts the task, which withdraws the call.
-        let body = futures::stream::poll_fn(move |cx| {
-            let _owner = &abort;
-            body_rx.poll_recv(cx)
-        });
         Ok(ProviderResponse {
             status,
             headers,
-            body: body.boxed(),
+            body: owned(body_rx, abort),
         })
     }
 }
 
+/// An extension's stream: one `providerStream` call per request, whose parented `event`
+/// calls carry the reply.
+struct Stream(Arc<Bridge>);
+
+impl ProviderStream for Stream {
+    fn stream(
+        &self,
+        model: &Model,
+        transcript: Transcript,
+        request: ProviderStreamRequest,
+        _: CancellationToken,
+    ) -> BoxStream<'static, AssistantEvent> {
+        let bridge = Arc::clone(&self.0);
+        let args = json!({
+            "provider": bridge.provider,
+            "model": model,
+            "messages": transcript.messages(),
+            "options": request.options,
+            "auth": request.auth,
+        });
+        let (tx, rx) = mpsc::channel::<AssistantEvent>(1);
+        let callbacks = EventCallbacks(tx.clone());
+        let owned_model = model.clone();
+        // The call outlives this function: it streams the events, and dropping the
+        // returned stream aborts it, which withdraws the call.
+        let task = tokio::spawn(async move {
+            // A reply without a terminal event is reported where every provider
+            // stream is checked.
+            if let Err(error) = bridge
+                .call("providerStream", args, Some(&callbacks), None)
+                .await
+            {
+                let _ = tx.send(error_event(&owned_model, &error)).await;
+            }
+        });
+        let abort = AbortOnDrop(task.abort_handle());
+        axo_ai::idle_events(model, owned(rx, abort), request.options.idle_timeout)
+    }
+}
+
+/// Serves a stream call's `event` calls.
+struct EventCallbacks(mpsc::Sender<AssistantEvent>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventArgs {
+    event: AssistantEvent,
+}
+
+#[async_trait]
+impl Callbacks for EventCallbacks {
+    async fn call(&self, method: &str, args: Value) -> Result<Value, Refusal> {
+        if method != "event" {
+            return Err(Refusal::new(BridgeCode::Unsupported, "unknown host method"));
+        }
+        if !args.is_object() {
+            return Err(Refusal::invalid_arguments());
+        }
+        let EventArgs { event } = decode(args)?;
+        // Acknowledged only once queued: the runner waits on a full channel.
+        if self.0.send(event).await.is_err() {
+            return Err(Refusal::new(
+                BridgeCode::Interaction,
+                "the response was dropped",
+            ));
+        }
+        Ok(Value::Null)
+    }
+}
+
 struct AbortOnDrop(tokio::task::AbortHandle);
+
+/// `rx` as a stream that owns its call: dropping it aborts the task, which withdraws the
+/// call.
+fn owned<T: Send + 'static>(
+    mut rx: mpsc::Receiver<T>,
+    owner: AbortOnDrop,
+) -> BoxStream<'static, T> {
+    futures::stream::poll_fn(move |cx| {
+        let _owner = &owner;
+        rx.poll_recv(cx)
+    })
+    .boxed()
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

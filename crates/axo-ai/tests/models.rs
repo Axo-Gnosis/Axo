@@ -397,6 +397,7 @@ async fn hidden_discovery_keeps_loaded_ids_without_contacting_the_endpoint() {
         let mut winner = old.clone();
         winner.id = "winner".into();
         let replacement = Provider {
+            stream: None,
             id: winner.provider.clone(),
             models: vec![winner],
             env: Vec::new(),
@@ -629,8 +630,13 @@ async fn subscribe_and_scoped_views_isolate_and_propagate() {
     // Scoped layer in A is visible only in A and wakes only A.
     let layer_a = scope_a.provider_layer();
     let make_provider = |id: &str, model_id: &str| axo_ai::Provider {
+        stream: None,
         id: id.into(),
         models: vec![axo_ai::Model {
+            prompt_cache: None,
+            tool_changes: None,
+            rank: None,
+            label: None,
             id: model_id.into(),
             name: model_id.into(),
             api: axo_ai::ApiKind::OpenAiCompletions,
@@ -835,6 +841,7 @@ async fn unknown_vs_free_cost_in_catalog_and_usage() {
             cache_read: 0.0,
             cache_write: 0.0,
             total: 0.03,
+            total_from_provider: false,
         }),
         ..Default::default()
     };
