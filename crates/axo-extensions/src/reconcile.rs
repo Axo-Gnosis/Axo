@@ -48,6 +48,15 @@ pub(super) struct State {
 }
 
 impl State {
+    /// The provider IDs `ext` currently serves that list their models.
+    pub(super) fn listing_providers(&self, ext: &str) -> Vec<String> {
+        self.bindings
+            .iter()
+            .filter(|(_, binding)| binding.ext == ext && binding.descriptor.list_models)
+            .map(|(provider, _)| provider.clone())
+            .collect()
+    }
+
     /// The committed status of every enabled extension, in enabled order.
     fn statuses(&self) -> Vec<ExtensionStatus> {
         self.enabled.iter().map(|ext| self.status(ext)).collect()

@@ -2073,6 +2073,13 @@ async fn listed_models_replace_the_static_list() {
     until("the listing after logout", || ids(&models) == ["a", "b"]).await;
     assert!(!listing.calls.lock().unwrap()[2]);
 
+    models.relist("lister").unwrap();
+    until("the listing after relist", || {
+        listing.calls.lock().unwrap().len() == 4
+    })
+    .await;
+    assert!(matches!(models.relist("unknown"), Err(Error::Config(_))));
+
     for mode in ["fail", "invalid"] {
         *listing.mode.lock().unwrap() = mode;
         let calls = listing.calls.lock().unwrap().len();

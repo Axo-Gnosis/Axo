@@ -179,6 +179,13 @@ impl ModelsWire<'_> {
         Ok(self.target.models.credential_source(&provider).await?)
     }
 
+    /// Lists a provider's models again in the background; a failed listing keeps its
+    /// previous list.
+    #[ext]
+    pub fn relist(&self, provider: String) -> Result<(), Error> {
+        Ok(self.target.models.relist(&provider)?)
+    }
+
     /// Estimates the token count of plain text.
     #[ext]
     pub fn estimate_text(&self, text: String) -> u64 {

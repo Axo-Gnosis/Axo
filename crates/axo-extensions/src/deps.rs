@@ -232,7 +232,7 @@ impl Deps {
 impl ExtensionSet {
     /// Installs the dependencies of enabled authored extension `id` now (the path when
     /// `ExtensionOptions::auto_install` is off), then reloads it. Runs Bun even after a failed
-    /// install of the same files.
+    /// install of the same files. Its listing providers list again when an install ran.
     pub async fn install_dependencies(&self, id: &str) -> Result<(), BridgeError> {
         let inner = Arc::clone(&self.inner);
         let id = id.to_owned();
@@ -259,21 +259,25 @@ impl ExtensionSet {
                     }),
                 )
                 .await?;
-            inner
+            let installed = inner
                 .ensure_dependencies(&id, &package, admission)
                 .await
                 .0
                 .map_err(|problem| BridgeError::DependencyInstall(problem.message))?;
-            inner
+            Arc::clone(&inner)
                 .reconcile(
                     None,
                     Some(Rearm::Installed {
-                        id,
+                        id: id.clone(),
                         admission,
                         placement: None,
                     }),
                 )
-                .await
+                .await?;
+            if installed {
+                inner.relist(&id);
+            }
+            Ok(())
         })
         .await
         .unwrap_or(Err(BridgeError::ShutDown))
@@ -331,6 +335,15 @@ impl Inner {
         }
     }
 
+    /// Lists again every listing provider `id` serves. An install can outlast the listing
+    /// that was waiting on it, and new dependencies can change what a provider lists.
+    fn relist(&self, id: &str) {
+        let providers = self.lock().listing_providers(id);
+        for provider in providers {
+            let _ = self.models.relist(&provider);
+        }
+    }
+
     /// What a placement runs before starting a generation: an authored member waits for its
     /// dependencies. Holds the manager weakly, so a placement never keeps it alive.
     pub(super) fn preparer(self: &Arc<Self>, serial: u64) -> Prepare {
@@ -367,6 +380,9 @@ impl Inner {
                 let (result, guard) = inner
                     .ensure_dependencies(&member.id, &member.package, admission)
                     .await;
+                if result == Ok(true) {
+                    inner.relist(&member.id);
+                }
                 result.map(drop).map_err(|problem| (problem, guard))
             })
         })
@@ -374,7 +390,7 @@ impl Inner {
 
     /// Installs `id`'s stale dependencies in the background. A runner that was already live
     /// is reloaded once they changed (its in-flight calls fail, as for any reload); a cold one
-    /// is not, since a call may be waiting on it.
+    /// is not, since a call may be waiting on it. Either way its listing providers list again.
     pub(super) fn spawn_install(
         self: Arc<Self>,
         id: String,
@@ -383,22 +399,25 @@ impl Inner {
         running: Option<u64>,
     ) {
         tokio::spawn(async move {
-            if matches!(
+            if !matches!(
                 self.ensure_dependencies(&id, &package, admission).await.0,
                 Ok(true)
-            ) && let Some(serial) = running
-            {
-                let _ = self
+            ) {
+                return;
+            }
+            if let Some(serial) = running {
+                let _ = Arc::clone(&self)
                     .reconcile(
                         None,
                         Some(Rearm::Installed {
-                            id,
+                            id: id.clone(),
                             admission,
                             placement: Some(serial),
                         }),
                     )
                     .await;
             }
+            self.relist(&id);
         });
     }
 }

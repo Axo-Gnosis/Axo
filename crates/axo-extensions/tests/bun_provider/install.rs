@@ -2,7 +2,8 @@
 //! `lab-dep`, a `file:` package under `vendor/`, so every install stays offline. The same tool
 //! `dep` (returning `dep-ok`) runs as an authored copy axo installs on its own, as an installed
 //! `lab/deps` from the store, and as a single-file bundle with no `node_modules` at all. Runner
-//! memory is read while each runner is live.
+//! memory is read while each runner is live. The package's second entry, `listing.ts`, serves a
+//! provider whose model list needs the dependency: it is listed again once the install ran.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -12,12 +13,13 @@ use axo::{EnvMap, Supervision, exec::host::ExecSpec};
 use axo_ai::ScriptedApi;
 use serde_json::{Value, json};
 
-use crate::host::{Host, enabled};
+use crate::host::{Host, enabled, wait_for};
 use crate::sessions::{result, text, turn};
 
 const FIXTURE: &str = "lab-deps";
 const INSTALLED: &str = "lab/deps";
 const BUNDLED: &str = "bundled";
+const LISTING: &str = "lab-listing";
 
 pub async fn run(bun: &Path, mode: Supervision) {
     let (host, api) = Host::sessions(bun, mode).await;
@@ -83,7 +85,33 @@ pub async fn run(bun: &Path, mode: Supervision) {
     );
     assert_eq!(dep(&host, &api, BUNDLED).await, "dep-ok");
 
+    listed_again(&host).await;
     host.close().await;
+}
+
+/// An authored provider that lists its models, enabled before its dependencies exist: the
+/// listing that registration starts and the one the finished install starts both reach it.
+async fn listed_again(host: &Host) {
+    host.install(LISTING, FIXTURE);
+    let manifest = json!({
+        "id": LISTING,
+        "sdk": "0.0.0",
+        "entry": "listing.ts",
+        "providers": [{ "id": LISTING, "requiresKey": false, "listModels": true }],
+    });
+    let package = host.path("root").join(LISTING);
+    std::fs::write(package.join("extension.json"), manifest.to_string()).unwrap();
+    host.extensions
+        .configure(&[enabled(LISTING, None)])
+        .await
+        .unwrap();
+    let listings = host.data_dir(LISTING).join("listings");
+    wait_for("the listing after the install", || {
+        std::fs::read_to_string(&listings).is_ok_and(|calls| calls.lines().count() == 2)
+    })
+    .await;
+    assert!(package.join("node_modules/.axo-install").exists());
+    assert!(host.models.find(&format!("{LISTING}/dep-ok")).is_some());
 }
 
 /// Enables `id` alone, runs its `dep` tool in a fresh session and returns the result text.

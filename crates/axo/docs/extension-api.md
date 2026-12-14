@@ -228,6 +228,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | all |  | Lists every model in the host registry. |
 | providers |  | Lists provider metadata without credential values. |
 | credentialSource | provider | Identifies the source of a provider's credential without resolving it. |
+| relist | provider | Lists a provider's models again in the background; a failed listing keeps its previous list. |
 | estimateText | text | Estimates the token count of plain text. |
 | estimateBlocks | content | Estimates the token count of user content blocks. |
 | estimateMessage | message | Estimates the token count of a message. |

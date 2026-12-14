@@ -245,6 +245,15 @@ impl Models {
         self.view.spawn_listing(provider, false);
         Ok(())
     }
+
+    /// Lists `provider`'s models again in the background, replacing its runtime list when the
+    /// listing succeeds; a failed listing keeps the previous list. Does nothing for a provider
+    /// that does not list models. Unknown providers fail with `Error::Config`.
+    pub fn relist(&self, provider: &str) -> Result<(), Error> {
+        self.provider(provider, false)?;
+        self.view.spawn_listing(provider, false);
+        Ok(())
+    }
 }
 
 impl Drop for Models {

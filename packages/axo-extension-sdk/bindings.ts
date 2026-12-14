@@ -3262,6 +3262,10 @@ export type ModelsFindResult_Serialize = Model_Serialize | null;
 
 export type ModelsProvidersResult = ProviderInfo[];
 
+export type ModelsRelistArgs = {
+	provider: string,
+};
+
 /**  Who set a session's name and icon. */
 export type NameSource = 
 /**  Typed or picked by the user. */
@@ -7143,6 +7147,11 @@ export interface Models {
    * Identifies the source of a provider's credential without resolving it.
    */
   credentialSource(provider: ModelsCredentialSourceArgs["provider"], signal?: AbortSignal): Promise<ModelsCredentialSourceResult>;
+  /**
+   * Lists a provider's models again in the background; a failed listing keeps its
+   * previous list.
+   */
+  relist(provider: ModelsRelistArgs["provider"], signal?: AbortSignal): Promise<void>;
   /**
    * Estimates the token count of plain text.
    */
