@@ -5,11 +5,11 @@ use std::path::Path;
 
 use axo::context::agents::{AgentDef, TeamMember, TeamSpec};
 use axo::context::skills::Skill;
-use axo::{AgentSpec, CommandKind, Definitions, Entry, KeywordSpec, ModeSpec, Target};
+use axo::{AgentSpec, CommandKind, Definitions, Entry, KeywordSpec, ModeSpec, RunAs, Target};
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::transcript::current_system_message;
 use axo_ai::{Message, RecordedRequest, ScriptedTurn};
-use common::{options, within};
+use common::{options, read_scheme as read, within};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -91,6 +91,10 @@ async fn set_definitions_is_live() {
     let schemes = session.schemes();
     let url = schemes.exact("skill://review").unwrap();
     assert!(schemes.resolve(&url).await.is_err());
+    assert_eq!(
+        read(schemes, "agent://helper").await,
+        Err("No spawnable agent or team named helper".into())
+    );
 
     let defs = definitions(dir.path());
     let diags = session.set_definitions(defs.clone()).await.unwrap();
@@ -130,6 +134,18 @@ async fn set_definitions_is_live() {
         }
     );
     assert_eq!(schemes.read(&url).await.unwrap(), SKILL_FILE);
+    assert!(
+        read(schemes, "agent://helper")
+            .await
+            .unwrap()
+            .contains("Assists with reviews")
+    );
+    assert!(
+        read(schemes, "agent://crew")
+            .await
+            .unwrap()
+            .contains("Members: helper")
+    );
     within(session.prompt("Inspect the available mode."))
         .await
         .unwrap();
@@ -152,6 +168,12 @@ async fn set_definitions_is_live() {
     assert!(session.keyword_matches("try kw now").is_empty());
     assert!(session.render_skill("review", "").await.is_err());
     assert!(schemes.resolve(&url).await.is_err());
+    for name in ["helper", "crew"] {
+        assert_eq!(
+            read(schemes, &format!("agent://{name}")).await,
+            Err(format!("No spawnable agent or team named {name}"))
+        );
+    }
     assert!(!session.tools().iter().any(|tool| tool.name == "enter_mode"));
     within(session.prompt("Inspect again.")).await.unwrap();
 
@@ -178,7 +200,7 @@ async fn set_definitions_is_live() {
     assert!(before.contains("crew (members: helper)"), "{before}");
     assert!(tools(1).iter().any(|tool| tool.name == "enter_mode"));
     let after = tools(2);
-    assert!(spawn(&after).contains("Defined agents: none."));
+    assert!(spawn(&after).contains("Listed agents: none."));
     assert!(!after.iter().any(|tool| tool.name == "enter_mode"));
 }
 
@@ -222,18 +244,58 @@ async fn hidden_agents_stay_out_of_the_listing_but_spawn_by_name() {
     let session = host.axo.create_session(options(dir.path())).await.unwrap();
     let secret = AgentSpec {
         hidden: true,
+        body: "PRIVATE".into(),
         ..agent("secret", "Secret")
     };
+    let root = AgentSpec {
+        run_as: RunAs::Root,
+        ..agent("persona", "Root only")
+    };
+    let mut team = crew("secret");
+    team.members[0].alias = Some("scout".into());
+    team.body = "PRIVATE".into();
     let diags = session
         .set_definitions(Definitions {
-            agents: vec![agent("helper", "Assists with reviews"), secret],
-            teams: vec![crew("secret")],
+            agents: vec![agent("helper", "Assists with reviews"), secret, root],
+            teams: vec![team],
             ..Default::default()
         })
         .await
         .unwrap();
     assert!(diags.is_empty(), "{diags:?}");
-    assert!(session.agents().contains(&AgentDef::Team(crew("secret"))));
+    let schemes = session.schemes();
+    assert_eq!(
+        read(schemes, "agent://secret").await.unwrap(),
+        "# Agent: secret\nSecret\nExample if available: spawn {\"agent\":\"agent://secret\",\"task\":\"…\"}"
+    );
+    let summary = read(schemes, "agent://crew").await.unwrap();
+    assert!(summary.contains("Members: scout"));
+    assert!(!summary.contains("secret") && !summary.contains("PRIVATE"));
+    for name in ["", "persona", "nobody", "secret/index"] {
+        let error = read(schemes, &format!("agent://{name}")).await.unwrap_err();
+        assert!(!error.contains("Secret"));
+    }
+    for name in ["agent://persona", "agent://agent://secret", "agent://"] {
+        assert!(
+            session
+                .spawn(axo::SpawnRequest {
+                    agent: Some(name.into()),
+                    ..common::request("Inspect.")
+                })
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        session
+            .spawn(axo::SpawnRequest {
+                agent: Some("agent://secret".into()),
+                spec: Some(axo::InlineSpec::default()),
+                ..common::request("Inspect.")
+            })
+            .await
+            .is_err()
+    );
     within(session.prompt("Look.")).await.unwrap();
     let requests = host.api.requests();
     let tools = current_system_message(requests[0].transcript.messages())
@@ -248,9 +310,13 @@ async fn hidden_agents_stay_out_of_the_listing_but_spawn_by_name() {
         listing.contains("- helper: Assists with reviews"),
         "{listing}"
     );
-    assert!(!listing.contains("- secret"), "{listing}");
+    assert!(
+        !listing.contains("secret") && !listing.contains("persona"),
+        "{listing}"
+    );
+    // The scheme prefix is case-insensitive; the catalog name stays exact.
     let child = within(session.spawn(axo::SpawnRequest {
-        agent: Some("secret".into()),
+        agent: Some("Agent://secret".into()),
         ..common::request("Inspect.")
     }))
     .await

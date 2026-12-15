@@ -59,13 +59,20 @@ pub(crate) fn capped(text: &str, job: JobId) -> Cow<'_, str> {
     }
     // ponytail: the pointer names the latest result; a capped older message of the same row points there too.
     Cow::Owned(if t.first_line_exceeds_limit {
+        let path = format!("proc://{job}/result");
+        let request = crate::tools::read::line_request(&path, 1, 0);
+        let rest = if t.total_lines > 1 {
+            format!(" Then read {path}:2-.")
+        } else {
+            String::new()
+        };
         format!(
-            "[The result is {} on one line. Read agent://{job}/result, or agent://{job}/result/<json-pointer> for a part.]",
-            format_size(text.len())
+            "[First line exceeds the {} limit. Use {request}.{rest} For JSON, read {path}/<json-pointer> for a part.]",
+            format_size(Limits::default().max_bytes)
         )
     } else {
         format!(
-            "{}\n\n[Showing lines 1-{} of {}. Full result: agent://{job}/result]",
+            "{}\n\n[Showing lines 1-{} of {}. Full result: proc://{job}/result]",
             t.content, t.output_lines, t.total_lines
         )
     })
@@ -75,7 +82,7 @@ fn assistant_text(message: &AssistantMessage) -> Option<String> {
     Some(message.text()).filter(|text| !text.is_empty())
 }
 
-pub(crate) fn latest_text(entries: &[SeqEntry]) -> Option<String> {
+fn latest_text(entries: &[SeqEntry]) -> Option<String> {
     entries.iter().rev().find_map(|seq| match &seq.entry {
         Entry::Message {
             message: AgentMessage::Llm(Message::Assistant(message)),
@@ -83,6 +90,18 @@ pub(crate) fn latest_text(entries: &[SeqEntry]) -> Option<String> {
         } => assistant_text(message),
         _ => None,
     })
+}
+
+/// The latest assistant text of the open run; `None` when no run is open or it has no text yet,
+/// so an earlier run's answer never passes for live output.
+pub(crate) fn current_run_text(entries: &[SeqEntry]) -> Option<String> {
+    let boundary = entries
+        .iter()
+        .rposition(|seq| matches!(&seq.entry, Entry::RunStart { .. } | Entry::RunEnd { .. }))?;
+    match &entries[boundary].entry {
+        Entry::RunStart { .. } => latest_text(&entries[boundary + 1..]),
+        _ => None,
+    }
 }
 
 pub(crate) fn turns(entries: &[SeqEntry]) -> usize {

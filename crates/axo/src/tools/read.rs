@@ -17,8 +17,8 @@ use crate::tools::files::{IMAGE_SNIFF_BYTES, detect_image_mime, process_image};
 use crate::tools::outline::{self, Row};
 use crate::tools::selector::{self, LineSpec, Paths};
 use crate::tools::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, PROGRAM_MAX_BYTES, TruncatedBy, format_size,
-    truncate_head,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, PROGRAM_MAX_BYTES, TruncatedBy,
+    floor_char_boundary, format_size, truncate_head,
 };
 use crate::tools::writes::check_cancel;
 use crate::tools::{FileRead, FileRecord, Located, SessionTools, file_details};
@@ -35,9 +35,22 @@ const GUIDELINES: &[Cow<'static, str>] = &[
 const MAX_DIR_ENTRIES: usize = 500;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ReadArgs {
     path: Paths,
+    line_bytes: Option<LineBytes>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LineBytes {
+    line: usize,
+    offset: usize,
+}
+
+pub(crate) fn line_request(path: &str, line: usize, offset: usize) -> String {
+    let args = json!({"path":path, "lineBytes":LineBytes {line, offset}});
+    format!("read {args}")
 }
 
 /// One path's successful read.
@@ -73,6 +86,8 @@ enum ReadData {
         total_lines: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         lines: Option<Vec<Range>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
         truncated: bool,
     },
     Directory {
@@ -119,6 +134,16 @@ impl ReadTool {
                 "type": "object",
                 "properties": {
                     "path": Paths::schema("File or directory (relative or absolute), or a list of them. Append a line selector to read ranges: src/a.rs:5-16,960-973"),
+                    "lineBytes": {
+                        "type": "object",
+                        "description": "Page a long line of one virtual URL without a selector. Use a 1-based line and a UTF-8 byte offset starting at 0, then the returned nextOffset.",
+                        "properties": {
+                            "line": {"type":"integer", "minimum":1},
+                            "offset": {"type":"integer", "minimum":0}
+                        },
+                        "required": ["line", "offset"],
+                        "additionalProperties": false
+                    },
                 },
                 "required": ["path"],
             }),
@@ -129,16 +154,23 @@ impl ReadTool {
     async fn read_path(
         &self,
         raw: &str,
+        page: Option<LineBytes>,
         cancel: &CancellationToken,
         budget: Option<&mut Limits>,
         program: Option<&mut Limits>,
     ) -> Result<Piece, ToolError> {
-        let (target, specs) = selector::split_target(&self.tools, raw).await;
+        // A page names a literal URL: a trailing `:12` may be part of a JSON pointer.
+        let (target, specs) = if page.is_some() {
+            (raw.to_owned(), None)
+        } else {
+            selector::split_target(&self.tools, raw).await
+        };
         let specs = specs.transpose().map_err(ToolError)?;
         let specs = specs.as_deref();
 
-        if let Ok(Located::File { url, path, .. }) =
-            self.tools.locate(&target).await.map(Located::existing)
+        if page.is_none()
+            && let Ok(Located::File { url, path, .. }) =
+                self.tools.locate(&target).await.map(Located::existing)
             && tokio::fs::metadata(&path)
                 .await
                 .is_ok_and(|meta| meta.is_dir())
@@ -152,7 +184,11 @@ impl ReadTool {
             return list(path, &shown, budget, program).await;
         }
 
-        let read = self.tools.read_file(cancel, &target, None).await?;
+        let read = if page.is_some() {
+            self.tools.read_file_as(cancel, &target, None, None).await?
+        } else {
+            self.tools.read_file(cancel, &target, None).await?
+        };
         let (absolute, shown, bytes, record) = match read {
             FileRead::File {
                 path,
@@ -165,6 +201,9 @@ impl ReadTool {
                     self.tools.deferred.request(&url.path);
                 }
                 check_cancel(cancel)?;
+                if let Some(page) = page {
+                    return line_page(&text, &url.to_string(), page, program.is_some());
+                }
                 return text_piece(&text, &url.to_string(), specs, budget, program, None);
             }
         };
@@ -277,11 +316,15 @@ impl Tool for ReadTool {
             parent,
             ..
         } = cx;
-        let ReadArgs { path } = serde_json::from_value(Value::Object(call.arguments.clone()))
-            .map_err(|error| ToolError(error.to_string()))?;
+        let ReadArgs { path, line_bytes } =
+            serde_json::from_value(Value::Object(call.arguments.clone()))
+                .map_err(|error| ToolError(error.to_string()))?;
         let paths = path.into_vec("read")?;
         if paths.is_empty() {
             return Err(ToolError("path must name at least one file".into()));
+        }
+        if line_bytes.is_some() && paths.len() != 1 {
+            return Err(ToolError("lineBytes requires one virtual URL".into()));
         }
         let mut budget = Limits::default();
         let mut program = parent.is_some().then_some(Limits {
@@ -321,6 +364,7 @@ impl Tool for ReadTool {
             match self
                 .read_path(
                     raw,
+                    line_bytes,
                     &cancel,
                     model_read.then_some(&mut budget),
                     program.as_mut(),
@@ -452,6 +496,7 @@ fn text_piece(
                 text,
                 total_lines: total,
                 lines: selected,
+                next_offset: None,
                 truncated,
             },
         }
@@ -461,6 +506,58 @@ fn text_piece(
         record: None,
         entry,
         file,
+    })
+}
+
+/// Single-path requests get one fresh row budget, identical for model and program.
+fn line_page(text: &str, shown: &str, page: LineBytes, scripted: bool) -> Result<Piece, ToolError> {
+    let lines = lines_of(text);
+    let LineBytes { line, offset } = page;
+    let row = line
+        .checked_sub(1)
+        .and_then(|i| lines.get(i))
+        .ok_or_else(|| ToolError(format!("No line {line} in {shown}")))?;
+    if !row.is_char_boundary(offset) {
+        return Err(ToolError(format!(
+            "Offset {offset} must be a UTF-8 boundary in line {line} ({} bytes)",
+            row.len()
+        )));
+    }
+    let prefix = format!("{line}\t");
+    let end = floor_char_boundary(row, offset.saturating_add(DEFAULT_MAX_BYTES - prefix.len()));
+    let slice = &row[offset..end];
+    let next_offset = (end < row.len()).then_some(end);
+    let notice =
+        next_offset.map(|next| format!("[Continue with {}]", line_request(shown, line, next)));
+    let mut entry = json!({
+        "path":shown, "totalLines":lines.len(), "lines":[[line,line]], "lineBytes":page,
+        "outline":false, "truncated":next_offset.is_some(), "notice":notice
+    });
+    if let Some(next) = next_offset {
+        entry["nextOffset"] = json!(next);
+    }
+    let text = block(
+        format!(
+            "{shown} (line {line}, bytes [{offset},{end}) of {})",
+            row.len()
+        ),
+        &format!("{prefix}{slice}"),
+        notice,
+    );
+    Ok(Piece {
+        blocks: vec![UserBlock::Text { text }],
+        record: None,
+        entry: Some(entry),
+        file: scripted.then(|| ReadPiece {
+            path: shown.to_owned(),
+            data: ReadData::Text {
+                text: slice.to_owned(),
+                total_lines: lines.len(),
+                lines: Some(vec![(line, line)]),
+                next_offset,
+                truncated: next_offset.is_some(),
+            },
+        }),
     })
 }
 
@@ -561,12 +658,12 @@ fn number_text(
         };
     let footer = cut.map(|by| {
         let next = numbers(ranges).nth(fitted).expect("a cut leaves a line");
-        let remaining: Vec<(usize, usize)> = ranges
-            .iter()
-            .filter(|&&(_, end)| end >= next)
-            .map(|&(start, end)| (start.max(next), end))
-            .collect();
-        let remaining = selector::render(&remaining);
+        let remaining_from = |first| {
+            let rest: Vec<_> = ranges.iter().filter(|&&(_, end)| end >= first)
+                .map(|&(start, end)| (start.max(first), end)).collect();
+            selector::render(&rest)
+        };
+        let remaining = remaining_from(next);
         let limit = format_size(DEFAULT_MAX_BYTES);
         let line = lines[next - 1].len();
         match (fitted, by) {
@@ -579,6 +676,12 @@ fn number_text(
                     notice.push_str(&format!(
                         " Use bash: sed -n '{next}p' {shown} | head -c {DEFAULT_MAX_BYTES}"
                     ));
+                } else {
+                    notice.push_str(&format!(" Use {}", line_request(shown, next, 0)));
+                    let rest = remaining_from(next + 1);
+                    if !rest.is_empty() {
+                        notice.push_str(&format!(". After this line, continue with {shown}:{rest}"));
+                    }
                 }
                 notice.push(']');
                 notice
@@ -803,6 +906,38 @@ mod tests {
             "{:?}",
             output.content
         );
+    }
+
+    #[tokio::test]
+    async fn line_pages_never_authorize_replacing_a_file() {
+        let fx = Fixture::new();
+        fx.put("a.txt", b"original");
+        let args = json!({"path":"a.txt", "lineBytes":{"line":1,"offset":0}});
+        assert!(fx.call("read", args).await.is_error);
+        assert!(
+            fx.call("write", json!({"path":"a.txt", "content":"changed"}))
+                .await
+                .is_error
+        );
+    }
+
+    #[test]
+    fn long_virtual_line_preserves_remaining_selection_and_utf8_boundaries() {
+        let row = "€".repeat(super::DEFAULT_MAX_BYTES / 3 + 1);
+        let path = "proc://agent_1/result";
+        let (_, details) = super::number_text(
+            &[&row, "skip", "last"],
+            path,
+            false,
+            true,
+            &[(1, 1), (3, 3)],
+            &mut super::Limits::default(),
+        );
+        let notice = details["notice"].as_str().unwrap();
+        assert!(notice.contains(&super::line_request(path, 1, 0)));
+        assert!(notice.contains("continue with proc://agent_1/result:3"));
+        let invalid = super::LineBytes { line: 1, offset: 1 };
+        assert!(super::line_page(&row, path, invalid, false).is_err());
     }
 
     #[tokio::test]

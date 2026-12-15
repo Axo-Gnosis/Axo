@@ -1,5 +1,5 @@
 //! A conversation as messages to send again or as text another request reads: summaries,
-//! side-request excerpts and `agent://…/transcript`.
+//! side-request excerpts and `proc://…/transcript`.
 use axo_agent::AgentMessage;
 use axo_ai::{Message, Transcript, UserBlock, UserMessage, now_ms};
 
@@ -58,7 +58,8 @@ pub(crate) enum ToolDetail {
     /// The full-detail text form used for summaries and side-request excerpts: each call's
     /// rendered `name(args)` and each result capped at 2000 UTF-16 units (`tool_text`).
     Capped,
-    /// `agent://…/transcript`: each call and each result cut to one line of at most 200 chars.
+    /// `proc://…/transcript`: each call and each result's first line keeps at most 200 source
+    /// chars before a `... [truncated]` marker; a multiline result then adds `[+N lines]`.
     OneLine,
 }
 

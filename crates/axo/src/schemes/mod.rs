@@ -44,7 +44,8 @@ pub(crate) fn check_harness_name(name: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
-fn split(text: &str) -> Option<(String, &str)> {
+/// Split an explicit `scheme://rest` URL anchored at the start: the lowercase scheme and the verbatim rest.
+pub(crate) fn split(text: &str) -> Option<(String, &str)> {
     let captures = URL.captures(text)?;
     Some((captures[1].to_ascii_lowercase(), captures.get(2)?.as_str()))
 }

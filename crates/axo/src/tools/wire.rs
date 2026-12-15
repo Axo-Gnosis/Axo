@@ -215,7 +215,7 @@ impl<'a> ToolsWire<'a> {
             .settled(async move {
                 Ok(
                     match tools
-                        .read_file_as(&cancel, &path, Some(WIRE_READ_LIMIT), file)
+                        .read_file_as(&cancel, &path, Some(WIRE_READ_LIMIT), Some(file))
                         .await?
                     {
                         FileRead::File { bytes, record, .. } => (bytes, vec![record]),

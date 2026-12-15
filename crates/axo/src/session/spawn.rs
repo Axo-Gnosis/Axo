@@ -25,7 +25,7 @@ use super::{
     run_to_settle,
 };
 use crate::config::{SubagentSettings, SubagentTier};
-use crate::context::agents::{AgentDef, AgentSpec, RunAs, member_name_problem};
+use crate::context::agents::{AgentDef, AgentSpec, member_name_problem};
 use crate::context::definitions::FileDefinitions;
 use crate::context::modes::{BashAccess, ModeSpec, ToolLimits};
 use crate::coordination::SpawnReceipt;
@@ -41,10 +41,19 @@ use crate::tools::output::YIELD;
 
 pub(crate) const SPAWN: &str = "spawn";
 
+/// Strip exactly one explicit `agent://` reference with the shared URL parser; any other selector is
+/// returned unchanged. The catalog lookup validates the entire remaining name.
+fn catalog_name(selector: &str) -> &str {
+    match crate::schemes::split(selector) {
+        Some((scheme, name)) if scheme == "agent" => name,
+        _ => selector,
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SpawnRequest {
-    /// A catalog agent. With `spec` also `None`, the child is a plain delegate of this session.
+    /// A catalog name or `agent://<name>`. With `spec` also `None`, the child is a plain delegate of this session.
     pub agent: Option<String>,
     /// An inline agent, exclusive with `agent`; it can only narrow this session.
     pub spec: Option<InlineSpec>,
@@ -59,7 +68,7 @@ pub struct SpawnRequest {
 #[derive(Debug, Clone, Default, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct TeamRequest {
-    /// A catalog team; exclusive with `members`.
+    /// A catalog team name or `agent://<name>`; exclusive with `members`.
     pub team: Option<String>,
     /// An ad-hoc roster, in order; exclusive with `team`.
     pub members: Vec<TeamMemberRequest>,
@@ -72,7 +81,7 @@ pub struct TeamRequest {
 #[derive(Debug, Clone, Default, Deserialize, specta::Type)]
 pub struct TeamMemberRequest {
     pub name: String,
-    /// A catalog agent; with `spec` also `None`, a plain delegate.
+    /// A catalog name or `agent://<name>`; with `spec` also `None`, a plain delegate.
     pub agent: Option<String>,
     pub spec: Option<InlineSpec>,
     /// Standing instructions for this member.
@@ -336,21 +345,16 @@ impl SessionHooks {
                     "SpawnRequest takes agent or spec, not both".into(),
                 ));
             }
-            (Some(name), None) => {
-                let spec = self
-                    .definitions
-                    .get()
-                    .agents
-                    .iter()
-                    .find_map(|definition| match definition {
-                        AgentDef::Agent(spec) if spec.name == name => Some(spec.clone()),
-                        _ => None,
-                    })
-                    .ok_or_else(|| Error::AgentNotFound(name.to_owned()))?;
-                if spec.run_as == RunAs::Root {
+            (Some(selector), None) => {
+                let name = catalog_name(selector);
+                let defs = self.definitions.get();
+                let Some(definition @ AgentDef::Agent(spec)) = defs.agent_def(name) else {
+                    return Err(Error::AgentNotFound(name.to_owned()));
+                };
+                if !definition.allows_subagent() {
                     return Err(Error::AgentNotSubagent(name.to_owned()));
                 }
-                spec
+                spec.clone()
             }
             (None, Some(inline)) => {
                 if let Some(tools) = &inline.tools {
@@ -378,17 +382,17 @@ impl SessionHooks {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn resolve(
         &self,
         mut spec: AgentSpec,
-        agent: Option<String>,
         requested_model: Option<&str>,
         task: &PromptInput,
         depth: u32,
         origin: &SpawnOrigin,
         team: Option<SpawnTeam<'_>>,
     ) -> Result<Resolved, Error> {
+        // Only catalog specs have a name. Keep that identity even if a hook replaces the spec.
+        let agent = (!spec.name.is_empty()).then(|| spec.name.clone());
         let settings = &self.inherited.config.settings;
         let (persona, mode) = match origin {
             SpawnOrigin::Host => (self.selected_agent(), self.selected_mode()),
@@ -662,7 +666,7 @@ impl SessionHooks {
                 call_id: tool.call_id.clone(),
             });
         let resolved = self
-            .resolve(spec, agent, model.as_deref(), &task, depth, &origin, None)
+            .resolve(spec, model.as_deref(), &task, depth, &origin, None)
             .await?;
         let mut handles = self
             .launch(
@@ -692,13 +696,12 @@ impl SessionHooks {
             mut tasks,
         } = request;
         let (members, charter, team_name) = match (team, members.is_empty()) {
-            (Some(name), true) => {
+            (Some(selector), true) => {
+                let name = catalog_name(&selector);
                 let defs = self.definitions.get();
                 let definition = defs
-                    .agents
-                    .iter()
-                    .find(|definition| definition.name() == name)
-                    .ok_or_else(|| Error::AgentNotFound(name.clone()))?;
+                    .agent_def(name)
+                    .ok_or_else(|| Error::AgentNotFound(name.to_owned()))?;
                 let AgentDef::Team(team) = definition else {
                     return Err(Error::InvalidInput(format!(
                         "{name} is an agent, not a team"
@@ -719,7 +722,7 @@ impl SessionHooks {
                         brief: member.brief.clone(),
                     })
                     .collect::<Vec<_>>();
-                (members, team.body.clone(), Some(name))
+                (members, team.body.clone(), Some(team.name.clone()))
             }
             (None, false) => {
                 let mut names = HashSet::new();
@@ -795,7 +798,6 @@ impl SessionHooks {
             let resolved = self
                 .resolve(
                     spec,
-                    member.agent,
                     None,
                     &task,
                     depth,
@@ -891,7 +893,7 @@ fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistr
     });
 }
 
-const SPAWN_DESCRIPTION: &str = "Spawn a subagent: a separate session that works on task in the background. Returns its id (agent_N) at once; its result arrives automatically as a message when it finishes, so keep working or call wait. Prefer a defined agent; write an inline spec only when none fits; omit agent, spec and members to delegate to a copy of yourself. Leave model unset unless asked or clearly warranted. A team runs several agents at once that can message each other: name a defined team in agent, or list an ad-hoc roster in members; give every member a task, or one per member in tasks. Message a subagent with send (steer: true to interrupt its current work); read agent://agent_N for status, agent://agent_N/result for its result, agent://agent_N/transcript for its conversation.";
+const SPAWN_DESCRIPTION: &str = "Spawn a subagent: a separate session that works on task in the background. Returns its id (agent_N) at once; its result arrives automatically as a message when it finishes, so keep working or call wait. Pass agent://<name> references as agent, even if unlisted; do not recreate them with spec. Prefer a defined agent; write an inline spec only when none fits; omit agent, spec and members to delegate to a copy of yourself. Leave model unset unless asked or clearly warranted. A team runs several agents at once that can message each other: name a defined team in agent, or list an ad-hoc roster in members; give every member a task, or one per member in tasks. Message a subagent with send (steer: true to interrupt its current work); read proc://agent_N for status, proc://agent_N/result for its result, proc://agent_N/transcript for its conversation.";
 
 pub(super) struct SpawnTool {
     hooks: OnceLock<Weak<SessionHooks>>,
@@ -905,11 +907,11 @@ impl SpawnTool {
         let mut defined = false;
         for definition in agents {
             if let AgentDef::Agent(spec) = definition {
-                if spec.run_as == RunAs::Root || spec.hidden {
+                if !definition.allows_subagent() || spec.hidden {
                     continue;
                 }
                 if !defined {
-                    description.push_str("\n\nDefined agents:");
+                    description.push_str("\n\nListed agents:");
                     defined = true;
                 }
                 description.push_str("\n- ");
@@ -921,7 +923,7 @@ impl SpawnTool {
             }
         }
         if !defined {
-            description.push_str("\n\nDefined agents: none.");
+            description.push_str("\n\nListed agents: none.");
         }
         let mut defined_teams = false;
         for definition in agents {
@@ -988,7 +990,7 @@ impl SpawnTool {
                 "properties": {
                     "agent": {
                         "type": "string",
-                        "description": "A defined agent or team to run (listed in this tool's description). Omit agent, spec and members to delegate to a copy of yourself."
+                        "description": "An agent or team name or agent://<name> reference, including unlisted ones. Omit agent, spec and members to delegate to a copy of yourself."
                     },
                     "spec": inline_spec.clone(),
                     "task": {
@@ -1012,7 +1014,7 @@ impl SpawnTool {
                                 },
                                 "agent": {
                                     "type": "string",
-                                    "description": "A defined agent; omit agent and spec for a copy of yourself."
+                                    "description": "An agent name or agent://<name> reference; omit agent and spec for a copy of yourself."
                                 },
                                 "spec": inline_spec,
                                 "brief": {
@@ -1066,7 +1068,7 @@ fn single_output(id: String) -> ToolOutput {
     ToolOutput {
         content: vec![UserBlock::Text {
             text: format!(
-                "Spawned {id}. It works in the background; its result arrives as a message when it finishes. Read agent://{id} for its status; use send to give it a follow-up."
+                "Spawned {id}. It works in the background; its result arrives as a message when it finishes. Read proc://{id} for its status; use send to give it a follow-up."
             ),
         }],
         details: Some(
@@ -1087,7 +1089,7 @@ fn team_output(team: &str, members: impl Iterator<Item = (String, String)>) -> T
     ToolOutput {
         content: vec![UserBlock::Text {
             text: format!(
-                "Spawned team {team}: {list}. Members work in the background and can message each other; each member's result arrives as a message when it finishes. Read agent://<id> for a member's status; use send to message one."
+                "Spawned team {team}: {list}. Members work in the background and can message each other; each member's result arrives as a message when it finishes. Read proc://<id> for a member's status; use send to message one."
             ),
         }],
         details: Some(
@@ -1171,12 +1173,14 @@ impl Tool for SpawnTool {
             }));
         }
         let defs = hooks.definitions.get();
-        let named_team = agent.as_deref().and_then(|name| {
-            defs.agents.iter().find_map(|definition| match definition {
-                AgentDef::Team(team) if team.name == name => Some(team),
-                _ => None,
-            })
-        });
+        let named_team =
+            agent
+                .as_deref()
+                .map(catalog_name)
+                .and_then(|name| match defs.agent_def(name) {
+                    Some(AgentDef::Team(team)) => Some(team),
+                    _ => None,
+                });
         let is_team = if members.is_some() {
             if agent.is_some() || spec.is_some() {
                 return Err(ToolError(

@@ -124,7 +124,8 @@ pi's codemode plus bash covers everything eval does except live state between ca
   | A dataset | A query tool, e.g. SQLite in the session directory | `table://sessions` |
   | A browser tab | The browser tool | `browser://tab/3` |
   | A long command | The job registry | `proc://bg_2` |
-  | A subagent | Child sessions | `agent://reviewer-4` |
+  | A running subagent | The job registry (child rows) | `proc://agent_4` |
+  | A registered agent definition | The live agent catalog | `agent://reviewer` |
 
 - **B. Everything addressable is callable.** URL schemes supply the nouns, tools the verbs, subagents the workers. A script sees all of them as one object model, and every call passes through the tool pipeline.
 - **C. Scripts extend axo.** Once scripts can call everything, the next step is letting them add things.
@@ -134,7 +135,7 @@ pi's codemode plus bash covers everything eval does except live state between ca
 | Rung | The script can… | Example |
 |---|---|---|
 | 0 | call tools | pi's codemode |
-| 1 | call named resources (A, B) | query `sessions`, wait on `agent://…` |
+| 1 | call named resources (A, B) | query `sessions`, spawn `agent://reviewer`, read `proc://agent_N/result` |
 | 2 | define functions that later scripts reuse | a `parseCargoLock()` helper for this session |
 | 3 | register tools the model or subagents can call | a `pr_status` tool wrapping `gh` |
 | 4 | register hooks | after each edit to a `.rs` file, run `cargo check` and attach errors |
@@ -183,7 +184,7 @@ flowchart LR
   K --- K3[script impl<br/>embedded JS]
 ```
 
-1. **Subagents (Rust core).** An `AgentSpec` is plain data (`name`, `description`, `model`, `tools`, `contextFiles`, `sections`, `output`, `maxTurns`, body); inline specs in `spawn` restrict prompt, tools, model, and output. Spawning it returns a handle (`agent://<id>`) to wait on. It knows nothing about JS.
+1. **Subagents (Rust core).** An `AgentSpec` is plain data (`name`, `description`, `model`, `tools`, `contextFiles`, `sections`, `output`, `maxTurns`, body); inline specs in `spawn` restrict prompt, tools, model, and output. A registered definition is addressed as `agent://<name>` (a bare name also works); spawning it returns a child id (`agent_N`) to wait on and inspect under `proc://agent_N`. It knows nothing about JS.
 2. **The script sandbox.** Runs JS with injected host functions under limits. Codemode is a tool on top of it; proposed `define_tool` sources and script hooks would use the same sandbox.
 3. **Hooks.** One Rust contract used by Rust hosts and Bun extensions. A proposed script implementation would run stored JS in the sandbox when the hook fires.
 

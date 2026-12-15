@@ -199,6 +199,17 @@ impl AgentDef {
     }
 }
 
+impl AgentDef {
+    /// Whether a session may start this definition as a child: any team, or an agent not limited to root.
+    /// Eligibility only; runtime tool, depth and policy checks still apply.
+    pub(crate) fn allows_subagent(&self) -> bool {
+        match self {
+            Self::Agent(spec) => spec.run_as != RunAs::Root,
+            Self::Team(_) => true,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Frontmatter {

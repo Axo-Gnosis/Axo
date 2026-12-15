@@ -623,7 +623,7 @@ async fn spawn_tool_team_rerun_adopts_every_member() {
             "s1",
             "spawn",
             json!({
-                "members": [{"name":"a","agent":"alpha"},{"name":"b","agent":"beta"}],
+                "members": [{"name":"a","agent":"agent://alpha"},{"name":"b","agent":"beta"}],
                 "task": "check"
             }),
         ),
@@ -689,10 +689,11 @@ async fn spawn_tool_team_rerun_adopts_every_member() {
         .filter(|v| v["type"] == "child_start")
         .collect();
     assert_eq!(starts.len(), 2);
-    for (start, member) in starts.iter().zip(["a", "b"]) {
+    for (start, (member, agent)) in starts.iter().zip([("a", "alpha"), ("b", "beta")]) {
         assert_eq!(start["callId"], "s1");
         assert_eq!(start["team"]["id"], "team_1");
         assert_eq!(start["team"]["member"], member);
+        assert_eq!(start["agent"], agent);
     }
     let admitted = only(&lines, "team admission", |v| {
         v["type"] == "message" && v["admittedJobs"] == json!(["agent_1", "agent_2"])
@@ -712,5 +713,40 @@ async fn spawn_tool_team_rerun_adopts_every_member() {
         assert_eq!(requests.iter().filter(|r| r.model.id == model).count(), 1);
     }
     assert_eq!(host.axo.list_sessions(&cwd).await.unwrap().len(), 3);
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_reference_dispatches_a_named_team() {
+    let dir = tempfile::tempdir().unwrap();
+    pair_files(dir.path());
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"a"},{"id":"b"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "team",
+                "spawn",
+                json!({"agent":"agent://pair","tasks":{"a":"go","b":"go"}}),
+            )])),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+    host.config.user.lock().unwrap().layer.agent_roots = vec![dir.path().join("agents")];
+    for model in ["a", "b"] {
+        host.api.lane(model, vec![ScriptedTurn::HangUntilCancel]);
+    }
+    let parent = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(parent.prompt("go")).await.unwrap();
+    let lines = journal(&parent);
+    let receipt = only(&lines, "team receipt", |v| {
+        v["message"]["toolCallId"] == "team"
+    });
+    assert_eq!(
+        lines[receipt]["admittedJobs"],
+        json!(["agent_1", "agent_2"])
+    );
     parent.shutdown().await;
 }

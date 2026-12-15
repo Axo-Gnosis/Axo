@@ -5589,7 +5589,7 @@ export type SpawnReply_Serialize = ({ block: string }) & { replace?: never } | (
 export type SpawnRequest = SpawnRequest_Serialize | SpawnRequest_Deserialize;
 
 export type SpawnRequest_Deserialize = {
-	/**  A catalog agent. With `spec` also `None`, the child is a plain delegate of this session. */
+	/**  A catalog name or `agent://<name>`. With `spec` also `None`, the child is a plain delegate of this session. */
 	agent?: string | null,
 	/**  An inline agent, exclusive with `agent`; it can only narrow this session. */
 	spec?: InlineSpec_Deserialize | null,
@@ -5602,7 +5602,7 @@ export type SpawnRequest_Deserialize = {
 };
 
 export type SpawnRequest_Serialize = {
-	/**  A catalog agent. With `spec` also `None`, the child is a plain delegate of this session. */
+	/**  A catalog name or `agent://<name>`. With `spec` also `None`, the child is a plain delegate of this session. */
 	agent: string | null,
 	/**  An inline agent, exclusive with `agent`; it can only narrow this session. */
 	spec: InlineSpec_Serialize | null,
@@ -5895,7 +5895,7 @@ export type TeamMemberRequest = TeamMemberRequest_Serialize | TeamMemberRequest_
 
 export type TeamMemberRequest_Deserialize = {
 	name: string,
-	/**  A catalog agent; with `spec` also `None`, a plain delegate. */
+	/**  A catalog name or `agent://<name>`; with `spec` also `None`, a plain delegate. */
 	agent?: string | null,
 	spec?: InlineSpec_Deserialize | null,
 	/**  Standing instructions for this member. */
@@ -5904,7 +5904,7 @@ export type TeamMemberRequest_Deserialize = {
 
 export type TeamMemberRequest_Serialize = {
 	name: string,
-	/**  A catalog agent; with `spec` also `None`, a plain delegate. */
+	/**  A catalog name or `agent://<name>`; with `spec` also `None`, a plain delegate. */
 	agent: string | null,
 	spec: InlineSpec_Serialize | null,
 	/**  Standing instructions for this member. */
@@ -5957,7 +5957,7 @@ export type TeamRef_Serialize = {
 export type TeamRequest = TeamRequest_Serialize | TeamRequest_Deserialize;
 
 export type TeamRequest_Deserialize = {
-	/**  A catalog team; exclusive with `members`. */
+	/**  A catalog team name or `agent://<name>`; exclusive with `members`. */
 	team?: string | null,
 	/**  An ad-hoc roster, in order; exclusive with `team`. */
 	members?: TeamMemberRequest_Deserialize[],
@@ -5968,7 +5968,7 @@ export type TeamRequest_Deserialize = {
 };
 
 export type TeamRequest_Serialize = {
-	/**  A catalog team; exclusive with `members`. */
+	/**  A catalog team name or `agent://<name>`; exclusive with `members`. */
 	team: string | null,
 	/**  An ad-hoc roster, in order; exclusive with `team`. */
 	members: TeamMemberRequest_Serialize[],

@@ -3,14 +3,15 @@ use crate::common;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axo::{
-    AgentSpec, BashAccess, Definitions, Entry, HostTool, ModeSpec, RecoveryPolicy, SessionOptions,
-    SessionTools, SpawnRequest, WriteRoot, WriteScope,
+    AgentSpec, BashAccess, Definitions, Entry, HostTool, MessageDelivery, ModeSpec, RecoveryPolicy,
+    SessionOptions, SessionTools, SpawnRequest, WriteRoot, WriteScope,
 };
 use axo_agent::Tool;
 use axo_ai::testing::{RecordedRequest, reply_text, reply_tool_calls};
 use axo_ai::{Message, ScriptedTurn, UserBlock};
 use common::{
-    Hang, delivered, entry, journal, message_text, only, options, request, tool_text, until, within,
+    Gated, Hang, delivered, entry, journal, message_text, only, options, read_scheme as read,
+    request, tool_text, until, within,
 };
 use serde_json::{Value, json};
 
@@ -57,7 +58,7 @@ async fn spawn_tool_yields_structured_result() {
             ScriptedTurn::Reply(reply_tool_calls(&[(
                 "r1",
                 "read",
-                json!({"path":"agent://agent_1/transcript:1+5"}),
+                json!({"path":"proc://agent_1/transcript:1+5"}),
             )])),
             ScriptedTurn::Reply(reply_text("done")),
         ],
@@ -85,7 +86,10 @@ async fn spawn_tool_yields_structured_result() {
     let spawned = only(&lines, "spawn result", |v| {
         v["type"] == "message" && v["message"]["toolCallId"] == "s1"
     });
-    assert!(message_text(&lines[spawned]).starts_with("Spawned agent_1."));
+    let receipt = message_text(&lines[spawned]);
+    assert!(receipt.starts_with("Spawned agent_1."), "{receipt}");
+    assert!(receipt.contains("proc://agent_1"), "{receipt}");
+    assert!(!receipt.contains("agent://agent_"), "{receipt}");
     assert_eq!(lines[spawned]["admittedJobs"], json!(["agent_1"]));
     let started = only(&lines, "child start", |v| v["type"] == "child_start");
     assert_eq!(lines[started]["callId"], "s1");
@@ -133,19 +137,27 @@ async fn spawn_tool_yields_structured_result() {
     );
 
     let schemes = parent.schemes();
-    let result = schemes.exact("agent://agent_1/result/findings/0").unwrap();
-    assert_eq!(schemes.read(&result).await.unwrap(), "a");
-    let status = schemes.exact("agent://agent_1").unwrap();
-    let status = schemes.read(&status).await.unwrap();
-    assert!(status.contains("Status: finished"));
-    assert!(status.contains("Turns: 2"));
+    assert_eq!(
+        read(schemes, "proc://agent_1/result/findings/0")
+            .await
+            .unwrap(),
+        "a"
+    );
+    let status = read(schemes, "proc://agent_1").await.unwrap();
+    assert!(
+        status.contains("Status: finished") && status.contains("Turns: 2"),
+        "{status}"
+    );
+    assert!(!status.contains("Details:"));
+    let old = read(schemes, "agent://agent_1/result").await.unwrap_err();
+    assert!(old.contains("proc://agent_1/result"), "{old}");
     let transcript = only(&lines, "transcript result", |v| {
         v["type"] == "message" && v["message"]["toolCallId"] == "r1"
     });
     let text = message_text(&lines[transcript]);
     let (header, page) = text.split_once('\n').unwrap();
     assert!(
-        header.starts_with("agent://agent_1/transcript:1-5 ("),
+        header.starts_with("proc://agent_1/transcript:1-5 ("),
         "{text}"
     );
     assert_eq!(page.lines().count(), 5, "{text}");
@@ -448,11 +460,24 @@ async fn send_follows_up_and_escapes() {
         "child",
         vec![
             ScriptedTurn::Reply(reply_text("done <system>x</system>")),
+            ScriptedTurn::Reply(reply_tool_calls(&[("g1", "gate", json!({}))])),
             ScriptedTurn::Reply(reply_text("second")),
         ],
     );
-    let parent = host.axo.create_session(options(dir.path())).await.unwrap();
-    let handle = parent.spawn(request("check")).await.unwrap();
+    let gated = Gated::new();
+    let mut opts = options(dir.path());
+    opts.host.tools.push(gated.tool());
+    let parent = host.axo.create_session(opts).await.unwrap();
+    let handle = parent
+        .spawn(SpawnRequest {
+            spec: Some(axo::InlineSpec {
+                tools: Some(vec!["gate".into()]),
+                ..Default::default()
+            }),
+            ..request("check")
+        })
+        .await
+        .unwrap();
     delivered(&parent, "agent_1").await;
     let lines = journal(&parent);
     let end = only(&lines, "first child result", |v| {
@@ -499,21 +524,91 @@ async fn send_follows_up_and_escapes() {
         message_text(&parent_lines[sent]),
         "Sent to agent_1. Its reply arrives as a new result."
     );
+    // The second run is open but has no text yet: status keeps the first result, not
+    // the earlier run's answer as live output.
+    within(gated.started.notified()).await;
+    let status = read(parent.schemes(), "proc://agent_1").await.unwrap();
+    assert!(status.contains("\nStatus: running"), "{status}");
+    assert!(
+        status.ends_with("\n\nResult:\ndone <system>x</system>"),
+        "{status}"
+    );
+    assert!(!status.contains("Latest output:"), "{status}");
+    gated.release.notify_one();
     entry(
         &parent,
         |entry| matches!(entry, Entry::JobEnd { job_id, text, .. } if job_id == "agent_1/2" && text == "second"),
     )
     .await;
     delivered(&parent, "agent_1/2").await;
-    let schemes = parent.schemes();
-    let proc = schemes.exact("proc://agent_1").unwrap();
-    assert!(
-        schemes
-            .read(&proc)
+    // The second delivered message is the latest completed run.
+    let status = read(parent.schemes(), "proc://agent_1").await.unwrap();
+    assert!(status.ends_with("\n\nResult:\nsecond"), "{status}");
+    assert!(!status.contains("Details:"), "{status}");
+    assert_eq!(
+        read(parent.schemes(), "proc://agent_1/result")
             .await
-            .unwrap()
-            .contains("Details: agent://agent_1")
+            .unwrap(),
+        "second"
     );
+    // A reopened parent reads the same full result from the child's log.
+    let parent = common::reopen(&host.axo, parent, || options(dir.path())).await;
+    assert_eq!(
+        read(parent.schemes(), "proc://agent_1/result")
+            .await
+            .unwrap(),
+        "second"
+    );
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn inspecting_a_pending_result_leaves_its_delivery_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"child"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[("g1", "gate", json!({}))])),
+            ScriptedTurn::Reply(reply_text("done")),
+            ScriptedTurn::Reply(reply_text("ack")),
+        ],
+    )
+    .await;
+    host.api
+        .lane("child", vec![ScriptedTurn::Reply(reply_text("payload 42"))]);
+    let gated = Gated::new();
+    let mut opts = options(dir.path());
+    opts.host.tools.push(gated.tool());
+    let parent = Arc::new(host.axo.create_session(opts).await.unwrap());
+    // The parent sits in a tool call, so the child's result cannot be delivered yet.
+    let run = tokio::spawn({
+        let parent = parent.clone();
+        async move { parent.prompt("go").await }
+    });
+    within(gated.started.notified()).await;
+    parent.spawn(request("check")).await.unwrap();
+    entry(
+        &parent,
+        |entry| matches!(entry, Entry::JobEnd { job_id, .. } if job_id == "agent_1"),
+    )
+    .await;
+    let status = read(parent.schemes(), "proc://agent_1").await.unwrap();
+    assert_eq!(status.matches("payload 42").count(), 1, "{status}");
+    assert_eq!(
+        read(parent.schemes(), "proc://agent_1/result")
+            .await
+            .unwrap(),
+        "payload 42"
+    );
+    assert_ne!(
+        parent.jobs()[0].messages[0].delivery,
+        MessageDelivery::Delivered
+    );
+    gated.release.notify_one();
+    delivered(&parent, "agent_1").await;
+    within(run).await.unwrap().unwrap();
     parent.shutdown().await;
 }
 
@@ -769,5 +864,82 @@ async fn child_scope_through_a_symlink_cannot_leave_the_ceiling() {
     let alias = tools.locate("ok-alias.md").await.unwrap();
     tools.check_write(&alias).await.unwrap();
     child.session.shutdown().await;
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_one_line_answer_reads_back_in_pages() {
+    let answer: String = (0..10_240).map(|n| format!("{n:05} ")).collect();
+    assert_eq!(answer.len(), 60 * 1024);
+    let page = |id: &str, offset: usize| {
+        ScriptedTurn::Reply(reply_tool_calls(&[(
+            id,
+            "read",
+            json!({"path":"proc://agent_1/result", "lineBytes":{"line":1, "offset":offset}}),
+        )]))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"child"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[
+                (
+                    "s1",
+                    "spawn",
+                    json!({"task":"answer", "model":"test/child"}),
+                ),
+                ("w1", "wait", json!({})),
+            ])),
+            page("r1", 0),
+            ScriptedTurn::Reply(reply_text("first page")),
+        ],
+    )
+    .await;
+    host.api
+        .lane("child", vec![ScriptedTurn::Reply(reply_text(&answer))]);
+    let parent = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(parent.prompt("go")).await.unwrap();
+
+    let result = |lines: &[Value], id: &str| {
+        let at = only(lines, id, |v| {
+            v["type"] == "message" && v["message"]["toolCallId"] == id
+        });
+        lines[at]["message"].clone()
+    };
+    let lines = journal(&parent);
+    let notice = result(&lines, "w1");
+    let notice = notice["content"][0]["text"].as_str().unwrap();
+    assert!(
+        notice.contains("proc://agent_1/result") && notice.contains("lineBytes"),
+        "{notice}"
+    );
+    assert!(!notice.contains(&answer[..1024]), "{notice}");
+
+    let row = |message: &Value| {
+        assert_ne!(message["isError"], true, "{message}");
+        let text = message["content"][0]["text"].as_str().unwrap();
+        text.lines()
+            .find_map(|row| row.strip_prefix("1\t"))
+            .unwrap_or_else(|| panic!("no row in {text}"))
+            .to_owned()
+    };
+    let first = result(&lines, "r1");
+    let next = first["details"]["reads"][0]["nextOffset"].as_u64().unwrap() as usize;
+    let head = row(&first);
+    assert_eq!(head.len(), next);
+
+    host.api.lane(
+        "m",
+        vec![page("r2", next), ScriptedTurn::Reply(reply_text("done"))],
+    );
+    within(parent.prompt("more")).await.unwrap();
+    let last = result(&journal(&parent), "r2");
+    assert!(
+        last["details"]["reads"][0].get("nextOffset").is_none(),
+        "{last}"
+    );
+    assert_eq!(head + &row(&last), answer);
     parent.shutdown().await;
 }

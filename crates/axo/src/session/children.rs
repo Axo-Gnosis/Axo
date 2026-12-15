@@ -86,6 +86,10 @@ enum LogEntries {
 }
 
 impl ChildLog {
+    pub(crate) fn output_schema(&self) -> Option<&Value> {
+        self.link.as_ref()?.spec.output.as_ref()
+    }
+
     pub(crate) fn entries(&self) -> &[SeqEntry] {
         match &self.entries {
             LogEntries::Live(view) => &view.entries,
@@ -546,8 +550,7 @@ impl SessionHooks {
         let log = sessions
             .child_log(&*self.inherited.store, child_id, &child.path)
             .await?;
-        let output = log.link.as_ref().and_then(|link| link.spec.output.as_ref());
-        report_runs(jobs, child_id, log.entries(), output).await?;
+        report_runs(jobs, child_id, log.entries(), log.output_schema()).await?;
         if log.live.is_some() {
             return Ok(());
         }

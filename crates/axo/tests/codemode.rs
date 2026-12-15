@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axo::{Axo, ConfigLayer, JsonlStore, ProjectAccess, Session, ToolPolicy, ToolScope};
+use axo::{AgentSpec, Axo, ConfigLayer, JsonlStore, ProjectAccess, Session, ToolPolicy, ToolScope};
 use axo_agent::{BeforeToolCallContext, RunOutcome, ToolCallDecision, ToolError};
 use axo_ai::testing::{fixture_provider, reply_text, reply_tool_calls};
 use axo_ai::transcript::current_system_message;
@@ -706,42 +706,71 @@ async fn stop_aborts_the_foreground_script_and_its_command_within_the_grace_peri
 
 #[tokio::test]
 async fn spawn_then_wait_returns_the_childs_typed_value() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = common::host_with(
-        dir.path(),
-        json!([{"id": "m"}, {"id": "child"}]),
-        settings(),
-        vec![
-            script(
-                "delegate",
-                r#"
-const spawned = await tools.spawn({task: "Report a count", spec: {
-    prompt: "Yield the count", model: "test/child",
-    output: {type: "object", properties: {count: {type: "integer"}}, required: ["count"]}
-}});
-const r = await tools.wait({});
+    let schema =
+        json!({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]});
+    for (args, expected) in [
+        (
+            json!({"task":"Report a count", "spec":{"prompt":"Yield the count", "model":"test/child", "output":schema}}),
+            Value::Null,
+        ),
+        (
+            json!({"task":"Report a count", "agent":"agent://secret"}),
+            json!("secret"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = common::host_with(
+            dir.path(),
+            json!([{"id": "m"}, {"id": "child"}]),
+            settings(),
+            vec![
+                script(
+                    "delegate",
+                    &format!(
+                        r#"
+const spawned = await tools.spawn({args});
+const r = await tools.wait({{}});
 return r.results.find(item => item.job === spawned.job).value;
-"#,
-            ),
-            done(),
-        ],
-    )
-    .await;
-    host.api
-        .lane("child", vec![call("yield", "yield", json!({"count": 7}))]);
-    let session = host.axo.create_session(options(dir.path())).await.unwrap();
-    prompt(&session, "Delegate and wait").await;
-    let lines = journal(&session);
-    assert_eq!(
-        serde_json::from_str::<Value>(message_text(success(&lines, "delegate"))).unwrap(),
-        json!({"count": 7})
-    );
-    let spawn = nested(&lines, "delegate", "spawn");
-    let wait = nested(&lines, "delegate", "wait");
-    assert!(spawn < wait && wait < result(&lines, "delegate"));
-    assert_eq!(lines[spawn]["admittedJobs"], json!(["agent_1"]));
-    assert_eq!(lines[wait]["deliveredJobs"], json!(["agent_1"]));
-    session.shutdown().await;
+"#
+                    ),
+                ),
+                done(),
+            ],
+        )
+        .await;
+        host.api
+            .lane("child", vec![call("yield", "yield", json!({"count": 7}))]);
+
+        let mut opts = options(dir.path());
+        // The reference case takes its model lane and result schema from this definition.
+        opts.host.definitions.agents.push(AgentSpec {
+            name: "secret".into(),
+            description: "Counts things".into(),
+            hidden: true,
+            model: Some("test/child".into()),
+            output: Some(schema.clone()),
+            body: "Yield the count".into(),
+            ..Default::default()
+        });
+
+        let session = host.axo.create_session(opts).await.unwrap();
+        prompt(&session, "Delegate and wait").await;
+        let lines = journal(&session);
+        assert_eq!(
+            serde_json::from_str::<Value>(message_text(success(&lines, "delegate"))).unwrap(),
+            json!({"count": 7})
+        );
+        let spawn = nested(&lines, "delegate", "spawn");
+        let wait = nested(&lines, "delegate", "wait");
+        assert!(spawn < wait && wait < result(&lines, "delegate"));
+        // The call keeps its reference; everything downstream stores the bare name.
+        assert_eq!(lines[spawn]["arguments"]["agent"], args["agent"]);
+        assert_eq!(lines[spawn]["admittedJobs"], json!(["agent_1"]));
+        assert_eq!(lines[wait]["deliveredJobs"], json!(["agent_1"]));
+        let started = only(&lines, "child start", |v| v["type"] == "child_start");
+        assert_eq!(lines[started]["agent"], expected);
+        session.shutdown().await;
+    }
 }
 
 const RAW_CODE: &str = "print(\"a\\\\b\");\nreturn 19;";

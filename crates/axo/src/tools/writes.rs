@@ -20,6 +20,8 @@ use crate::schemes::SchemeUrl;
 
 type EditFile<'a> = dyn FnOnce(&[u8], &str) -> Result<Vec<u8>, ToolError> + Send + 'a;
 
+type FileConverter<T> = fn(Vec<u8>, &str) -> Result<T, ToolError>;
+
 pub enum FileWrite<'a> {
     /// Create or replace a file with these bytes.
     Replace(Vec<u8>),
@@ -220,20 +222,26 @@ impl SessionTools {
         path: &str,
         limit: Option<u64>,
     ) -> Result<FileRead, ToolError> {
-        self.read_file_as(cancel, path, limit, |bytes, _| Ok(bytes))
+        self.read_file_as(cancel, path, limit, Some(|bytes, _| Ok(bytes)))
             .await
     }
 
+    /// Without a file converter, reject nonvirtual targets before reading or recording them.
     pub(super) async fn read_file_as<T: AsRef<[u8]>>(
         &self,
         cancel: &CancellationToken,
         request: &str,
         limit: Option<u64>,
-        convert: impl FnOnce(Vec<u8>, &str) -> Result<T, ToolError> + Send,
+        convert: Option<FileConverter<T>>,
     ) -> Result<FileRead<T>, ToolError> {
         let read = async {
             let (located, handler) = self.locate_handler(request).await?;
-            match (located.existing(), handler) {
+            let target = if convert.is_some() {
+                located.existing()
+            } else {
+                located
+            };
+            match (target, handler) {
                 (Located::Virtual { url }, Some(handler)) => {
                     let text = handler.read(&url, self.schemes.context()).await?;
                     if let Some(limit) = limit
@@ -247,6 +255,8 @@ impl SessionTools {
                     Ok(FileRead::Virtual { url, text })
                 }
                 (Located::File { url, path, .. }, None) => {
+                    let convert =
+                        convert.ok_or_else(|| ToolError("Expected a virtual URL".into()))?;
                     let label = url.map(|url| url.to_string());
                     let _guard = lock_file(&path).await;
                     let shown = super::shown(&path, label.as_deref());

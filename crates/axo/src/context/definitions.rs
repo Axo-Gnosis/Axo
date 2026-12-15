@@ -38,6 +38,15 @@ pub(crate) struct ResolvedDefinitions {
     pub skills: Vec<Skill>,
 }
 
+impl ResolvedDefinitions {
+    /// The agent or team with exactly this bare catalog name; callers decide which kinds they accept.
+    pub(crate) fn agent_def(&self, name: &str) -> Option<&AgentDef> {
+        self.agents
+            .iter()
+            .find(|definition| definition.name() == name)
+    }
+}
+
 /// The definitions in force for one session, shared with its `skill://` scheme.
 #[derive(Default)]
 pub(crate) struct LiveDefinitions(Mutex<Arc<ResolvedDefinitions>>);

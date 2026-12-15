@@ -49,7 +49,7 @@ The script is the body of an async function in plain JavaScript: no TypeScript, 
 
 Result shapes:
 - bash → { output, exitCode, exit, truncated, fullOutput, job, durationMs }
-- read → { files: [{ path, kind, text, totalLines, lines, truncated, entries, bytes, error }] }
+- read → { files: [{ path, kind, text, totalLines, lines, truncated, nextOffset, entries, bytes, error }] }
 - grep → { matches: [{ path, line, text, context }], files, counts, truncated }
 - find → { paths, truncated }
 - wait → { reason, results: [{ job, message, label, text, isError, value }], running }

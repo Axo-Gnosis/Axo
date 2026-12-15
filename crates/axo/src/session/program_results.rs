@@ -6,7 +6,7 @@ use std::time::Duration;
 use axo_agent::{
     Calls, MessageOrigin, SteerSignal, ToolContext, ToolInvocationId, ToolOutput, ToolUpdates,
 };
-use axo_ai::testing::reply_tool_calls;
+use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{
     FileCredentialStore, Models, ModelsConfig, ModelsOptions, ScriptedApi, ScriptedTurn, ToolCall,
     UserBlock,
@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Session, SessionOptions};
-use crate::{Axo, JobKind, JsonlStore, ProjectAccess, StaticEnv};
+use crate::tools::truncate::DEFAULT_MAX_BYTES;
+use crate::{Axo, JobKind, JobStatus, JsonlStore, ProjectAccess, StaticEnv};
 
 pub(super) async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Session) {
     let dir = tempfile::tempdir().unwrap();
@@ -229,6 +230,76 @@ async fn read_whole_mixed_and_selected() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn read_pages_an_oversized_virtual_line() {
+    // One ASCII byte, then 3-byte characters, so the first page boundary lands inside one.
+    let line = format!("a{}", "€".repeat(20_000));
+    assert_ne!((DEFAULT_MAX_BYTES - "1\t".len() - 1) % 3, 0);
+    let (_dir, session) = session(vec![ScriptedTurn::Reply(reply_text(&format!(
+        "{line}\nafter"
+    )))])
+    .await;
+    assert!(session.hooks.claim_idle());
+    let jobs = &session.hooks.tools.runner.jobs;
+    execute(
+        &session,
+        "spawn",
+        json!({"task":"answer", "model":"test/child"}),
+        false,
+    )
+    .await;
+    jobs.settle(jobs.receipts(&MessageOrigin::Tool(INVOCATION)), true)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.jobs()[0].status != JobStatus::Finished {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("child finished");
+
+    let url = "proc://agent_1/result";
+    let (mut offset, mut pages, mut rebuilt) = (0, 0, String::new());
+    loop {
+        let args = json!({"path":url, "lineBytes":{"line":1, "offset":offset}});
+        let direct = execute(&session, "read", args.clone(), false).await;
+        let nested = execute(&session, "read", args, true).await;
+        assert!(!direct.is_error && !nested.is_error, "{}", text(&direct));
+        let read = &direct.details.as_ref().unwrap()["reads"][0];
+        let piece = &nested.structured_content.as_ref().unwrap()["files"][0];
+        let slice = piece["text"].as_str().unwrap();
+        let row = text(&direct)
+            .lines()
+            .find_map(|row| row.strip_prefix("1\t"))
+            .unwrap();
+        assert_eq!(row, slice, "direct and scripted pages agree");
+        assert_eq!(read["lineBytes"], json!({"line":1, "offset":offset}));
+        assert_eq!(read["lines"], json!([[1, 1]]));
+        assert_eq!(read["nextOffset"], piece["nextOffset"]);
+        assert_eq!(piece["lines"], json!([[1, 1]]));
+        assert_eq!(piece["totalLines"], 2);
+        rebuilt.push_str(slice);
+        pages += 1;
+        match piece.get("nextOffset") {
+            Some(next) => {
+                let next = next.as_u64().unwrap() as usize;
+                assert_eq!(next, offset + slice.len());
+                assert!(next < line.len() && line.is_char_boundary(next));
+                assert_eq!(piece["truncated"], true);
+                assert!(text(&direct).contains(&format!("\"offset\":{next}")));
+                offset = next;
+            }
+            None => {
+                assert_eq!(piece["truncated"], false);
+                assert!(read.get("nextOffset").is_none());
+                break;
+            }
+        }
+    }
+    assert_eq!(rebuilt, line);
+    assert!(pages >= 2);
 }
 
 #[tokio::test]

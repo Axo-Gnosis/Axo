@@ -489,7 +489,7 @@ pub(crate) fn session_schemes(
 ) -> Result<(Schemes, Vec<Diagnostic>, bool), Error> {
     let mut diagnostics = Vec::new();
     let mut builtins: Vec<Arc<dyn Scheme>> = vec![
-        Arc::new(SkillScheme::new(definitions)),
+        Arc::new(SkillScheme::new(definitions.clone())),
         Arc::new(DirScheme::local(cx.session_dir.join(LOCAL_DIR))),
     ];
     let docs = docs_dir.is_some_and(|docs_dir| {
@@ -512,14 +512,12 @@ pub(crate) fn session_schemes(
         ready
     });
     if let Some(live) = live {
-        builtins.push(Arc::new(ProcScheme {
-            jobs: live.jobs.clone(),
-        }));
-        builtins.push(Arc::new(AgentScheme::new(
+        builtins.push(Arc::new(ProcScheme::new(
             live.jobs,
             live.sessions,
             live.store,
         )));
+        builtins.push(Arc::new(AgentScheme::new(definitions)));
         builtins.push(Arc::new(crate::schemes::tool::ToolScheme::new(
             live.deferred,
         )));

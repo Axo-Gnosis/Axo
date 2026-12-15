@@ -193,8 +193,7 @@ async fn await_jobs(
 
 /// `read`s `url` through the session's own schemes, as a host displaying it would.
 async fn read_url(session: &Session, url: &str) -> String {
-    let url = session.schemes().exact(url).expect("registered scheme");
-    session.schemes().read(&url).await.unwrap()
+    common::read_scheme(session.schemes(), url).await.unwrap()
 }
 
 #[tokio::test]
@@ -1095,6 +1094,16 @@ async fn host_job_api_reports_and_kills() {
         )),
         "{detail}"
     );
+    // Result and transcript paths belong to subagents only.
+    for path in ["bg_1/result", "bg_1/transcript", "bg_1/result/0"] {
+        let error = common::read_scheme(session.schemes(), &format!("proc://{path}"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with("Unsupported proc:// path"),
+            "{path}: {error}"
+        );
+    }
 
     await_run_end(&session, before_kill).await;
     session.shutdown().await;
