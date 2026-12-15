@@ -9,9 +9,6 @@ use axo_ai::{ApiKind, Error, Model, ModelsRequest, ProviderModels};
 
 use crate::{BASE_URL, PROVIDER, account_get};
 
-/// The wire prefix that keeps tool names clear of Claude Code's own.
-const TOOL_NAME_PREFIX: &str = "_";
-
 pub(crate) struct AnthropicAuthModels {
     pub(crate) http: reqwest::Client,
 }
@@ -76,6 +73,5 @@ fn subscription_model(model: &Model) -> Model {
     model.provider = PROVIDER.to_owned();
     model.cost = None;
     model.service_tiers.clear();
-    model.compat.tool_name_prefix = Some(TOOL_NAME_PREFIX.to_owned());
     model
 }

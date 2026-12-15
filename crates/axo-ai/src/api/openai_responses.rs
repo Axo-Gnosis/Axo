@@ -1,19 +1,21 @@
 //! OpenAI Responses API over SSE (`POST {base}/responses`), authenticated with a bearer API
-//! key. Port of pi `api/openai-responses.ts` with the event mapping of
-//! `openai-codex-responses.ts`, so providers that rename the terminal events (Codex) decode
-//! too. Not ported: the WebSocket transport and `previous_response_id` continuation.
+//! key, or over a per-session WebSocket for models with `compat.websocket`. Port of pi
+//! `api/openai-responses.ts` with the event mapping of `openai-codex-responses.ts`, so
+//! providers that rename the terminal events (Codex) decode too.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::http::{dispatch, read_sse};
+use crate::api::http::{dispatch, idle_timeout, read_sse, rewrite};
 use crate::api::responses::{
     ConvertOptions, ResponsesStream, convert_messages, convert_tools, raw_tool_inputs,
 };
+use crate::api::responses_socket::{Exchange, Sockets};
 use crate::api::{
     Api, CacheRetention, ProviderRequest, ProviderResponse, Reply, StreamOptions, respond,
 };
@@ -21,7 +23,7 @@ use crate::event::AssistantEvent;
 use crate::model::{ApiKind, Model, PromptCacheKeyMode, SessionAffinityFormat, tier_wire};
 use crate::thinking::clamp_level;
 use crate::transcript::{Transcript, resolve_transcript_tools, system_message_text};
-use crate::types::{ServiceTier, StopReason, ThinkingLevel};
+use crate::types::{AssistantMessage, Message, ServiceTier, StopReason, ThinkingLevel};
 
 /// The fixed `reasoning.effort` while `configuration_update` items carry the level.
 const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
@@ -37,14 +39,26 @@ const RESPONSE_STATUSES: [&str; 6] = [
     "in_progress",
 ];
 
-/// Streams OpenAI Responses replies.
+/// Streams OpenAI Responses replies. It owns the WebSocket of each session of a
+/// `compat.websocket` model, so one instance should serve a host's requests.
 pub struct ResponsesApi {
     http: reqwest::Client,
+    sockets: Arc<Sockets>,
 }
 
 impl ResponsesApi {
+    /// Upgrades WebSockets with `api::http::websocket_client`.
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http }
+        Self::with_websocket_client(http, super::http::websocket_client())
+    }
+
+    /// `websocket` serves the upgrades; it must be HTTP/1.1 only
+    /// (`ModelsOptions::websocket_client`).
+    pub fn with_websocket_client(http: reqwest::Client, websocket: reqwest::Client) -> Self {
+        Self {
+            http,
+            sockets: Arc::new(Sockets::new(websocket)),
+        }
     }
 }
 
@@ -59,26 +73,116 @@ impl Api for ResponsesApi {
         let tier = model.effective_tier(opts.simple.service_tier);
         let request = build_request(model, &transcript, &opts, tier);
         let http = self.http.clone();
+        let sockets = Arc::clone(&self.sockets);
         let owned_model = model.clone();
         respond(model, tier, cancel, move |mut reply, cancel| async move {
             let result = async {
                 let (request, raw_inputs, level) = request?;
                 reply.message.provider_thinking_level = level;
-                let response = dispatch(
-                    &http,
-                    &opts,
-                    &owned_model,
-                    request,
-                    &cancel,
-                    &mut reply,
-                    describe,
-                )
-                .await?;
-                drive(&owned_model, response, raw_inputs, &cancel, &mut reply).await
+                let model = &owned_model;
+                let session = opts
+                    .simple
+                    .session_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && model.compat.websocket == Some(true));
+                if let Some(session) = session
+                    && let Some(socket_request) = socket_request(&request)
+                {
+                    let socket_request =
+                        rewrite(&opts, model, socket_request, &cancel, &mut reply).await?;
+                    let idle = idle_timeout(opts.simple.idle_timeout);
+                    if let Some(exchange) = sockets
+                        .open(&socket_request, session, idle, &cancel)
+                        .await?
+                    {
+                        return drive_socket(
+                            model, exchange, raw_inputs, &opts, &cancel, &mut reply,
+                        )
+                        .await;
+                    }
+                }
+                let response =
+                    dispatch(&http, &opts, model, request, &cancel, &mut reply, describe).await?;
+                drive(model, response, raw_inputs, &cancel, &mut reply).await
             }
             .await;
             (reply, result)
         })
+    }
+}
+
+/// `request` with its URL on the WebSocket scheme, before the provider's rewrite, which
+/// tells the two apart by it.
+fn socket_request(request: &ProviderRequest) -> Option<ProviderRequest> {
+    let url = if let Some(rest) = request.url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else {
+        format!("ws://{}", request.url.strip_prefix("http://")?)
+    };
+    Some(ProviderRequest {
+        url,
+        ..request.clone()
+    })
+}
+
+/// Decodes a response arriving over the session's socket, then hands the socket back with
+/// what continues it.
+async fn drive_socket(
+    model: &Model,
+    mut exchange: Exchange,
+    raw_inputs: HashMap<String, String>,
+    opts: &StreamOptions,
+    cancel: &CancellationToken,
+    reply: &mut Reply,
+) -> Result<StopReason, String> {
+    if let (Some(observe), Some(headers)) = (&opts.observe, &exchange.headers) {
+        observe(101, headers);
+    }
+    let idle = idle_timeout(opts.simple.idle_timeout);
+    reply.start();
+    let mut stream = ResponsesStream::new(model, raw_inputs.clone());
+    loop {
+        let data = exchange.next(idle, cancel).await?;
+        if map_event(&mut stream, &data, reply)?.is_break() {
+            break;
+        }
+    }
+    stream.finish(reply)?;
+    let replay = replay(model, &reply.message, &raw_inputs);
+    exchange.keep(reply.message.response_id.as_deref(), replay);
+    Ok(reply.message.stop_reason)
+}
+
+/// The input items the next request will replay `message` as, without the
+/// `configuration_update` items that sit around it.
+fn replay(
+    model: &Model,
+    message: &AssistantMessage,
+    raw_inputs: &HashMap<String, String>,
+) -> Vec<Value> {
+    let raw_inputs = raw_inputs
+        .iter()
+        .map(|(name, property)| (name.as_str(), property.as_str()))
+        .collect();
+    let message = [Message::Assistant(message.clone())];
+    convert_messages(model, &message, &convert_options(model, None), &raw_inputs)
+}
+
+/// How the transcript converts for `model`.
+fn convert_options<'a>(
+    model: &Model,
+    configuration_update_effort: Option<&'a str>,
+) -> ConvertOptions<'a> {
+    let compat = &model.compat;
+    ConvertOptions {
+        configuration_update_effort,
+        supports_mid_convo_system_messages: compat
+            .supports_mid_convo_system_messages
+            .unwrap_or(false),
+        supports_strict_mode: compat.supports_strict_mode.unwrap_or(true),
+        supports_custom_tools: compat
+            .supports_custom_tools
+            .unwrap_or(model.provider == "openai"),
     }
 }
 
@@ -180,17 +284,7 @@ fn build_request_body(
     tier: ServiceTier,
     configuration_update_effort: Option<&str>,
 ) -> (Value, HashMap<String, String>) {
-    let compat = &model.compat;
-    let options = ConvertOptions {
-        configuration_update_effort,
-        supports_mid_convo_system_messages: compat
-            .supports_mid_convo_system_messages
-            .unwrap_or(false),
-        supports_strict_mode: compat.supports_strict_mode.unwrap_or(true),
-        supports_custom_tools: compat
-            .supports_custom_tools
-            .unwrap_or(model.provider == "openai"),
-    };
+    let options = convert_options(model, configuration_update_effort);
     let raw_inputs = if options.supports_custom_tools {
         raw_tool_inputs(transcript)
     } else {

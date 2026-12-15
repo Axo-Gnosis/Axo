@@ -805,6 +805,7 @@ async fn responses_declares_codemode_as_custom_and_runs_raw_javascript() {
             credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
             cache_dir: None,
             http_client: None,
+            websocket_client: None,
             extended_context: false,
         })
         .await

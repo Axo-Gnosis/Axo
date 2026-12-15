@@ -77,6 +77,7 @@ pub async fn builder(root: PathBuf) -> Result<AxoBuilder, Box<dyn std::error::Er
     };
     let models = Models::load(ModelsOptions {
         http_client: None,
+        websocket_client: None,
         cache_dir: Some(root.join("cache")),
         config: models_config,
         extended_context,

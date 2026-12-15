@@ -80,6 +80,7 @@ async fn models(config: ModelsConfig) -> Result<Models, axo_ai::Error> {
         config,
         credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
         http_client: None,
+        websocket_client: None,
     })
     .await
 }

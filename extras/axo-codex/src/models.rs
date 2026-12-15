@@ -319,6 +319,7 @@ fn codex_model(row: CodexRow, catalog: &[std::sync::Arc<Model>], extended_contex
         // The prompt goes out as a leading developer item; later prompt changes follow in place.
         compat: Compat {
             supports_mid_convo_system_messages: Some(true),
+            websocket: Some(true),
             ..Compat::default()
         },
     };

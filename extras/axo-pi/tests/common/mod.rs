@@ -50,6 +50,7 @@ impl Host {
                 config: ModelsConfig::default(),
                 credentials,
                 http_client: None,
+                websocket_client: None,
             })
             .await
             .unwrap(),

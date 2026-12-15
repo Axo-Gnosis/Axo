@@ -28,6 +28,16 @@ pub fn client() -> reqwest::Client {
         .expect("TLS backend initialization failed")
 }
 
+/// [`client`] limited to HTTP/1.1, for WebSocket upgrades: the upgrade is an HTTP/1.1
+/// exchange, and the shared client would negotiate HTTP/2.
+pub fn websocket_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .http1_only()
+        .user_agent(concat!("axo/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("TLS backend initialization failed")
+}
+
 /// pi's `httpIdleTimeoutMs` default: long enough for a slow reasoning start, short enough
 /// that a stalled stream reaches turn retry instead of holding the run.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -43,7 +53,7 @@ pub(crate) fn idle_timeout(timeout: Option<Duration>) -> Option<Duration> {
 }
 
 /// The error text of a timed-out request; "timed out" is a retryable pattern.
-fn idle_error(what: &str, timeout: Duration) -> String {
+pub(crate) fn idle_error(what: &str, timeout: Duration) -> String {
     format!(
         "Provider request timed out: no {what} for {} s",
         timeout.as_secs_f64()
@@ -215,6 +225,30 @@ async fn send_with_retry(
     }
 }
 
+/// The request after the provider's `RequestRewrite`, if it has one; a rewrite failure
+/// records its failure metadata.
+pub(crate) async fn rewrite(
+    opts: &StreamOptions,
+    model: &Model,
+    request: ProviderRequest,
+    cancel: &CancellationToken,
+    reply: &mut Reply,
+) -> Result<ProviderRequest, String> {
+    let Some(rewrite) = &opts.rewrite else {
+        return Ok(request);
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ABORTED.to_owned()),
+        result = rewrite.rewrite(model, request) => result.map_err(|error| {
+            if let Some(failure) = error.provider_failure() {
+                reply.message.failure = Some(failure);
+            }
+            error.to_string()
+        }),
+    }
+}
+
 /// Rewrite once, send each attempt through the provider's transport or axo's client with
 /// transport retry, and capture failure metadata before formatting an unsuccessful response.
 /// A failed or cancelled rewrite sends nothing. Only connect failures and retryable
@@ -229,19 +263,7 @@ pub(crate) async fn dispatch(
     reply: &mut Reply,
     describe: impl FnOnce(u16, &str, Option<&serde_json::Value>) -> String,
 ) -> Result<ProviderResponse, String> {
-    let request = match &opts.rewrite {
-        None => request,
-        Some(rewrite) => tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(ABORTED.to_owned()),
-            result = rewrite.rewrite(model, request) => result.map_err(|error| {
-                if let Some(failure) = error.provider_failure() {
-                    reply.message.failure = Some(failure);
-                }
-                error.to_string()
-            })?,
-        },
-    };
+    let request = rewrite(opts, model, request, cancel, reply).await?;
     let sender = match &opts.transport {
         Some(transport) => Sender::Transport {
             transport: transport.as_ref(),

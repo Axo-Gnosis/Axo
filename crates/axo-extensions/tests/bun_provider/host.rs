@@ -234,6 +234,7 @@ impl Host {
                 config,
                 credentials: store.clone(),
                 http_client: None,
+                websocket_client: None,
             })
             .await
             .unwrap(),

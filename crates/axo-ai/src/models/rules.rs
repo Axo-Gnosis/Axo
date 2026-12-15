@@ -168,9 +168,11 @@ fn catalog_model(provider_id: &str, model_id: &str, dev: DevModel, today: &str) 
 
     let reasoning = &dev.capabilities.reasoning;
     let mut compat = Compat::default();
-    // First-party Responses takes developer items mid-conversation (A27 evidence is OpenAI only).
+    // First-party Responses takes developer items mid-conversation (A27 evidence is OpenAI
+    // only), and serves WebSocket mode on the same endpoint (OpenAI's WebSocket mode guide).
     if api == ApiKind::OpenAiResponses && provider_id == "openai" {
         compat.supports_mid_convo_system_messages = Some(true);
+        compat.websocket = Some(true);
     }
     let thinking_level_map = match api {
         ApiKind::AnthropicMessages => {

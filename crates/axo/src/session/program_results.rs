@@ -21,6 +21,7 @@ pub(super) async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Ses
     let dir = tempfile::tempdir().unwrap();
     let models = Models::load(ModelsOptions {
         http_client: None,
+        websocket_client: None,
         cache_dir: None,
         config: ModelsConfig::parse_jsonc(
             &json!({"providers": {"test": {

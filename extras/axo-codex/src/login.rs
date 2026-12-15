@@ -1,30 +1,29 @@
-//! OpenAI Codex (ChatGPT) OAuth: browser login with PKCE and token refresh.
+//! OpenAI Codex (ChatGPT) OAuth: browser login with PKCE, device-code login, and token refresh.
 //!
-//! Port of pi `auth/oauth/openai-codex.ts`, `pkce.ts` and `callback-server.ts`; the device-code
-//! flow is not ported.
+//! Port of pi `auth/oauth/openai-codex.ts` and `device-code.ts`; the loopback redirect and
+//! PKCE live in `axo-oauth`.
 
 use std::collections::BTreeMap;
-use std::pin::pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axo_oauth::{Callback, Received, redirect_or_paste};
 use base64::Engine;
-use base64::engine::general_purpose::{URL_SAFE_NO_PAD, URL_SAFE_PAD_INDIFFERENT};
-use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use base64::engine::general_purpose::URL_SAFE_PAD_INDIFFERENT;
+use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use url::Url;
 
 use axo_ai::{
-    Credential, Error, LoginInteraction, LoginPrompt, ModelAuth, ProviderLogin, login_auth, now_ms,
+    Credential, DeviceCode, Error, LoginInteraction, LoginOption, LoginPrompt, LoginSelect,
+    ModelAuth, ProviderLogin, login_auth, now_ms,
 };
 
+/// The OpenAI auth server.
+pub(crate) const AUTH_BASE: &str = "https://auth.openai.com";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
-const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
-const CALLBACK_ADDR: &str = "127.0.0.1:1455";
+const CALLBACK_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
@@ -32,80 +31,47 @@ const ORIGINATOR: &str = "axo";
 const ACCOUNT_HEADER: &str = "chatgpt-account-id";
 const PROVIDER_NAME: &str = "OpenAI";
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15); // pi DEFAULT_OAUTH_REFRESH_TIMEOUT_MS
+const BROWSER: &str = "browser";
+const DEVICE_CODE: &str = "device_code";
+const DEVICE_CODE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MINIMUM_INTERVAL: Duration = Duration::from_secs(1);
+/// RFC 8628 section 3.5: `slow_down` lengthens the polling interval by 5 seconds.
+const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+const TIMEOUT_MESSAGE: &str = "Device flow timed out";
+const SLOW_DOWN_TIMEOUT_MESSAGE: &str = "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again.";
 
 /// OpenAI Codex login and refresh, the [`ProviderLogin`] for `openai-codex`.
 pub(crate) struct CodexLogin {
     pub(crate) http: reqwest::Client,
+    /// [`AUTH_BASE`]; tests point it at a local server.
+    pub(crate) auth_base: String,
 }
 
 #[async_trait]
 impl ProviderLogin for CodexLogin {
-    /// The browser login. The authorize URL goes to `open_url`; the loopback callback on
-    /// `127.0.0.1:1455` races a `prompt` for a pasted redirect URL, `code#state`, a query
-    /// string or a raw code (a prompt `Err` means no manual input will come). When port 1455
-    /// is taken (it is shared with the Codex CLI) only the prompt is used.
+    /// Asks for the login method, then runs the browser or the device-code login.
     async fn login(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
-        let http = &self.http;
-        let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let challenge = URL_SAFE_NO_PAD.encode(&Sha256::digest(verifier.as_bytes())[..]);
-        let state: String = rand::random::<[u8; 16]>()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-
-        let mut url = Url::parse(AUTHORIZE_URL).expect("authorize URL is valid");
-        url.query_pairs_mut()
-            .append_pair("response_type", "code")
-            .append_pair("client_id", CLIENT_ID)
-            .append_pair("redirect_uri", REDIRECT_URI)
-            .append_pair("scope", SCOPE)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &state)
-            .append_pair("id_token_add_organizations", "true")
-            .append_pair("codex_cli_simplified_flow", "true")
-            .append_pair("originator", ORIGINATOR);
-
-        let listener = match TcpListener::bind(CALLBACK_ADDR).await {
-            Ok(listener) => Some(listener),
-            Err(err) => {
-                tracing::warn!("OAuth callback server unavailable on {CALLBACK_ADDR}: {err}");
-                None
-            }
+        let option = |id: &str, label: &str| LoginOption {
+            id: id.into(),
+            label: label.into(),
         };
-        interaction.open_url(url.as_str(), None).await;
-
-        let manual = pin!(async {
-            interaction
-                .prompt(&LoginPrompt {
-                    message: "Paste the redirect URL or authorization code".into(),
-                    placeholder: None,
-                    secret: false,
-                })
-                .await
-                .ok()
-        });
-        let input = match &listener {
-            Some(listener) => {
-                let mut callback = pin!(wait_for_callback(listener, &state));
-                let input = tokio::select! {
-                    code = &mut callback => return exchange(http, &code?, &verifier).await,
-                    input = manual => input,
-                };
-                match input {
-                    Some(input) => input,
-                    // No manual input will arrive: keep waiting for the browser.
-                    None => return exchange(http, &callback.await?, &verifier).await,
-                }
-            }
-            None => manual.await.unwrap_or_default(),
-        };
-        let (code, parsed_state) = parse_authorization_input(&input);
-        if parsed_state.is_some_and(|parsed| parsed != state) {
-            return Err(Error::Auth("State mismatch".into()));
+        let method = interaction
+            .select(&LoginSelect {
+                message: "Select OpenAI Codex login method:".into(),
+                options: vec![
+                    option(BROWSER, "Browser login (default)"),
+                    option(DEVICE_CODE, "Device code login (headless)"),
+                ],
+                default: Some(BROWSER.into()),
+            })
+            .await?;
+        match method.as_str() {
+            BROWSER => self.browser(interaction).await,
+            DEVICE_CODE => self.device_code(interaction).await,
+            other => Err(Error::Auth(format!(
+                "Unknown OpenAI Codex login method: {other}"
+            ))),
         }
-        let code = code.ok_or_else(|| Error::Auth("Missing authorization code".into()))?;
-        exchange(http, &code, &verifier).await
     }
 
     /// Refreshes the access token; the result carries the rotated refresh token.
@@ -115,18 +81,16 @@ impl ProviderLogin for CodexLogin {
                 "OpenAI Codex credential is not an OAuth credential".into(),
             ));
         };
-        let response = token_request(
-            &self.http,
-            &[
+        let response = self
+            .token_request(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &refresh),
                 ("client_id", CLIENT_ID),
-            ],
-        )
-        .timeout(REFRESH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| Error::Auth(format!("OpenAI Codex token refresh error: {err}")))?;
+            ])
+            .timeout(REFRESH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| Error::Auth(format!("OpenAI Codex token refresh error: {err}")))?;
         credential_from_response(response, "refresh").await
     }
 
@@ -147,33 +111,268 @@ impl ProviderLogin for CodexLogin {
     }
 }
 
-async fn exchange(http: &reqwest::Client, code: &str, verifier: &str) -> Result<Credential, Error> {
-    let response = token_request(
-        http,
-        &[
-            ("grant_type", "authorization_code"),
-            ("client_id", CLIENT_ID),
-            ("code", code),
-            ("code_verifier", verifier),
-            ("redirect_uri", REDIRECT_URI),
-        ],
-    )
-    .send()
-    .await?;
-    credential_from_response(response, "exchange").await
+/// What polling the device authorization returned, short of a failure.
+enum Poll {
+    Complete { code: String, verifier: String },
+    Pending,
+    SlowDown,
 }
 
-/// A form-encoded POST to the token endpoint (reqwest is built without its `form` helper).
-fn token_request(http: &reqwest::Client, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(params)
-        .finish();
-    http.post(TOKEN_URL)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(body)
+impl CodexLogin {
+    /// The browser login. The authorize URL goes to `open_url`; the loopback callback on
+    /// `127.0.0.1:1455` races a `prompt` for a pasted redirect URL, `code#state`, a query
+    /// string or a raw code. When port 1455 is taken (it is shared with the Codex CLI) only
+    /// the prompt is used.
+    async fn browser(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
+        let pkce = axo_oauth::pkce();
+        let state: String = rand::random::<[u8; 16]>()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        let mut url = Url::parse(&format!("{}/oauth/authorize", self.auth_base))
+            .map_err(|err| Error::Auth(format!("Invalid OpenAI auth URL: {err}")))?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", CLIENT_ID)
+            .append_pair("redirect_uri", REDIRECT_URI)
+            .append_pair("scope", SCOPE)
+            .append_pair("code_challenge", &pkce.challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &state)
+            .append_pair("id_token_add_organizations", "true")
+            .append_pair("codex_cli_simplified_flow", "true")
+            .append_pair("originator", ORIGINATOR);
+
+        let callback = Callback::bind(PROVIDER_NAME, CALLBACK_PATH, &[CALLBACK_PORT]).await;
+        interaction.open_url(url.as_str(), None).await;
+        let prompt = LoginPrompt {
+            message: "Paste the redirect URL or authorization code".into(),
+            placeholder: None,
+            secret: true,
+        };
+        let code = match redirect_or_paste(callback.as_ref(), &state, interaction, &prompt).await? {
+            Received::Callback(code) => code,
+            Received::Pasted(input) => {
+                let (code, parsed_state) = parse_authorization_input(&input);
+                if parsed_state.is_some_and(|parsed| parsed != state) {
+                    return Err(Error::Auth("State mismatch".into()));
+                }
+                code.ok_or_else(|| Error::Auth("Missing authorization code".into()))?
+            }
+        };
+        self.exchange(&code, &pkce.verifier, REDIRECT_URI).await
+    }
+
+    /// The device-code login: the user enters a code at `/codex/device` while this polls for
+    /// the authorization, for at most fifteen minutes. The deadline bounds every whole poll,
+    /// so a stalled reply times out too; the code exchange after it is separate.
+    async fn device_code(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
+        let base = &self.auth_base;
+        let (device_auth_id, user_code, interval) = self.start_device_auth().await?;
+        interaction
+            .device_code(&DeviceCode {
+                user_code: user_code.clone(),
+                verification_url: format!("{base}/codex/device"),
+                expires_in_seconds: Some(DEVICE_CODE_TIMEOUT.as_secs()),
+                open_browser_on_confirm: true,
+                copy_code_on_confirm: true,
+            })
+            .await;
+
+        let deadline = Instant::now() + DEVICE_CODE_TIMEOUT;
+        let mut interval = interval.max(MINIMUM_INTERVAL);
+        let mut slowed = false;
+        while Instant::now() < deadline {
+            let polled = tokio::time::timeout_at(
+                deadline,
+                self.poll_device_auth(&device_auth_id, &user_code),
+            )
+            .await;
+            // A result, even an error, that only arrived at the deadline counts as expired.
+            let Ok(polled) = polled else { break };
+            if Instant::now() >= deadline {
+                break;
+            }
+            match polled? {
+                Poll::Complete { code, verifier } => {
+                    return self
+                        .exchange(&code, &verifier, &format!("{base}/deviceauth/callback"))
+                        .await;
+                }
+                Poll::Pending => {}
+                Poll::SlowDown => {
+                    slowed = true;
+                    interval = interval.saturating_add(SLOW_DOWN_STEP);
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(interval.min(left)).await;
+        }
+        Err(Error::Auth(
+            if slowed {
+                SLOW_DOWN_TIMEOUT_MESSAGE
+            } else {
+                TIMEOUT_MESSAGE
+            }
+            .into(),
+        ))
+    }
+
+    /// Asks for a device code: `(device_auth_id, user_code, interval)`.
+    async fn start_device_auth(&self) -> Result<(String, String, Duration), Error> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/accounts/deviceauth/usercode",
+                self.auth_base
+            ))
+            .json(&json!({ "client_id": CLIENT_ID }))
+            .send()
+            .await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(Error::Auth(
+                "OpenAI Codex device code login is not enabled for this server. Use browser login."
+                    .into(),
+            ));
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(Error::Auth(format!(
+                "OpenAI Codex device code request failed with status {}{}",
+                status.as_u16(),
+                with_body(&body)
+            )));
+        }
+        const INVALID: &str = "Invalid OpenAI Codex device code response: expected nonempty device_auth_id and user_code strings and a nonnegative interval";
+        let invalid = || Error::Auth(INVALID.into());
+        let json = success_json(response, invalid).await?;
+        let interval = match &json["interval"] {
+            Value::String(seconds) => seconds.trim().parse::<f64>().ok(),
+            seconds => seconds.as_f64(),
+        }
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX));
+        match (
+            text(&json, "device_auth_id"),
+            text(&json, "user_code"),
+            interval,
+        ) {
+            (Some(id), Some(code), Some(interval)) => {
+                Ok((id.to_owned(), code.to_owned(), interval))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    /// One poll for the device authorization.
+    async fn poll_device_auth(&self, device_auth_id: &str, user_code: &str) -> Result<Poll, Error> {
+        let response = self
+            .http
+            .post(format!("{}/api/accounts/deviceauth/token", self.auth_base))
+            .json(&json!({ "device_auth_id": device_auth_id, "user_code": user_code }))
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            const INVALID: &str = "Invalid OpenAI Codex device auth token response: expected nonempty authorization_code and code_verifier strings";
+            let invalid = || Error::Auth(INVALID.into());
+            let json = success_json(response, invalid).await?;
+            return match (
+                text(&json, "authorization_code"),
+                text(&json, "code_verifier"),
+            ) {
+                (Some(code), Some(verifier)) => Ok(Poll::Complete {
+                    code: code.to_owned(),
+                    verifier: verifier.to_owned(),
+                }),
+                _ => Err(invalid()),
+            };
+        }
+        if matches!(status.as_u16(), 403 | 404) {
+            return Ok(Poll::Pending);
+        }
+        let body = response.text().await.unwrap_or_default();
+        let code =
+            serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|json| match &json["error"] {
+                    Value::String(code) => Some(code.clone()),
+                    error => error["code"].as_str().map(str::to_owned),
+                });
+        match code.as_deref() {
+            Some("deviceauth_authorization_pending") => Ok(Poll::Pending),
+            Some("slow_down") => Ok(Poll::SlowDown),
+            _ => Err(Error::Auth(format!(
+                "OpenAI Codex device auth failed with status {}{}",
+                status.as_u16(),
+                with_body(&body)
+            ))),
+        }
+    }
+
+    async fn exchange(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<Credential, Error> {
+        let response = self
+            .token_request(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", CLIENT_ID),
+                ("code", code),
+                ("code_verifier", verifier),
+                ("redirect_uri", redirect_uri),
+            ])
+            .send()
+            .await?;
+        credential_from_response(response, "exchange").await
+    }
+
+    /// A form-encoded POST to the token endpoint.
+    fn token_request(&self, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
+        self.http
+            .post(format!("{}/oauth/token", self.auth_base))
+            .form(params)
+    }
+}
+
+/// `: {body}` when there is a body.
+fn with_body(body: &str) -> String {
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!(": {body}")
+    }
+}
+
+/// The JSON body of a success response. A malformed body fails with `invalid`, which names
+/// the operation and its expected fields but never the body: it can carry codes and tokens.
+async fn success_json(
+    response: reqwest::Response,
+    invalid: impl FnOnce() -> Error,
+) -> Result<Value, Error> {
+    serde_json::from_slice(&response.bytes().await?).map_err(|_| invalid())
+}
+
+/// The nonempty string field `key` of a response object.
+fn text<'a>(json: &'a Value, key: &str) -> Option<&'a str> {
+    json.get(key)?.as_str().filter(|text| !text.is_empty())
+}
+
+/// The epoch milliseconds `expires_in` seconds from now, truncated to whole milliseconds.
+/// `None` unless the lifetime is finite, at least a millisecond, and representable.
+fn expires_at(expires_in: f64) -> Option<i64> {
+    let millis = (expires_in * 1000.0).trunc();
+    // `i64::MAX as f64` rounds up to 2^63, so `<` keeps the cast exact.
+    (millis >= 1.0 && millis < i64::MAX as f64)
+        .then(|| now_ms().checked_add(millis as i64))
+        .flatten()
 }
 
 /// Reads a token response into a credential. `CodexLogin::auth` checks that the access token
@@ -195,21 +394,19 @@ async fn credential_from_response(
             status.as_u16()
         )));
     }
-    let json: Value = serde_json::from_slice(&response.bytes().await?)?;
-    let (Some(access), Some(refresh), Some(expires_in)) = (
-        json["access_token"]
-            .as_str()
-            .filter(|token| !token.is_empty()),
-        json["refresh_token"]
-            .as_str()
-            .filter(|token| !token.is_empty()),
-        json["expires_in"].as_f64(),
-    ) else {
-        return Err(Error::Auth(format!(
-            "OpenAI Codex token {operation} response missing fields: {json}"
-        )));
+    let invalid = || {
+        Error::Auth(format!(
+            "Invalid OpenAI Codex token {operation} response: expected nonempty access_token and refresh_token strings and a positive expires_in"
+        ))
     };
-    let expires = now_ms() + (expires_in * 1000.0) as i64;
+    let json = success_json(response, invalid).await?;
+    let (Some(access), Some(refresh), Some(expires)) = (
+        text(&json, "access_token"),
+        text(&json, "refresh_token"),
+        json["expires_in"].as_f64().and_then(expires_at),
+    ) else {
+        return Err(invalid());
+    };
 
     Ok(Credential::Oauth {
         access: access.to_owned(),
@@ -283,118 +480,600 @@ fn parse_authorization_input(input: &str) -> (Option<String>, Option<String>) {
     (code, state)
 }
 
-/// Serves the loopback redirect until a request settles the login: a code, or the provider's
-/// authorization error. Stray or mismatched requests get an error page and are ignored.
-async fn wait_for_callback(listener: &TcpListener, state: &str) -> Result<String, Error> {
-    loop {
-        let (stream, _) = listener.accept().await?;
-        if let Ok(Some(outcome)) =
-            tokio::time::timeout(Duration::from_secs(10), handle_callback(stream, state)).await
-        {
-            return outcome;
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::convert::Infallible;
+    use std::sync::Mutex;
 
-/// Answers one HTTP request; `Some` when it settles the login.
-async fn handle_callback(mut stream: TcpStream, state: &str) -> Option<Result<String, Error>> {
-    // Read the whole head so closing the socket does not reset the browser's connection.
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 2048];
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") && head.len() < 16 * 1024 {
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => head.extend_from_slice(&chunk[..read]),
-        }
-    }
-    let head = String::from_utf8_lossy(&head);
-    let mut request_line = head.lines().next().unwrap_or_default().split(' ');
-    let method = request_line.next().unwrap_or_default();
-    let target = request_line.next().unwrap_or("/");
-    let url = Url::parse("http://localhost")
-        .and_then(|base| base.join(target))
-        .ok();
-    let param = |name: &str| {
-        url.as_ref()?
-            .query_pairs()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.into_owned())
-    };
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::yield_now;
 
-    let (status, page, outcome) =
-        if method != "GET" || url.as_ref().is_none_or(|url| url.path() != CALLBACK_PATH) {
-            (
-                "404 Not Found",
-                oauth_page(false, "Callback route not found.", None),
-                None,
-            )
-        } else if param("state").as_deref() != Some(state) {
-            (
-                "400 Bad Request",
-                oauth_page(false, "State mismatch.", None),
-                None,
-            )
-        } else if let Some(error) = param("error") {
-            let description = param("error_description").unwrap_or(error);
-            (
-                "400 Bad Request",
-                oauth_page(
-                    false,
-                    &format!("{PROVIDER_NAME} authorization failed."),
-                    Some(&description),
-                ),
-                Some(Err(Error::Auth(format!(
-                    "{PROVIDER_NAME} authorization failed: {description}"
-                )))),
-            )
-        } else if let Some(code) = param("code").filter(|code| !code.is_empty()) {
-            (
-                "200 OK",
-                oauth_page(
-                    true,
-                    &format!("Signed in to {PROVIDER_NAME}. You may now close this page."),
-                    None,
-                ),
-                Some(Ok(code)),
-            )
-        } else {
-            (
-                "400 Bad Request",
-                oauth_page(false, "Missing authorization code.", None),
-                None,
-            )
+    use super::*;
+
+    /// Real time a test may take before the driver gives up, independent of the test clock.
+    const WATCHDOG: Duration = Duration::from_secs(20);
+    /// Appears only in malformed replies; errors must never echo it.
+    const SENTINEL: &str = "SENTINEL";
+
+    /// One request the fake auth server received.
+    struct Request {
+        /// `POST /path`.
+        target: String,
+        body: String,
+        at: Instant,
+    }
+
+    enum Step {
+        Reply(String),
+        /// Let the login's own timer decide when to poll again.
+        Pending(String),
+        /// Hold the connection open and advance to the deadline.
+        Stall(String, Duration),
+    }
+    use Step::{Pending, Reply};
+
+    /// Runs `login` against a fake auth server answering `script` in order and repeating its
+    /// last step, and returns the outcome with the requests the server read.
+    ///
+    /// Keep paused time from advancing during real I/O. Once a pending reply is consumed,
+    /// let the runtime advance to the login's next timer exactly once. This measures the
+    /// actual polling interval rather than prescribing it.
+    async fn drive<T, F: Future<Output = T>>(
+        script: Vec<Step>,
+        login: impl FnOnce(String) -> F,
+    ) -> (T, Vec<Request>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut log = Vec::new();
+        let outcome = {
+            let sleeping = Cell::new(None);
+            let began = std::time::Instant::now();
+            let busy = std::future::poll_fn(|cx| {
+                assert!(began.elapsed() < WATCHDOG, "the login stalled");
+                if sleeping.get() != Some(Instant::now()) {
+                    cx.waker().wake_by_ref();
+                }
+                std::task::Poll::<Infallible>::Pending
+            });
+            tokio::select! {
+                biased;
+                outcome = login(base) => outcome,
+                never = serve(&listener, &script, &mut log, &sleeping) => match never {},
+                never = busy => match never {},
+            }
         };
-
-    let response = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
-        page.len()
-    );
-    if let Err(err) = stream.write_all(response.as_bytes()).await {
-        tracing::debug!("OAuth callback response failed: {err}");
+        (outcome, log)
     }
-    let _ = stream.shutdown().await;
-    outcome
-}
 
-/// The small page shown in the browser after the redirect (pi `oauth-page.ts`, without the logo).
-fn oauth_page(success: bool, message: &str, details: Option<&str>) -> String {
-    let escape = |text: &str| {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&#39;")
-    };
-    let heading = if success {
-        "Authentication successful"
-    } else {
-        "Authentication failed"
-    };
-    let details = details
-        .map(|details| format!("<pre>{}</pre>", escape(details)))
-        .unwrap_or_default();
-    format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\" /><title>{heading}</title></head>\n<body style=\"font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto;\">\n<h1>{heading}</h1>\n<p>{}</p>\n{details}\n</body>\n</html>\n",
-        escape(message)
-    )
+    async fn serve(
+        listener: &TcpListener,
+        script: &[Step],
+        log: &mut Vec<Request>,
+        sleeping: &Cell<Option<Instant>>,
+    ) -> Infallible {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let step = &script[log.len().min(script.len() - 1)];
+            log.push(read_request(&mut stream).await);
+            match step {
+                Reply(response) | Pending(response) => {
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    if matches!(step, Pending(_)) {
+                        // Wait for hyper to consume the reply, then poll the login first
+                        // (biased select) so it can enter its sleep before time moves.
+                        stream.shutdown().await.unwrap();
+                        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+                        yield_now().await;
+                        sleeping.set(Some(Instant::now()));
+                    }
+                }
+                Step::Stall(sent, after) => {
+                    stream.write_all(sent.as_bytes()).await.unwrap();
+                    yield_now().await;
+                    tokio::time::advance(*after).await;
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// Reads one request with a `content-length` body; EOF before its end fails the test.
+    async fn read_request(stream: &mut TcpStream) -> Request {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 4096];
+        let (head, length) = loop {
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                bytes.drain(..end + 4);
+                break (head, length);
+            }
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "EOF in the request head");
+            bytes.extend_from_slice(&chunk[..read]);
+        };
+        while bytes.len() < length {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "EOF in the request body");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let mut line = head.lines().next().unwrap().split(' ');
+        Request {
+            target: format!("{} {}", line.next().unwrap(), line.next().unwrap()),
+            body: String::from_utf8(bytes).unwrap(),
+            at: Instant::now(),
+        }
+    }
+
+    fn reply(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn start(interval: Value) -> String {
+        reply(
+            200,
+            &json!({"device_auth_id": "device-auth-id", "user_code": "ABCD-1234", "interval": interval})
+                .to_string(),
+        )
+    }
+
+    fn authorized() -> String {
+        reply(
+            200,
+            r#"{"authorization_code":"oauth-code","code_verifier":"device-code-verifier"}"#,
+        )
+    }
+
+    fn tokens() -> String {
+        tokens_expiring(json!(3600.0009))
+    }
+
+    fn tokens_expiring(expires_in: Value) -> String {
+        reply(
+            200,
+            &json!({"access_token": "access", "refresh_token": "refresh", "expires_in": expires_in})
+                .to_string(),
+        )
+    }
+
+    fn pending() -> String {
+        reply(
+            403,
+            r#"{"error":{"code":"deviceauth_authorization_pending"}}"#,
+        )
+    }
+
+    fn slow_down() -> String {
+        reply(400, r#"{"error":"slow_down"}"#)
+    }
+
+    fn login(auth_base: String) -> CodexLogin {
+        CodexLogin {
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .build()
+                .unwrap(),
+            auth_base,
+        }
+    }
+
+    /// Picks `method`, records what the login showed, and answers a prompt with `paste` of
+    /// the opened URL's state.
+    struct Scripted {
+        method: &'static str,
+        paste: Option<fn(&str) -> String>,
+        select: Mutex<Option<LoginSelect>>,
+        shown: Mutex<Option<DeviceCode>>,
+        opened: Mutex<Option<Url>>,
+        prompted: Mutex<Option<LoginPrompt>>,
+    }
+
+    impl Scripted {
+        fn new(method: &'static str) -> Self {
+            Scripted {
+                method,
+                paste: None,
+                select: Mutex::default(),
+                shown: Mutex::default(),
+                opened: Mutex::default(),
+                prompted: Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LoginInteraction for Scripted {
+        async fn open_url(&self, url: &str, _: Option<&str>) {
+            *self.opened.lock().unwrap() = Some(Url::parse(url).unwrap());
+        }
+        async fn device_code(&self, code: &DeviceCode) {
+            *self.shown.lock().unwrap() = Some(code.clone());
+        }
+        async fn prompt(&self, prompt: &LoginPrompt) -> Result<String, Error> {
+            *self.prompted.lock().unwrap() = Some(prompt.clone());
+            let paste = self.paste.ok_or(Error::InputUnavailable)?;
+            let opened = self.opened.lock().unwrap().clone().unwrap();
+            Ok(paste(&query(&opened)["state"]))
+        }
+        async fn select(&self, select: &LoginSelect) -> Result<String, Error> {
+            *self.select.lock().unwrap() = Some(select.clone());
+            Ok(self.method.into())
+        }
+        async fn progress(&self, _: &str) {}
+    }
+
+    fn query(url: &Url) -> BTreeMap<String, String> {
+        url.query_pairs().into_owned().collect()
+    }
+
+    fn form(request: &Request) -> BTreeMap<String, String> {
+        url::form_urlencoded::parse(request.body.as_bytes())
+            .into_owned()
+            .collect()
+    }
+
+    async fn device_login(
+        script: Vec<Step>,
+    ) -> (Result<Credential, Error>, Vec<Request>, Scripted) {
+        let ui = Scripted::new(DEVICE_CODE);
+        let (outcome, requests) = drive(script, |base| {
+            let ui = &ui;
+            async move { login(base).login(ui).await }
+        })
+        .await;
+        (outcome, requests, ui)
+    }
+
+    async fn refresh(response: String) -> Result<Credential, Error> {
+        let credential = Credential::Oauth {
+            access: "old".into(),
+            refresh: "old-refresh".into(),
+            expires: 0,
+            headers: BTreeMap::new(),
+            base_url: None,
+            extra: Map::new(),
+        };
+        let (outcome, requests) = drive(vec![Reply(response)], |base| async move {
+            login(base).refresh(credential).await
+        })
+        .await;
+        assert_eq!(requests.len(), 1);
+        outcome
+    }
+
+    fn message(outcome: Result<Credential, Error>) -> String {
+        match outcome {
+            Err(Error::Auth(message)) => message,
+            other => panic!("expected an auth error, got {other:?}"),
+        }
+    }
+
+    fn expires(credential: &Credential) -> i64 {
+        match credential {
+            Credential::Oauth { expires, .. } => *expires,
+            other => panic!("not an OAuth credential: {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_code_login_completes() {
+        let before = now_ms();
+        let (outcome, requests, ui) = device_login(vec![
+            Reply(start(json!(" 5 "))),
+            Pending(pending()),
+            Reply(authorized()),
+            Reply(tokens()),
+        ])
+        .await;
+        let credential = outcome.unwrap();
+        let Credential::Oauth {
+            access, refresh, ..
+        } = &credential
+        else {
+            panic!("not an OAuth credential");
+        };
+        assert_eq!((access.as_str(), refresh.as_str()), ("access", "refresh"));
+        let lifetime = expires(&credential) - 3_600_000;
+        assert!((before..=now_ms()).contains(&lifetime), "{lifetime}");
+
+        let targets: Vec<_> = requests.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            [
+                "POST /api/accounts/deviceauth/usercode",
+                "POST /api/accounts/deviceauth/token",
+                "POST /api/accounts/deviceauth/token",
+                "POST /oauth/token",
+            ]
+        );
+        let json = |index: usize| serde_json::from_str::<Value>(&requests[index].body).unwrap();
+        assert_eq!(json(0), json!({"client_id": CLIENT_ID}));
+        assert_eq!(
+            json(1),
+            json!({"device_auth_id": "device-auth-id", "user_code": "ABCD-1234"})
+        );
+        assert_eq!(
+            requests[1].at, requests[0].at,
+            "the first poll is immediate"
+        );
+        assert_eq!(requests[2].at - requests[1].at, Duration::from_secs(5));
+
+        let shown = ui.shown.lock().unwrap().clone().unwrap();
+        assert_eq!(shown.user_code, "ABCD-1234");
+        let auth_base = shown
+            .verification_url
+            .strip_suffix("/codex/device")
+            .unwrap();
+        assert!(auth_base.starts_with("http://127.0.0.1:"), "{auth_base}");
+        assert_eq!(shown.expires_in_seconds, Some(900));
+
+        let form = form(&requests[3]);
+        assert_eq!(form["grant_type"], "authorization_code");
+        assert_eq!(form["code"], "oauth-code");
+        assert_eq!(form["code_verifier"], "device-code-verifier");
+        assert_eq!(
+            form["redirect_uri"],
+            format!("{auth_base}/deviceauth/callback")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_code_treats_403_and_404_as_pending() {
+        // A 0 interval polls at the 1s floor, and 403/404 stay pending whatever their body.
+        let (outcome, requests, _) = device_login(vec![
+            Reply(start(json!(0))),
+            Pending(reply(403, "")),
+            Pending(reply(404, r#"{"error":"slow_down"}"#)),
+            Reply(authorized()),
+            Reply(tokens()),
+        ])
+        .await;
+        outcome.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3].at - requests[1].at, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_code_slow_down_lengthens_the_interval() {
+        let (outcome, requests, _) = device_login(vec![
+            Reply(start(json!(1))),
+            Pending(slow_down()),
+            Pending(pending()),
+            Reply(authorized()),
+            Reply(tokens()),
+        ])
+        .await;
+        outcome.unwrap();
+        assert_eq!(requests[2].at - requests[1].at, Duration::from_secs(6));
+        assert_eq!(requests[3].at - requests[2].at, Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_code_times_out_after_fifteen_minutes() {
+        let began = Instant::now();
+        let (outcome, requests, _) =
+            device_login(vec![Reply(start(json!("300"))), Pending(pending())]).await;
+        assert_eq!(message(outcome), TIMEOUT_MESSAGE);
+        assert_eq!(requests.len(), 4, "polls at 0, 300 and 600 seconds");
+        assert_eq!(began.elapsed(), DEVICE_CODE_TIMEOUT);
+
+        let began = Instant::now();
+        let (outcome, requests, _) =
+            device_login(vec![Reply(start(json!("300"))), Pending(slow_down())]).await;
+        assert_eq!(message(outcome), SLOW_DOWN_TIMEOUT_MESSAGE);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].at - began, Duration::from_secs(305));
+        assert_eq!(requests[3].at - began, Duration::from_secs(615));
+        assert_eq!(began.elapsed(), DEVICE_CODE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_code_stalled_polls_expire_at_the_deadline() {
+        let head = |status: u16| {
+            let full = reply(status, r#"{"authorization_code":"oauth-code"}"#);
+            full[..full.find("\r\n\r\n").unwrap() + 10].to_owned()
+        };
+        let stall = |sent: String, seconds| Step::Stall(sent, Duration::from_secs(seconds));
+        let cases = [
+            (vec![stall(String::new(), 900)], TIMEOUT_MESSAGE),
+            (vec![stall("HTTP/1.1 200".into(), 900)], TIMEOUT_MESSAGE),
+            (vec![stall(head(200), 900)], TIMEOUT_MESSAGE),
+            (vec![stall(head(500), 900)], TIMEOUT_MESSAGE),
+            (
+                vec![Pending(slow_down()), stall(String::new(), 894)],
+                SLOW_DOWN_TIMEOUT_MESSAGE,
+            ),
+            (
+                vec![Pending(slow_down()), stall(head(200), 894)],
+                SLOW_DOWN_TIMEOUT_MESSAGE,
+            ),
+            // A failure that is ready only after the deadline still reads as expiry.
+            (vec![stall(reply(500, "boom"), 900)], TIMEOUT_MESSAGE),
+        ];
+        for (polls, expected) in cases {
+            let began = Instant::now();
+            let script = std::iter::once(Reply(start(json!(1))))
+                .chain(polls)
+                .collect();
+            let (outcome, requests, _) = device_login(script).await;
+            assert_eq!(message(outcome), expected);
+            assert_eq!(began.elapsed(), DEVICE_CODE_TIMEOUT);
+            assert!(requests.len() <= 3);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_code_reports_poll_failures_with_the_body() {
+        let (outcome, _, _) =
+            device_login(vec![Reply(start(json!(1))), Reply(reply(500, "boom"))]).await;
+        assert_eq!(
+            message(outcome),
+            "OpenAI Codex device auth failed with status 500: boom"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_code_start_404_explains() {
+        let (outcome, _, ui) = device_login(vec![Reply(reply(404, ""))]).await;
+        assert!(message(outcome).contains("not enabled"));
+        assert!(ui.shown.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn malformed_device_replies_name_the_fields_not_the_body() {
+        let start_invalid = "Invalid OpenAI Codex device code response: expected nonempty device_auth_id and user_code strings and a nonnegative interval";
+        let starts = [
+            json!({"device_auth_id": SENTINEL, "interval": 5}),
+            json!({"device_auth_id": SENTINEL, "user_code": 5, "interval": 5}),
+            json!({"device_auth_id": SENTINEL, "user_code": "", "interval": 5}),
+            json!({"device_auth_id": SENTINEL, "user_code": SENTINEL, "interval": "soon"}),
+            json!({"device_auth_id": SENTINEL, "user_code": SENTINEL, "interval": -1}),
+            json!(SENTINEL),
+        ];
+        for body in starts {
+            let (outcome, _, _) = device_login(vec![Reply(reply(200, &body.to_string()))]).await;
+            assert_eq!(message(outcome), start_invalid, "{body}");
+        }
+        let (outcome, _, _) = device_login(vec![Reply(reply(200, "{SENTINEL"))]).await;
+        assert_eq!(message(outcome), start_invalid);
+
+        let poll_invalid = "Invalid OpenAI Codex device auth token response: expected nonempty authorization_code and code_verifier strings";
+        let polls = [
+            json!({"authorization_code": SENTINEL}),
+            json!({"authorization_code": SENTINEL, "code_verifier": 7}),
+            json!({"authorization_code": "", "code_verifier": SENTINEL}),
+        ];
+        for body in polls {
+            let (outcome, requests, _) = device_login(vec![
+                Reply(start(json!(1))),
+                Reply(reply(200, &body.to_string())),
+            ])
+            .await;
+            assert_eq!(message(outcome), poll_invalid, "{body}");
+            assert_eq!(requests.len(), 2, "no exchange");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_replies_need_both_tokens_and_a_representable_lifetime() {
+        for operation in ["exchange", "refresh"] {
+            let invalid = format!(
+                "Invalid OpenAI Codex token {operation} response: expected nonempty access_token and refresh_token strings and a positive expires_in"
+            );
+            // Overflows only once added to the current time.
+            let near_max = (i64::MAX - 1_000_000_000_000) as f64 / 1000.0;
+            let bodies = [
+                json!({"access_token": SENTINEL, "expires_in": 3600}),
+                json!({"access_token": SENTINEL, "refresh_token": 1, "expires_in": 3600}),
+                json!({"access_token": "", "refresh_token": SENTINEL, "expires_in": 3600}),
+                json!({"access_token": SENTINEL, "refresh_token": SENTINEL, "expires_in": "3600"}),
+                json!({"access_token": SENTINEL, "refresh_token": SENTINEL, "expires_in": 1e300}),
+                json!({"access_token": SENTINEL, "refresh_token": SENTINEL, "expires_in": near_max}),
+                json!({"access_token": SENTINEL, "refresh_token": SENTINEL, "expires_in": 0}),
+                json!({"access_token": SENTINEL, "refresh_token": SENTINEL, "expires_in": -5}),
+                json!({"access_token": SENTINEL, "refresh_token": SENTINEL, "expires_in": 0.0009}),
+            ];
+            for body in bodies {
+                let response = reply(200, &body.to_string());
+                let outcome = if operation == "refresh" {
+                    refresh(response).await
+                } else {
+                    device_login(vec![
+                        Reply(start(json!(1))),
+                        Reply(authorized()),
+                        Reply(response),
+                    ])
+                    .await
+                    .0
+                };
+                assert_eq!(message(outcome), invalid, "{body}");
+            }
+        }
+
+        let before = now_ms();
+        let credential = refresh(tokens_expiring(json!(1.2349))).await.unwrap();
+        let lifetime = expires(&credential) - 1234;
+        assert!((before..=now_ms()).contains(&lifetime), "{lifetime}");
+
+        assert_eq!(
+            message(refresh(reply(401, "denied")).await),
+            "OpenAI Codex token refresh failed (401): denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_paste_exchanges_the_code_with_the_authorize_pkce() {
+        async fn browser(
+            paste: fn(&str) -> String,
+        ) -> (Result<Credential, Error>, Vec<Request>, Scripted) {
+            let mut ui = Scripted::new(BROWSER);
+            ui.paste = Some(paste);
+            let (outcome, requests) = drive(vec![Reply(tokens())], |base| {
+                let ui = &ui;
+                async move { login(base).login(ui).await }
+            })
+            .await;
+            (outcome, requests, ui)
+        }
+
+        let pastes: [fn(&str) -> String; 3] = [
+            |state| format!("{REDIRECT_URI}?code=pasted-code&state={state}"),
+            |state| format!("pasted-code#{state}"),
+            |_| " pasted-code ".into(),
+        ];
+        for paste in pastes {
+            let (outcome, requests, ui) = browser(paste).await;
+            outcome.unwrap();
+            assert!(ui.prompted.lock().unwrap().as_ref().unwrap().secret);
+            let opened = ui.opened.lock().unwrap().clone().unwrap();
+            assert_eq!(opened.path(), "/oauth/authorize");
+            let authorize = query(&opened);
+            assert_eq!(authorize["redirect_uri"], REDIRECT_URI);
+            assert_eq!(authorize["code_challenge_method"], "S256");
+
+            let [request] = &requests[..] else {
+                panic!("expected one token request");
+            };
+            assert_eq!(request.target, "POST /oauth/token");
+            let form = form(request);
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["client_id"], CLIENT_ID);
+            assert_eq!(form["code"], "pasted-code");
+            assert_eq!(form["redirect_uri"], authorize["redirect_uri"]);
+            assert_eq!(
+                URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),
+                authorize["code_challenge"]
+            );
+        }
+
+        let (outcome, requests, _) = browser(|_| "pasted-code#other-state".into()).await;
+        assert_eq!(message(outcome), "State mismatch");
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn login_method_selection() {
+        let ui = Scripted::new("nope");
+        let outcome = login("http://127.0.0.1:1".into()).login(&ui).await;
+        assert_eq!(message(outcome), "Unknown OpenAI Codex login method: nope");
+        let select = ui.select.lock().unwrap().clone().unwrap();
+        assert_eq!(select.default.as_deref(), Some(BROWSER));
+        let ids: Vec<_> = select.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, [BROWSER, DEVICE_CODE]);
+    }
 }

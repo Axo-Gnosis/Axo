@@ -8,3 +8,4 @@ mod provider_stream;
 mod providers;
 mod streaming;
 mod transform;
+mod websocket;

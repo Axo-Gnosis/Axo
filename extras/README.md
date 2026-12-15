@@ -6,6 +6,7 @@ Optional capabilities for [axo](../README.md) hosts, kept out of axo's core in a
 |---|---|
 | `axo-memory` | Long-term memory: linked Markdown notes in banks, hybrid keyword and vector search (bundled BGE-small embedder), a `memory://` scheme and `memory_search` tool, and capture of durable facts from sessions by a writer agent. AGPL-3.0-or-later ([README](axo-memory/README.md)) |
 | `axo-models` | Pinned local model files: verified download onto disk and a typed state (missing, downloading, ready, failed) |
+| `axo-oauth` | Login plumbing shared by the subscription providers: PKCE, `random_token` for independent 32-byte URL-safe draws, the loopback server a browser login redirects to, and its race with a pasted answer. A library for provider crates; hosts do not register it |
 | `axo-pi` | [pi](https://github.com/earendil-works/pi) as model providers: one `pi-<name>` provider per account pi has on file, served by a private Bun helper running pi's own library, so pi's logins, token refresh, request shaping and HTTP calls serve axo's requests; typed sign-in and sign-out ([README](axo-pi/README.md)) |
 | `axo-predict` | Local predictive text for prompt editors: word completion from a personal n-gram engine, plus next-word suggestion with an optional on-device language model ([README](axo-predict/README.md)) |
 
@@ -15,12 +16,12 @@ Every crate is MIT (root [LICENSE](../LICENSE)) except `axo-memory`, which is AG
 
 ## Subscription providers
 
-axo speaks wire protocols; these crates sign in to a subscription and plug into axo's provider seam (`Provider::auth`, `Provider::transport`, `Provider::list_models`, `Provider::usage`, `compat.toolNamePrefix`).
+axo speaks wire protocols; these crates sign in to a subscription and plug into axo's provider seam (`Provider::auth`, `Provider::transport`, `Provider::list_models`, `Provider::usage`, `Provider::rewrite`).
 
 | Crate | Provider id | What it adds |
 |---|---|---|
-| `axo-codex` | `openai-codex` | ChatGPT OAuth (browser + loopback on `127.0.0.1:1455`), the account's Codex model list priced from the catalog's `openai` rows (a fixed offline floor until the first listing), usage limits (`wham/usage`: plan, 5-hour and weekly windows, per-model meters, spend cap; `x-codex-*` headers on every response), and the Codex exchange over axo's OpenAI Responses adapter |
-| `axo-anthropic-auth` | `anthropic-auth` | claude.ai OAuth (pasted code), the account's Claude models (`/v1/models`, described by the catalog's first-party rows without API pricing; every first-party row while logged out), usage limits (`/api/oauth/usage` and `/api/oauth/profile`: plan, email, 5-hour, weekly and per-model weekly windows, extra usage; `anthropic-ratelimit-unified-*` headers on every response), and the subscription exchange over axo's Anthropic Messages adapter |
+| `axo-codex` | `openai-codex` | ChatGPT OAuth (browser with a loopback on `127.0.0.1:1455`, or device code), the account's Codex model list priced from the catalog's `openai` rows (a fixed offline floor until the first listing), usage limits (`wham/usage`: plan, 5-hour and weekly windows, per-model meters, spend cap; `x-codex-*` headers on final HTTP responses and fresh upgrades passed to decoding, not socket reuse), and the Codex exchange over axo's OpenAI Responses adapter, on its per-session WebSocket (`compat.websocket`; HTTP when the socket is unusable) |
+| `axo-anthropic-auth` | `anthropic-auth` | claude.ai OAuth (browser with a loopback on `127.0.0.1:53692` or any free port, or a pasted code), the account's Claude models (`/v1/models`, described by the catalog's first-party rows without API pricing; every first-party row while logged out), usage limits (`/api/oauth/usage` and `/api/oauth/profile`: plan, email, 5-hour, weekly and per-model weekly windows, extra usage; `anthropic-ratelimit-unified-*` headers on every response), and the subscription exchange over axo's Anthropic Messages adapter |
 
 ## Registering
 
@@ -29,9 +30,13 @@ models.register("axo-extras", axo_codex::provider(http.clone()))?;
 models.register("axo-extras", axo_anthropic_auth::provider()?)?;
 ```
 
-`openai-codex` ("OpenAI Codex") declares only a login, whose requests carry the account id from the token as `chatgpt-account-id`; a stored or configured API key is not used. `anthropic-auth` ("Claude subscription") declares only a login, whose requests carry the access token as a bearer `authorization` header and never an `x-api-key`. Hosts render both from `Models::status(id)`.
+`openai-codex` ("OpenAI Codex") declares only a login, whose requests carry the account id from the token as `chatgpt-account-id`; a stored or configured API key is not used. `anthropic-auth` ("Claude subscription") declares only a login, whose requests carry the access token as a bearer `authorization` header and never an `x-api-key`. Hosts render both from `Models::status(id)`. Both logins start with a `LoginSelect` between the browser login and a headless one (device code for Codex, a copied code for Claude) whose `default` is the browser; a host may pick it without asking.
+
+The Codex client passed to `provider` serves login, model listing, usage and HTTP inference. WebSocket upgrades use a separate HTTP/1.1 client. Supply `ModelsOptions::websocket_client` too if proxy or TLS settings must apply to both. Codex device polling stops after 15 minutes, including pending response reads. Treat pasted browser codes as secrets.
 
 Credentials live in the `registered/axo-extras/<id>` slots of the host's credential store; axo lists and caches each provider's models per slot.
+
+Where each provider's wire details come from, and how to check them against pi and omp, is in [upstream-sync.md](upstream-sync.md).
 
 Usage limits are read through axo: `Models::usage(id)` returns what is known without a request, `Models::refresh_usage(id)` asks the account at most once every five minutes, and `Models::subscribe_usage()` signals changes.
 
@@ -61,4 +66,5 @@ AXO_TEST_BUN=<absolute bun> nix develop -c cargo test --manifest-path extras/Car
 cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> [list | logins | <provider>/<model>] [separate]   # live, with your pi logins
 cargo run --manifest-path extras/Cargo.toml -p axo-codex --example login -- --dir <dir> openai-codex                 # login, then print usage
 cargo run --manifest-path extras/Cargo.toml -p axo-codex --example login -- --dir <dir> anthropic-auth --usage       # usage only
+cargo run --manifest-path extras/Cargo.toml -p axo-codex --example stream -- --auth <dir>/auth.json gpt-6.1-sol    # a two-turn tool loop over the socket; reads the token, never refreshes
 ```

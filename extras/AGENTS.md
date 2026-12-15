@@ -16,6 +16,7 @@ See [../AGENTS.md](../AGENTS.md) for the shared Axo Family layering rules and co
 
 - **extras/README.md**: the crate table, provider registration, versioning, and checks. Update it with every crate, API, or behavior change.
 - **extras/<crate>/README.md**: the reference for a crate that needs more than a table row (currently `axo-predict`, `axo-memory`, and `axo-pi`).
+- **extras/upstream-sync.md**: where the subscription providers' wire details came from, the upstream commits they were reconciled at, and every deliberate difference. Update it whenever a mirrored value or a deliberate difference changes.
 
 ## Versioning
 

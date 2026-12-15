@@ -6,9 +6,9 @@ use std::thread::JoinHandle;
 
 use axo_ai::testing::{fixture_model, http_header_values, serve_http};
 use axo_ai::{
-    Api, ApiKind, AssistantEvent, AssistantMessage, AuthMethod, Cost, CostTier, Credential, Error,
-    Message, Model, ModelAuth, ModelsRequest, ResponsesApi, ServiceTier, SimpleStreamOptions,
-    StreamOptions, ThinkingLevel, Transcript, UserBlock, UserMessage,
+    Api, ApiKind, AssistantEvent, AssistantMessage, AuthMethod, CacheRetention, Cost, CostTier,
+    Credential, Error, Message, Model, ModelAuth, ModelsRequest, ResponsesApi, ServiceTier,
+    SimpleStreamOptions, StreamOptions, ThinkingLevel, Transcript, UserBlock, UserMessage,
 };
 use base64::Engine;
 use futures::StreamExt;
@@ -43,9 +43,19 @@ fn codex_auth(headers: BTreeMap<String, String>) -> ModelAuth {
     codex_auth_for(token(), headers).unwrap()
 }
 
-async fn stream(model: &Model, session_id: &str, auth: ModelAuth) -> AssistantMessage {
-    let provider = axo_codex::provider(reqwest::Client::new());
-    let events: Vec<_> = ResponsesApi::new(reqwest::Client::new())
+/// Stream options for a turn in `session_id`.
+fn session(session_id: &str) -> SimpleStreamOptions {
+    SimpleStreamOptions {
+        max_tokens: Some(42),
+        session_id: Some(session_id.into()),
+        ..Default::default()
+    }
+}
+
+async fn stream(model: &Model, simple: SimpleStreamOptions, auth: ModelAuth) -> AssistantMessage {
+    let http = reqwest::Client::new();
+    let provider = axo_codex::provider(http.clone());
+    let last = ResponsesApi::new(http)
         .stream(
             model,
             Transcript::new(vec![Message::User(UserMessage {
@@ -53,59 +63,66 @@ async fn stream(model: &Model, session_id: &str, auth: ModelAuth) -> AssistantMe
                 timestamp: 0,
             })]),
             StreamOptions {
-                simple: SimpleStreamOptions {
-                    max_tokens: Some(42),
-                    session_id: Some(session_id.into()),
-                    ..Default::default()
-                },
+                simple,
                 auth,
-                rewrite: None,
+                rewrite: provider.rewrite,
                 transport: provider.transport,
                 observe: None,
             },
             CancellationToken::new(),
         )
-        .collect()
+        .fold(None, |_, event| async move { Some(event) })
         .await;
-    match events.into_iter().last().unwrap() {
+    match last.unwrap() {
         AssistantEvent::Error { message, .. } | AssistantEvent::Done { message, .. } => message,
         event => panic!("not terminal: {event:?}"),
     }
 }
 
-#[tokio::test]
-async fn transport_sends_codex_requests_and_explains_usage_limits() {
+/// A completed Responses stream over HTTP.
+fn completed() -> String {
     let done = r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4}}}"#;
-    let ok = format!(
+    format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{done}\n\n",
         done.len() + 2
-    );
+    )
+}
+
+/// A Codex-provider model at `base_url`, sent over HTTP.
+fn http_model(base_url: String) -> Model {
+    fixture_model(
+        axo_codex::PROVIDER,
+        "gpt-test",
+        "GPT Test",
+        ApiKind::OpenAiResponses,
+        base_url,
+        272_000,
+    )
+}
+
+#[tokio::test]
+async fn transport_sends_codex_requests_and_explains_usage_limits() {
+    let ok = completed();
     let limited = r#"{"error":{"code":"usage_limit_reached","message":"original provider diagnostic","plan_type":"PLUS"}}"#;
     let limited = format!(
         "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nx-should-retry: false\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{limited}",
         limited.len()
     );
     let (url, server) = serve_http([ok, limited].into_iter());
-    let model = |base_url: String| {
-        fixture_model(
-            axo_codex::PROVIDER,
-            "gpt-test",
-            "GPT Test",
-            ApiKind::OpenAiResponses,
-            base_url,
-            272_000,
-        )
-    };
 
-    let session = "s".repeat(80);
     // The account id always comes from the token's claims; a stored header of any spelling
     // is replaced, and a token without the claim cannot authorize a request.
-    let reply = stream(&model(url.clone()), &session, codex_auth(BTreeMap::new())).await;
+    let reply = stream(
+        &http_model(url.clone()),
+        session(&"s".repeat(80)),
+        codex_auth(BTreeMap::new()),
+    )
+    .await;
     assert_eq!(reply.error_message, None);
 
     let reply = stream(
-        &model(format!("{url}/codex")),
-        "session",
+        &http_model(format!("{url}/codex")),
+        session("session"),
         codex_auth(BTreeMap::from([(
             "ChatGPT-Account-Id".into(),
             "from-credential".into(),
@@ -147,6 +164,43 @@ async fn transport_sends_codex_requests_and_explains_usage_limits() {
     assert!(head.starts_with("POST /codex/responses "), "{head}");
     assert_eq!(header(head, "chatgpt-account-id"), ["test"]);
     assert_eq!(header(head, "session-id"), ["session"]);
+}
+
+/// The Responses adapter decides which session headers a request carries; Codex only caps
+/// the ones present.
+#[tokio::test]
+async fn the_adapter_owns_session_headers_and_codex_caps_them() {
+    let (url, server) = serve_http([completed(), completed()].into_iter());
+    let model = http_model(url);
+
+    // No cache: no session headers at all.
+    let uncached = SimpleStreamOptions {
+        cache_retention: CacheRetention::None,
+        ..session(&"s".repeat(80))
+    };
+    let reply = stream(&model, uncached, codex_auth(BTreeMap::new())).await;
+    assert_eq!(reply.error_message, None);
+
+    // Configured headers override and remove the adapter's defaults.
+    let configured = SimpleStreamOptions {
+        headers: BTreeMap::from([
+            ("Session-Id".into(), Some("c".repeat(70))),
+            ("x-client-request-id".into(), None),
+        ]),
+        ..session("session")
+    };
+    let reply = stream(&model, configured, codex_auth(BTreeMap::new())).await;
+    assert_eq!(reply.error_message, None);
+
+    let requests = server.join().unwrap();
+    let header = |head, name| http_header_values(head, name).collect::<Vec<_>>();
+    let (head, _) = &requests[0];
+    assert!(header(head, "session-id").is_empty(), "{head}");
+    assert!(header(head, "x-client-request-id").is_empty(), "{head}");
+    assert_eq!(header(head, "openai-beta"), ["responses=experimental"]);
+    let (head, _) = &requests[1];
+    assert_eq!(header(head, "session-id"), ["c".repeat(64)]);
+    assert!(header(head, "x-client-request-id").is_empty(), "{head}");
 }
 
 /// Serves one GET with `body` and returns the request head.
@@ -230,9 +284,18 @@ async fn listing_prices_the_account_list_from_the_catalog_and_falls_back_to_the_
     impostor.cost = None;
     let catalog: Arc<[Arc<Model>]> = vec![Arc::new(impostor), Arc::new(openai)].into();
 
-    let list = axo_codex::provider(reqwest::Client::new())
-        .list_models
-        .unwrap();
+    // Every Codex model, registered or listed, speaks the Responses WebSocket mode.
+    let sockets = |models: &[Model]| {
+        assert!(!models.is_empty());
+        assert!(
+            models
+                .iter()
+                .all(|model| model.compat.websocket == Some(true))
+        );
+    };
+    let provider = axo_codex::provider(reqwest::Client::new());
+    sockets(&provider.models);
+    let list = provider.list_models.unwrap();
     let listed = list
         .list(ModelsRequest {
             auth: Some(ModelAuth {
@@ -262,6 +325,7 @@ async fn listing_prices_the_account_list_from_the_catalog_and_falls_back_to_the_
         [format!("Bearer {}", token())]
     );
 
+    sockets(&listed);
     let ids: Vec<_> = listed.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(ids, ["gpt-new", "gpt-bare"]);
     let new = &listed[0];
@@ -294,6 +358,7 @@ async fn listing_prices_the_account_list_from_the_catalog_and_falls_back_to_the_
             .await
             .unwrap();
         assert_eq!(floor.len(), 7);
+        sockets(&floor);
         let sol = floor
             .iter()
             .find(|model| model.id == "gpt-6.1-sol")

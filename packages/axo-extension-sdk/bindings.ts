@@ -1032,17 +1032,18 @@ export type Compat_Deserialize = {
 	supportsAdditionalTools?: boolean | null,
 	supportsToolSearch?: boolean | null,
 	supportsCustomTools?: boolean | null,
+	/**
+	 *  OpenAI Responses: send a session's requests over one WebSocket, with only the new
+	 *  input after a response the server still holds; plain HTTP when the socket cannot be
+	 *  used. Needs `SimpleStreamOptions::session_id`.
+	 */
+	websocket?: boolean | null,
 	supportsEagerToolInputStreaming?: boolean | null,
 	supportsCacheControlOnTools?: boolean | null,
 	supportsTemperature?: boolean | null,
 	forceAdaptiveThinking?: boolean | null,
 	allowEmptySignature?: boolean | null,
 	supportsMidConvoToolChanges?: boolean | null,
-	/**
-	 *  Anthropic Messages: send each tool as `<prefix><name>` and map names in the response
-	 *  back. A wire name longer than 64 characters is sent as `t-<hash>` instead.
-	 */
-	toolNamePrefix?: string | null,
 };
 
 /**
@@ -1090,17 +1091,18 @@ export type Compat_Serialize = {
 	supportsAdditionalTools?: boolean,
 	supportsToolSearch?: boolean,
 	supportsCustomTools?: boolean,
+	/**
+	 *  OpenAI Responses: send a session's requests over one WebSocket, with only the new
+	 *  input after a response the server still holds; plain HTTP when the socket cannot be
+	 *  used. Needs `SimpleStreamOptions::session_id`.
+	 */
+	websocket?: boolean,
 	supportsEagerToolInputStreaming?: boolean,
 	supportsCacheControlOnTools?: boolean,
 	supportsTemperature?: boolean,
 	forceAdaptiveThinking?: boolean,
 	allowEmptySignature?: boolean,
 	supportsMidConvoToolChanges?: boolean,
-	/**
-	 *  Anthropic Messages: send each tool as `<prefix><name>` and map names in the response
-	 *  back. A wire name longer than 64 characters is sent as `t-<hash>` instead.
-	 */
-	toolNamePrefix?: string,
 };
 
 /**  Data reported by a terminal completion error, including any billed usage. */
@@ -5356,7 +5358,10 @@ export type SimpleStreamOptions_Deserialize = {
 	maxTokens?: number | null,
 	temperature?: number | null,
 	toolChoice?: ToolChoice | null,
-	/**  Stable id for prompt-cache keys and session-affinity headers. */
+	/**
+	 *  Stable id for prompt-cache keys and affinity headers. A nonempty id also enables
+	 *  WebSocket reuse on eligible Responses models, even with caching off.
+	 */
 	sessionId?: string | null,
 	/**  Extra request headers; `None` deletes a default header, but not a resolved credential. */
 	headers: { [key in string]: string | null },
@@ -5380,7 +5385,10 @@ export type SimpleStreamOptions_Serialize = {
 	maxTokens: number | null,
 	temperature: number | null,
 	toolChoice: ToolChoice | null,
-	/**  Stable id for prompt-cache keys and session-affinity headers. */
+	/**
+	 *  Stable id for prompt-cache keys and affinity headers. A nonempty id also enables
+	 *  WebSocket reuse on eligible Responses models, even with caching off.
+	 */
 	sessionId: string | null,
 	/**  Extra request headers; `None` deletes a default header, but not a resolved credential. */
 	headers: { [key in string]: string | null },

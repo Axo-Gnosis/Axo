@@ -1,22 +1,30 @@
-//! Hosted Claude subscription OAuth. Tokens and pasted responses stay on the selected host.
+//! Hosted Claude subscription OAuth: a browser login that catches the redirect on a loopback
+//! port (or takes the pasted redirect), and a copy-code login for a browser elsewhere. Tokens
+//! and pasted responses stay on the selected host.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use axo_oauth::{Callback, Received, redirect_or_paste};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
-use axo_ai::{Credential, Error, LoginInteraction, LoginPrompt, ModelAuth, ProviderLogin, now_ms};
+use axo_ai::{
+    Credential, Error, LoginInteraction, LoginOption, LoginPrompt, LoginSelect, ModelAuth,
+    ProviderLogin, now_ms,
+};
 
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
-const REDIRECT_URI: &str = "https://console.anthropic.com/oauth/code/callback";
-const TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
-const SCOPE: &str = "org:create_api_key user:profile user:inference";
+const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const COPY_CODE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
+/// Preferred so the port can be forwarded over SSH; Anthropic accepts any loopback port.
+const CALLBACK_PORT: u16 = 53692;
+const CALLBACK_PATH: &str = "/callback";
+const SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
+const BROWSER: &str = "browser";
+const COPY_CODE: &str = "copy_code";
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -36,36 +44,99 @@ pub(crate) struct AnthropicAuthLogin {
 }
 
 impl AnthropicAuthLogin {
+    /// One login attempt. The selected method only picks the redirect, the optional loopback
+    /// server and the wording; both then share one verifier/state pair, prompt and exchange.
+    ///
+    /// Browser login: the redirect lands on a loopback server on the first free port of
+    /// `ports`, or the user pastes the final redirect URL (or `code#state`) when the browser
+    /// runs elsewhere; when no port binds it still names the preferred localhost redirect and
+    /// waits for the paste. Copy-code login: Anthropic shows `code#state` on its hosted
+    /// redirect page and the user pastes it.
+    ///
+    /// Every UI call and the exchange sit inside the attempt lifetime: dropping this future
+    /// also drops the prompt, the loopback server and any in-flight exchange, so no detached
+    /// work can save tokens.
     async fn authorize(
         &self,
         interaction: &dyn LoginInteraction,
         deadline: Instant,
+        ports: &[u16],
     ) -> Result<Credential, Error> {
-        let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let url = authorization_url(&verifier, &state);
-        // Include both asynchronous UI calls in the attempt lifetime. Dropping this future
-        // also drops the prompt and any in-flight exchange; no detached work can save tokens.
-        let input = tokio::time::timeout_at(deadline, async {
-            interaction.open_url(url.as_str(), None).await;
-            interaction
-                .prompt(&LoginPrompt {
-                    message: "Paste the authorization code (code#state) or redirect URL".into(),
-                    placeholder: None,
-                    secret: true,
+        tokio::time::timeout_at(deadline, async {
+            let option = |id: &str, label: &str| LoginOption {
+                id: id.into(),
+                label: label.into(),
+            };
+            let method = interaction
+                .select(&LoginSelect {
+                    message: "Select Claude login method:".into(),
+                    options: vec![
+                        option(BROWSER, "Browser login (default)"),
+                        option(COPY_CODE, "Copy code login (headless)"),
+                    ],
+                    default: Some(BROWSER.into()),
                 })
+                .await?;
+            let (callback, redirect_uri, instructions, message) = match method.as_str() {
+                BROWSER => {
+                    let callback = Callback::bind("Claude", CALLBACK_PATH, ports).await;
+                    let port = callback.as_ref().map_or(CALLBACK_PORT, Callback::port);
+                    (
+                        callback,
+                        format!("http://localhost:{port}{CALLBACK_PATH}"),
+                        "Complete login in your browser. If the browser is on another machine, paste the final redirect URL here.",
+                        "Paste the redirect URL or the authorization code (code#state)",
+                    )
+                }
+                COPY_CODE => (
+                    None,
+                    COPY_CODE_REDIRECT_URI.to_owned(),
+                    "Complete login in your browser, then copy the code shown and paste it here.",
+                    "Paste the authorization code (code#state)",
+                ),
+                _ => return Err(failure("login", "unknown login method")),
+            };
+            // Independent of the verifier, which pi reuses as the state.
+            let (pkce, state) = (axo_oauth::pkce(), axo_oauth::random_token());
+            let url = authorization_url(&pkce.challenge, &state, &redirect_uri);
+            interaction.open_url(url.as_str(), Some(instructions)).await;
+            let prompt = LoginPrompt {
+                message: message.into(),
+                placeholder: None,
+                secret: true,
+            };
+            let code = match redirect_or_paste(callback.as_ref(), &state, interaction, &prompt)
+                .await?
+            {
+                Received::Callback(code) => code,
+                Received::Pasted(input) => {
+                    authorization_code(&input, &state, &redirect_uri, deadline)?
+                }
+            };
+            self.exchange(interaction, &code, &state, &pkce.verifier, &redirect_uri)
                 .await
         })
         .await
         .map_err(|_| failure("login", "attempt expired"))?
-        .map_err(|_| failure("login", "prompt failed or was cancelled"))?;
-        let code = authorization_code(&input, &state, deadline)?;
+    }
+
+    async fn exchange(
+        &self,
+        interaction: &dyn LoginInteraction,
+        code: &str,
+        state: &str,
+        verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<Credential, Error> {
+        interaction
+            .progress("Exchanging authorization code for tokens...")
+            .await;
         self.token(
             "exchange",
             json!({
                 "grant_type": "authorization_code",
                 "client_id": CLIENT_ID,
-                "redirect_uri": REDIRECT_URI,
+                "redirect_uri": redirect_uri,
                 "code": code,
                 "state": state,
                 "code_verifier": verifier,
@@ -108,8 +179,12 @@ impl AnthropicAuthLogin {
 #[async_trait]
 impl ProviderLogin for AnthropicAuthLogin {
     async fn login(&self, interaction: &dyn LoginInteraction) -> Result<Credential, Error> {
-        self.authorize(interaction, Instant::now() + LOGIN_TIMEOUT)
-            .await
+        self.authorize(
+            interaction,
+            Instant::now() + LOGIN_TIMEOUT,
+            &[CALLBACK_PORT, 0],
+        )
+        .await
     }
 
     async fn refresh(&self, credential: Credential) -> Result<Credential, Error> {
@@ -144,16 +219,15 @@ impl ProviderLogin for AnthropicAuthLogin {
     }
 }
 
-fn authorization_url(verifier: &str, state: &str) -> Url {
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+fn authorization_url(challenge: &str, state: &str, redirect_uri: &str) -> Url {
     let mut url = Url::parse(AUTHORIZE_URL).expect("fixed authorization URL");
     url.query_pairs_mut()
         .append_pair("code", "true")
         .append_pair("client_id", CLIENT_ID)
         .append_pair("response_type", "code")
-        .append_pair("redirect_uri", REDIRECT_URI)
+        .append_pair("redirect_uri", redirect_uri)
         .append_pair("scope", SCOPE)
-        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state);
     url
@@ -162,6 +236,7 @@ fn authorization_url(verifier: &str, state: &str) -> Url {
 fn authorization_code(
     input: &str,
     expected_state: &str,
+    redirect_uri: &str,
     deadline: Instant,
 ) -> Result<String, Error> {
     let invalid = || failure("login", "invalid authorization response or state mismatch");
@@ -169,10 +244,10 @@ fn authorization_code(
         return Err(failure("login", "attempt expired"));
     }
     let input = input.trim();
-    let (code, state) = if input.starts_with("https://") {
+    let (code, state) = if input.starts_with("https://") || input.starts_with("http://localhost:") {
         let url = Url::parse(input).map_err(|_| invalid())?;
-        // Exact hosted callback, not just the same origin. Reject credentials and fragments.
-        if input.split_once('?').map(|(base, _)| base) != Some(REDIRECT_URI)
+        // Exact redirect, not just the same origin. Reject credentials and fragments.
+        if input.split_once('?').map(|(base, _)| base) != Some(redirect_uri)
             || url.fragment().is_some()
         {
             return Err(invalid());
@@ -257,57 +332,83 @@ mod tests {
         ModelsOptions,
     };
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
+    use tokio::sync::Notify;
 
     #[test]
     fn anthropic_auth_authorization_state_and_callback() {
         let deadline = Instant::now() + LOGIN_TIMEOUT;
-        for input in [
-            "code#state".to_owned(),
-            format!("{REDIRECT_URI}?code=code&state=state"),
+        let hosted = COPY_CODE_REDIRECT_URI;
+        let local = "http://localhost:53692/callback";
+        for (input, redirect_uri) in [
+            ("code#state".to_owned(), hosted),
+            (format!("{hosted}?code=code&state=state"), hosted),
+            (format!("{local}?code=code&state=state"), local),
         ] {
             assert_eq!(
-                authorization_code(&input, "state", deadline).unwrap(),
+                authorization_code(&input, "state", redirect_uri, deadline).unwrap(),
                 "code"
             );
         }
-        for input in [
+        let rejected_hosted = [
             "code",
             "code#",
             "#state",
             "code#wrong",
             "code#state#state",
-            "http://console.anthropic.com/oauth/code/callback?code=code&state=state",
+            "http://platform.claude.com/oauth/code/callback?code=code&state=state",
             "https://evil.test/?code=code&state=state",
-            "https://console.anthropic.com/oauth/code/callback/other?code=code&state=state",
+            "https://platform.claude.com/oauth/code/callback/other?code=code&state=state",
+            "https://console.anthropic.com/oauth/code/callback?code=code&state=state",
         ]
         .into_iter()
         .map(str::to_owned)
         .chain([
-            format!("{REDIRECT_URI}?code=code"),
-            format!("{REDIRECT_URI}?code=code&state=state&state=state"),
-            format!("{REDIRECT_URI}?code=code&code=code&state=state"),
-            format!("{REDIRECT_URI}?code=code&state=state#fragment"),
-            format!("{REDIRECT_URI}?code=&state=state"),
-        ]) {
-            let error = authorization_code(&input, "state", deadline)
+            format!("{hosted}?code=code"),
+            format!("{hosted}?code=code&state=state&state=state"),
+            format!("{hosted}?code=code&code=code&state=state"),
+            format!("{hosted}?code=code&state=state#fragment"),
+            format!("{hosted}?code=&state=state"),
+            format!("{local}?code=code&state=state"),
+        ])
+        .map(|input| (input, hosted));
+        let rejected_local = [
+            "http://localhost:1/callback?code=code&state=state",
+            "http://127.0.0.1:53692/callback?code=code&state=state",
+            "https://platform.claude.com/oauth/code/callback?code=code&state=state",
+        ]
+        .into_iter()
+        .map(|input| (input.to_owned(), local));
+        for (input, redirect_uri) in rejected_hosted.chain(rejected_local) {
+            let error = authorization_code(&input, "state", redirect_uri, deadline)
                 .unwrap_err()
                 .to_string();
             assert!(!error.contains(&input));
         }
-        assert!(authorization_code("code#state", "state", Instant::now()).is_err());
-        let url = authorization_url("verifier", "independent-state");
+        assert!(authorization_code("code#state", "state", hosted, Instant::now()).is_err());
+        let url = authorization_url("challenge", "independent-state", hosted);
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
         assert_eq!(pairs["state"], "independent-state");
-        assert_eq!(pairs["redirect_uri"], REDIRECT_URI);
-        assert_eq!(
-            pairs["code_challenge"],
-            URL_SAFE_NO_PAD.encode(Sha256::digest(b"verifier"))
-        );
+        assert_eq!(pairs["redirect_uri"], hosted);
+        assert_eq!(pairs["code_challenge"], "challenge");
         assert_eq!(pairs["code_challenge_method"], "S256");
         assert_eq!(pairs["scope"], SCOPE);
+    }
+
+    /// The values `extras/upstream-sync.md` records; a change here needs a ledger edit.
+    #[test]
+    fn scopes_and_endpoints_match_the_ledger() {
+        assert_eq!(
+            SCOPE,
+            "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+        );
+        assert_eq!(TOKEN_URL, "https://platform.claude.com/v1/oauth/token");
+        assert_eq!(
+            COPY_CODE_REDIRECT_URI,
+            "https://platform.claude.com/oauth/code/callback"
+        );
     }
 
     #[test]
@@ -355,12 +456,24 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct HangingUi {
         prompted: AtomicBool,
         dropped: AtomicBool,
         hang_open: bool,
         reply: Option<&'static str>,
+        method: &'static str,
+    }
+
+    impl Default for HangingUi {
+        fn default() -> Self {
+            HangingUi {
+                prompted: AtomicBool::default(),
+                dropped: AtomicBool::default(),
+                hang_open: false,
+                reply: None,
+                method: COPY_CODE,
+            }
+        }
     }
 
     struct PromptGuard<'a>(&'a AtomicBool);
@@ -390,27 +503,196 @@ mod tests {
         async fn device_code(&self, _: &DeviceCode) {
             panic!("not a device flow")
         }
-        async fn select(&self, _: &LoginSelect) -> Result<String, Error> {
-            panic!("not a selection flow")
+        async fn select(&self, select: &LoginSelect) -> Result<String, Error> {
+            assert_eq!(select.default.as_deref(), Some(BROWSER));
+            Ok(self.method.into())
         }
         async fn progress(&self, _: &str) {}
     }
 
     #[tokio::test]
-    async fn anthropic_auth_invalid_state_rejected_before_exchange() {
-        // A test-only dead proxy prevents external traffic even if validation regresses.
-        let http = reqwest::Client::builder()
+    async fn anthropic_auth_unknown_method_fails() {
+        let login = AnthropicAuthLogin { http: dead_proxy() };
+        let ui = HangingUi {
+            method: "other",
+            ..Default::default()
+        };
+        let error = login.login(&ui).await.unwrap_err().to_string();
+        assert_eq!(error, "Claude subscription login: unknown login method");
+    }
+
+    /// A test-only dead proxy prevents external traffic even if validation regresses.
+    fn dead_proxy() -> reqwest::Client {
+        reqwest::Client::builder()
             .proxy(reqwest::Proxy::all("http://127.0.0.1:0").unwrap())
             .build()
+            .unwrap()
+    }
+
+    /// A scripted login UI: `select` picks `method`; `open_url` stores the redirect URI and
+    /// state of the authorize URL and notifies `opened`; `prompt` answers with
+    /// `paste(redirect_uri, state)`, or `InputUnavailable` when it gives `None`.
+    struct BrowserUi {
+        method: &'static str,
+        opened: Mutex<Option<(String, String)>>,
+        notify: Notify,
+        paste: fn(&str, &str) -> Option<String>,
+        exchanging: AtomicBool,
+    }
+
+    impl BrowserUi {
+        fn new(method: &'static str, paste: fn(&str, &str) -> Option<String>) -> Self {
+            BrowserUi {
+                method,
+                opened: Mutex::default(),
+                notify: Notify::new(),
+                paste,
+                exchanging: AtomicBool::default(),
+            }
+        }
+
+        /// The redirect URI and state, once `open_url` ran.
+        async fn opened(&self) -> (String, String) {
+            self.notify.notified().await;
+            self.opened.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl LoginInteraction for BrowserUi {
+        async fn open_url(&self, url: &str, _: Option<&str>) {
+            let url = Url::parse(url).unwrap();
+            let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            *self.opened.lock().unwrap() = Some((
+                pairs["redirect_uri"].to_string(),
+                pairs["state"].to_string(),
+            ));
+            self.notify.notify_one();
+        }
+        async fn prompt(&self, prompt: &LoginPrompt) -> Result<String, Error> {
+            assert!(prompt.secret);
+            let (redirect_uri, state) = self.opened.lock().unwrap().clone().unwrap();
+            (self.paste)(&redirect_uri, &state).ok_or(Error::InputUnavailable)
+        }
+        async fn device_code(&self, _: &DeviceCode) {
+            panic!("not a device flow")
+        }
+        async fn select(&self, select: &LoginSelect) -> Result<String, Error> {
+            assert_eq!(select.default.as_deref(), Some(BROWSER));
+            Ok(self.method.into())
+        }
+        async fn progress(&self, _: &str) {
+            self.exchanging.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// GETs a `http://localhost:<port>` redirect as a browser would, pinned to `127.0.0.1`
+    /// with no proxy or redirects; returns the status code.
+    async fn browser_get(redirect: &str) -> u16 {
+        let mut url = Url::parse(redirect).unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
             .unwrap();
-        let login = AnthropicAuthLogin { http };
+        client.get(url).send().await.unwrap().status().as_u16()
+    }
+
+    const EXCHANGE_FAILED: &str = "Claude subscription exchange: request failed or timed out";
+    const MISMATCH: &str = "invalid authorization response or state mismatch";
+
+    fn deadline() -> Instant {
+        Instant::now() + LOGIN_TIMEOUT
+    }
+
+    #[tokio::test]
+    async fn browser_login_completes_on_the_redirect_without_input() {
+        let login = AnthropicAuthLogin { http: dead_proxy() };
+        let ui = BrowserUi::new(BROWSER, |_, _| None);
+        let redirect = async {
+            let (redirect_uri, state) = ui.opened().await;
+            assert!(redirect_uri.starts_with("http://localhost:"));
+            assert_ne!(redirect_uri, "http://localhost:0/callback");
+            let wrong = browser_get(&format!("{redirect_uri}?code=c&state=wrong")).await;
+            assert!(!ui.exchanging.load(Ordering::SeqCst));
+            let right = browser_get(&format!("{redirect_uri}?code=c&state={state}")).await;
+            (wrong, right)
+        };
+        let (outcome, statuses) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(login.authorize(&ui, deadline(), &[0]), redirect)
+        })
+        .await
+        .expect("the callback settles the login");
+        assert_eq!(outcome.unwrap_err().to_string(), EXCHANGE_FAILED);
+        assert_eq!(statuses, (400, 200));
+        assert!(ui.exchanging.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn pasted_redirects_reach_the_exchange() {
+        let login = AnthropicAuthLogin { http: dead_proxy() };
+        // `&[]` forces the bind failure: the localhost redirect stays, served by paste only.
+        let cases: [(&str, &[u16], Option<&str>); 3] = [
+            (BROWSER, &[0], None),
+            (BROWSER, &[], Some("http://localhost:53692/callback")),
+            (COPY_CODE, &[0], Some(COPY_CODE_REDIRECT_URI)),
+        ];
+        let pastes: [fn(&str, &str) -> Option<String>; 2] = [
+            |redirect_uri, state| Some(format!("{redirect_uri}?code=c&state={state}")),
+            |_, state| Some(format!("c#{state}")),
+        ];
+        for (method, ports, expected) in cases {
+            for paste in pastes {
+                let ui = BrowserUi::new(method, paste);
+                let error = login.authorize(&ui, deadline(), ports).await.unwrap_err();
+                assert_eq!(error.to_string(), EXCHANGE_FAILED, "{method} {ports:?}");
+                let (redirect_uri, _) = ui.opened.lock().unwrap().clone().unwrap();
+                match expected {
+                    Some(expected) => assert_eq!(redirect_uri, expected),
+                    None => assert!(redirect_uri.starts_with("http://localhost:")),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pasted_state_mismatch_never_exchanges() {
+        let login = AnthropicAuthLogin { http: dead_proxy() };
+        let cases: [(&str, &[u16]); 3] = [(BROWSER, &[0]), (BROWSER, &[]), (COPY_CODE, &[])];
+        for (method, ports) in cases {
+            let ui = BrowserUi::new(method, |redirect_uri, _| {
+                Some(format!("{redirect_uri}?code=c&state=wrong"))
+            });
+            let error = login.authorize(&ui, deadline(), ports).await.unwrap_err();
+            assert!(error.to_string().contains(MISMATCH), "{error}");
+            assert!(!ui.exchanging.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_input_and_no_callback_is_unavailable() {
+        let login = AnthropicAuthLogin { http: dead_proxy() };
+        for method in [BROWSER, COPY_CODE] {
+            let ui = BrowserUi::new(method, |_, _| None);
+            let outcome = login.authorize(&ui, deadline(), &[]).await;
+            assert!(
+                matches!(outcome, Err(Error::InputUnavailable)),
+                "{method}: {outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_auth_invalid_state_rejected_before_exchange() {
+        let login = AnthropicAuthLogin { http: dead_proxy() };
         for reply in ["secret-code", "secret-code#wrong-state"] {
             let ui = HangingUi {
                 reply: Some(reply),
                 ..Default::default()
             };
             let error = login.login(&ui).await.unwrap_err().to_string();
-            assert!(error.contains("invalid authorization response or state mismatch"));
+            assert!(error.contains(MISMATCH));
             assert!(!error.contains("secret-code"));
         }
     }
@@ -425,7 +707,10 @@ mod tests {
                 hang_open,
                 ..Default::default()
             };
-            let error = login.authorize(&ui, Instant::now()).await.unwrap_err();
+            let error = login
+                .authorize(&ui, Instant::now(), &[0])
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("expired"));
             assert_eq!(ui.prompted.load(Ordering::SeqCst), !hang_open);
             assert_eq!(ui.dropped.load(Ordering::SeqCst), !hang_open);
@@ -434,33 +719,39 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_auth_cancelled_login_drops_prompt_without_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
-        let models = Models::load(ModelsOptions {
-            cache_dir: None,
-            extended_context: false,
-            config: ModelsConfig::default(),
-            credentials: store.clone(),
-            http_client: None,
-        })
-        .await
-        .unwrap();
-        models
-            .register("axo-extras", crate::provider().unwrap())
+        for method in [COPY_CODE, BROWSER] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
+            let models = Models::load(ModelsOptions {
+                cache_dir: None,
+                extended_context: false,
+                config: ModelsConfig::default(),
+                credentials: store.clone(),
+                http_client: None,
+                websocket_client: None,
+            })
+            .await
             .unwrap();
-        let ui = HangingUi::default();
-        let slot = models.credential_slot(PROVIDER).unwrap();
-        {
-            let mut future = Box::pin(models.login(PROVIDER, &ui));
-            assert!(matches!(
-                futures::poll!(&mut future),
-                std::task::Poll::Pending
-            ));
-            assert!(ui.prompted.load(Ordering::SeqCst));
+            models
+                .register("axo-extras", crate::provider().unwrap())
+                .unwrap();
+            let ui = HangingUi {
+                method,
+                ..Default::default()
+            };
+            let slot = models.credential_slot(PROVIDER).unwrap();
+            {
+                let mut future = Box::pin(models.login(PROVIDER, &ui));
+                assert!(matches!(
+                    futures::poll!(&mut future),
+                    std::task::Poll::Pending
+                ));
+                assert!(ui.prompted.load(Ordering::SeqCst), "{method}");
+            }
+            assert!(ui.dropped.load(Ordering::SeqCst), "{method}");
+            assert_eq!(store.get(&slot).await.unwrap(), None);
+            assert!(!dir.path().join("auth.json").exists());
         }
-        assert!(ui.dropped.load(Ordering::SeqCst));
-        assert_eq!(store.get(&slot).await.unwrap(), None);
-        assert!(!dir.path().join("auth.json").exists());
     }
 
     #[tokio::test]

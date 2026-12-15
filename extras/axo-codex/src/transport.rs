@@ -1,10 +1,14 @@
 //! The Codex exchange: a plain Responses request, sent to the ChatGPT backend's Codex path
 //! with Codex headers and body defaults. Port of pi `api/openai-codex-responses.ts`
-//! (`buildRequestBody`, `parseErrorResponse` and the SSE headers).
+//! (`buildRequestBody`, `parseErrorResponse` and the request headers).
+//!
+//! [`CodexRewrite`] shapes every request, over HTTP or axo's WebSocket mode (Codex models set
+//! `compat.websocket`); [`CodexTransport`] sends the HTTP ones and explains their failures.
 
 use async_trait::async_trait;
 use axo_ai::{
-    Error, Model, ProviderRequest, ProviderResponse, ProviderTransport, RequestContext, now_ms,
+    Error, Model, ProviderRequest, ProviderResponse, ProviderTransport, RequestContext,
+    RequestRewrite, now_ms,
 };
 use futures::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderValue};
@@ -12,6 +16,29 @@ use serde_json::{Value, json};
 
 /// pi `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`.
 const SESSION_ID_MAX_CHARS: usize = 64;
+/// The beta a Codex WebSocket handshake carries (pi `OPENAI_BETA_RESPONSES_WEBSOCKETS`).
+const WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
+const HTTP_BETA: &str = "responses=experimental";
+/// Request headers that carry the session id.
+const SESSION_HEADERS: [&str; 2] = ["session-id", "x-client-request-id"];
+
+/// The Codex URL, headers and body defaults on a Responses request.
+pub(crate) struct CodexRewrite;
+
+#[async_trait]
+impl RequestRewrite for CodexRewrite {
+    async fn rewrite(
+        &self,
+        _model: &Model,
+        mut request: ProviderRequest,
+    ) -> Result<ProviderRequest, Error> {
+        let websocket = request.url.starts_with("ws");
+        codex_headers(&mut request.headers, websocket)?;
+        request.url = codex_url(&request.url);
+        request.body = codex_body(request.body);
+        Ok(request)
+    }
+}
 
 pub(crate) struct CodexTransport {
     pub(crate) http: reqwest::Client,
@@ -23,15 +50,13 @@ impl ProviderTransport for CodexTransport {
         &self,
         _model: &Model,
         request: &ProviderRequest,
-        context: &RequestContext,
+        _context: &RequestContext,
     ) -> Result<ProviderResponse, Error> {
-        let mut headers = request.headers.clone();
-        codex_headers(&mut headers, context)?;
         let response = self
             .http
-            .post(codex_url(&request.url))
-            .headers(headers)
-            .json(&codex_body(request.body.clone()))
+            .post(&request.url)
+            .headers(request.headers.clone())
+            .json(&request.body)
             .send()
             .await?;
         if response.status().is_success() {
@@ -71,20 +96,30 @@ fn codex_url(url: &str) -> String {
     }
 }
 
-/// Codex protocol headers. The `chatgpt-account-id` header comes from `CodexLogin::auth`.
-fn codex_headers(headers: &mut HeaderMap, context: &RequestContext) -> Result<(), Error> {
-    let value = |value: &str| {
-        HeaderValue::from_str(value)
-            .map_err(|_| Error::Config(format!("invalid Codex header value: {value}")))
-    };
-    headers.insert("openai-beta", value("responses=experimental")?);
-    if !headers.contains_key("originator") {
-        headers.insert("originator", value("axo")?);
-    }
-    if let Some(session_id) = context.session_id.as_deref().filter(|id| !id.is_empty()) {
-        let session_id: String = session_id.chars().take(SESSION_ID_MAX_CHARS).collect();
-        headers.insert("session-id", value(&session_id)?);
-        headers.insert("x-client-request-id", value(&session_id)?);
+/// Codex protocol headers: the beta of the transport and the `originator` unless one is
+/// set. The adapter decides which session headers a request carries; a UTF-8 one is cut to
+/// 64 characters and other bytes pass as they are. The `chatgpt-account-id` header comes
+/// from `CodexLogin::auth`.
+fn codex_headers(headers: &mut HeaderMap, websocket: bool) -> Result<(), Error> {
+    let beta = if websocket { WEBSOCKET_BETA } else { HTTP_BETA };
+    headers.insert("openai-beta", HeaderValue::from_static(beta));
+    headers
+        .entry("originator")
+        .or_insert(HeaderValue::from_static("axo"));
+    for name in SESSION_HEADERS {
+        let Some(value) = headers.get_mut(name) else {
+            continue;
+        };
+        let Ok(id) = std::str::from_utf8(value.as_bytes()) else {
+            continue;
+        };
+        let Some((cut, _)) = id.char_indices().nth(SESSION_ID_MAX_CHARS) else {
+            continue;
+        };
+        let sensitive = value.is_sensitive();
+        *value = HeaderValue::from_bytes(&value.as_bytes()[..cut])
+            .map_err(|_| Error::Config(format!("cannot shorten the Codex {name} header")))?;
+        value.set_sensitive(sensitive);
     }
     Ok(())
 }
@@ -164,5 +199,66 @@ fn parse_error_response(status: u16, raw: &str, body: Option<&Value>) -> String 
     match friendly {
         Some(friendly) => format!("{friendly}\n{raw}"),
         None => message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn rewritten(url: &str, headers: HeaderMap) -> ProviderRequest {
+        let request = ProviderRequest {
+            url: url.into(),
+            headers,
+            body: json!({"max_output_tokens": 1}),
+        };
+        let model = axo_ai::testing::fixture_model(
+            crate::PROVIDER,
+            "gpt",
+            "GPT",
+            axo_ai::ApiKind::OpenAiResponses,
+            crate::BASE_URL.into(),
+            1,
+        );
+        CodexRewrite.rewrite(&model, request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_rewrite_tells_the_socket_from_http() {
+        let header = |bytes: &[u8]| HeaderValue::from_bytes(bytes).unwrap();
+        let mut headers = HeaderMap::new();
+        // 80 three-byte characters: cut at the 65th character, not the 65th byte.
+        headers.insert("session-id", header("é".repeat(80).as_bytes()));
+        // Opaque bytes (invalid UTF-8) are not Codex's to reinterpret.
+        let opaque = [[b'a'; 70].as_slice(), &[0xff]].concat();
+        headers.insert("x-client-request-id", header(&opaque));
+        let socket = rewritten("wss://chatgpt.com/backend-api/responses", headers).await;
+        assert_eq!(socket.url, "wss://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(
+            socket.headers["openai-beta"],
+            "responses_websockets=2026-02-06"
+        );
+        assert_eq!(socket.headers["originator"], "axo");
+        assert_eq!(
+            socket.headers["session-id"].as_bytes(),
+            "é".repeat(64).as_bytes()
+        );
+        assert_eq!(socket.headers["x-client-request-id"].as_bytes(), opaque);
+        assert!(socket.body.get("max_output_tokens").is_none());
+
+        // Exactly 64 characters stays as it is; absent session headers stay absent; an
+        // explicit originator wins.
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", header("é".repeat(64).as_bytes()));
+        headers.insert("originator", header(b"host"));
+        let http = rewritten("https://chatgpt.com/backend-api/responses", headers).await;
+        assert_eq!(http.url, "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(http.headers["openai-beta"], "responses=experimental");
+        assert_eq!(http.headers["originator"], "host");
+        assert_eq!(
+            http.headers["session-id"].as_bytes(),
+            "é".repeat(64).as_bytes()
+        );
+        assert!(!http.headers.contains_key("x-client-request-id"));
     }
 }

@@ -62,6 +62,7 @@ async fn main() -> Result<(), Error> {
         )?;
         let models = Models::load(ModelsOptions {
             http_client: None,
+            websocket_client: None,
             cache_dir: None,
             config,
             extended_context: false,

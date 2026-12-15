@@ -52,6 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let models = Models::load(ModelsOptions {
         http_client: None,
+        websocket_client: None,
         cache_dir: Some(dir.join("cache")),
         config,
         extended_context: false,

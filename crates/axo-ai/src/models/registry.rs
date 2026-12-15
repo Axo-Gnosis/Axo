@@ -1030,6 +1030,7 @@ mod tests {
                 dir.path().join("auth.json"),
             )),
             http_client: None,
+            websocket_client: None,
         })
         .await
         .unwrap();

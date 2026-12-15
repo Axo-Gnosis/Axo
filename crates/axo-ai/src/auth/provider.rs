@@ -24,7 +24,7 @@ pub struct Provider {
     /// sign-in.
     pub auth: Vec<AuthMethod>,
     pub rewrite: Option<Arc<dyn RequestRewrite>>,
-    /// Sends this provider's requests instead of axo's HTTP client. Runs after `rewrite`.
+    /// Sends HTTP attempts after `rewrite`, including fallback but not WebSocket upgrades.
     pub transport: Option<Arc<dyn ProviderTransport>>,
     /// Streams this provider's requests itself, for every model it has; axo's adapters do
     /// not run. Excludes `rewrite` and `transport`. Required by provider-encoded models.
@@ -187,7 +187,8 @@ pub trait ProviderUsage: Send + Sync {
     /// five minutes per credential slot, failures included.
     async fn fetch(&self, auth: ModelAuth) -> Result<AccountUsage, Error>;
     /// The limits one response to this provider's model requests reveals (rate-limit
-    /// headers). axo calls it for the final response of every request, whatever its status.
+    /// headers). Adapters report final HTTP responses of any status and fresh WebSocket
+    /// upgrades passed to decoding (101), not discarded upgrades or reused sockets.
     fn observe(&self, _status: u16, _headers: &reqwest::header::HeaderMap) -> Vec<UsageLimit> {
         Vec::new()
     }

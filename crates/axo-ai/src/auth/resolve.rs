@@ -661,6 +661,7 @@ mod tests {
             config: ModelsConfig::parse_jsonc(r#"{"providers":{"custom":{}}}"#).unwrap(),
             credentials: store,
             http_client: None,
+            websocket_client: None,
         })
         .await
         .unwrap();

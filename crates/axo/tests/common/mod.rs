@@ -294,6 +294,7 @@ pub async fn axo_with(
     let models = Arc::new(
         Models::load(ModelsOptions {
             http_client: None,
+            websocket_client: None,
             cache_dir: None,
             config,
             extended_context: false,

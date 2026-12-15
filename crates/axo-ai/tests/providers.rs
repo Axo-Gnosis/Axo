@@ -59,6 +59,7 @@ async fn load(dir: &tempfile::TempDir) -> (Models, Arc<FileCredentialStore>) {
         config: ModelsConfig::default(),
         credentials: store.clone(),
         http_client: None,
+        websocket_client: None,
     })
     .await
     .unwrap();
@@ -73,6 +74,7 @@ async fn load_cached(dir: &tempfile::TempDir, config: Value) -> Models {
         config: serde_json::from_value(config).unwrap(),
         credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
         http_client: None,
+        websocket_client: None,
     })
     .await
     .unwrap()

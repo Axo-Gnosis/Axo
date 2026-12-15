@@ -7,6 +7,7 @@ pub mod google;
 pub mod http;
 pub mod openai_responses;
 pub(crate) mod responses;
+mod responses_socket;
 pub(crate) mod sse;
 
 use std::collections::{BTreeMap, HashMap};
@@ -109,7 +110,8 @@ pub struct SimpleStreamOptions {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub tool_choice: Option<ToolChoice>,
-    /// Stable id for prompt-cache keys and session-affinity headers.
+    /// Stable id for prompt-cache keys and affinity headers. A nonempty id also enables
+    /// WebSocket reuse on eligible Responses models, even with caching off.
     pub session_id: Option<String>,
     /// Extra request headers; `None` deletes a default header, but not a resolved credential.
     pub headers: BTreeMap<String, Option<String>>,
@@ -120,7 +122,9 @@ pub struct SimpleStreamOptions {
     /// non-streaming, no thinking.
     pub warm: bool,
     /// Longest silence before a request fails as timed out (retryable): waiting for the
-    /// response headers, then between body chunks. `None` uses [`DEFAULT_IDLE_TIMEOUT`](http::DEFAULT_IDLE_TIMEOUT);
+    /// HTTP response headers, then between body chunks, or waiting for WebSocket data.
+    /// Socket upgrades have a separate connect timeout; writes are cancellable but not
+    /// idle-timed. `None` uses [`DEFAULT_IDLE_TIMEOUT`](http::DEFAULT_IDLE_TIMEOUT);
     /// `Duration::ZERO` disables it. Not part of the serialized options.
     #[serde(skip)]
     #[specta(skip)]
@@ -141,11 +145,12 @@ pub(crate) fn served_tier(echo: &str) -> ServiceTier {
 pub struct StreamOptions {
     pub simple: SimpleStreamOptions,
     pub auth: ModelAuth,
-    /// The provider's level-2 request rewrite, run once per request before sending.
+    /// Rewrites each wire request before retries. HTTP fallback runs it again.
     pub rewrite: Option<Arc<dyn RequestRewrite>>,
-    /// The provider's transport, sending each attempt instead of axo's HTTP client.
+    /// The provider's transport, sending each HTTP attempt instead of axo's HTTP client.
     pub transport: Option<Arc<dyn ProviderTransport>>,
-    /// Sees the status and headers of every request's final response.
+    /// Sees final HTTP responses (including errors) and fresh upgrades handed to the
+    /// decoder (101), not rejected or discarded upgrades or reused sockets.
     pub observe: Option<ResponseObserver>,
 }
 
@@ -254,7 +259,10 @@ pub struct ProviderRequest {
 }
 
 /// The level-2 hook: rewrite the URL, headers and body of a provider request. axo still
-/// sends it and parses the response.
+/// handles delivery and parses the response. Responses rewrites the socket request
+/// before cache lookup, even for keys marked HTTP-only. Fallback rewrites the original
+/// HTTP request independently; HTTP retries reuse that result. An error or cancellation
+/// prevents the pending send, not any earlier socket attempt.
 #[async_trait::async_trait]
 pub trait RequestRewrite: Send + Sync {
     async fn rewrite(
@@ -324,7 +332,8 @@ impl std::fmt::Debug for ProviderResponse {
 
 /// Owns the HTTP exchange for a provider's requests: axo builds the request in the model's
 /// wire and decodes the response; the transport sends one attempt and returns the response.
-/// It may change the request, call other endpoints first, or synthesize the response.
+/// WebSocket upgrades bypass this hook; HTTP fallback uses it. The transport may change
+/// the request, call other endpoints first, or synthesize the response.
 /// Return retryable statuses as responses and send errors as `Error::Http`; axo owns
 /// retries and retries a send error only when it is a connect failure, never a timeout,
 /// request error or body failure. Dropping the returned future or body cancels the attempt.

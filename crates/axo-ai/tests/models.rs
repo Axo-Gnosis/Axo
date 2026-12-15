@@ -124,6 +124,7 @@ async fn load(dir: &Path, config: Value, extended_context: bool) -> Models {
         config: serde_json::from_value(config).unwrap(),
         credentials: Arc::new(FileCredentialStore::new(dir.join("auth.json"))),
         http_client: None,
+        websocket_client: None,
     })
     .await
     .unwrap()
@@ -187,13 +188,26 @@ async fn catalog_rows_map_from_feed_data() {
         "responses": dev_row("responses", "@ai-sdk/openai", json!({})),
         "groq": dev_row("chat-completions", "@ai-sdk/groq", json!({})),
         "image": messages(json!({"type": "image"})),
+    }},
+    "openai": {"env": ["OPENAI_KEY"], "models": {
+        "responses": dev_row("responses", "@ai-sdk/openai", json!({})),
+        "chat": dev_row("chat-completions", "@ai-sdk/openai", json!({})),
+        "off": dev_row("responses", "@ai-sdk/openai", json!({})),
     }}});
     std::fs::write(
         dir.path().join("models.dev.v2.json"),
         serde_json::to_vec(&catalog).unwrap(),
     )
     .unwrap();
-    let models = load(dir.path(), json!({"refreshInterval": 0}), false).await;
+    let models = load(
+        dir.path(),
+        json!({
+            "refreshInterval": 0,
+            "providers": {"openai": {"models": [{"id": "off", "compat": {"websocket": false}}]}}
+        }),
+        false,
+    )
+    .await;
 
     let adaptive = models.find("p/adaptive").unwrap();
     assert_eq!(adaptive.api, ApiKind::AnthropicMessages);
@@ -241,6 +255,12 @@ async fn catalog_rows_map_from_feed_data() {
         models.find("p/responses").unwrap().api,
         ApiKind::OpenAiResponses
     );
+    // Only first-party Responses defaults to WebSocket mode; a model override still wins.
+    let websocket = |id| models.find(id).unwrap().compat.websocket;
+    assert_eq!(websocket("p/responses"), None);
+    assert_eq!(websocket("openai/responses"), Some(true));
+    assert_eq!(websocket("openai/chat"), None);
+    assert_eq!(websocket("openai/off"), Some(false));
     assert!(models.find("p/image").is_none());
 
     let cost = models.find("p/priced").unwrap().cost.unwrap();
@@ -551,6 +571,7 @@ async fn catalog_windows_respect_input_limits_and_lowest_price_threshold() {
             config: ModelsConfig::default(),
             credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
             http_client: None,
+            websocket_client: None,
         })
         .await
         .unwrap();
@@ -597,6 +618,7 @@ async fn subscribe_and_scoped_views_isolate_and_propagate() {
         config: ModelsConfig::default(),
         credentials: credentials.clone(),
         http_client: None,
+        websocket_client: None,
     })
     .await
     .unwrap();
@@ -784,6 +806,7 @@ async fn unknown_vs_free_cost_in_catalog_and_usage() {
         config,
         credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
         http_client: None,
+        websocket_client: None,
     };
     match Models::load(options(patched(json!({"input": 3})))).await {
         Err(Error::Config(message)) => assert!(message.contains("needs both"), "{message}"),

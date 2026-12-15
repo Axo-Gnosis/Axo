@@ -1234,6 +1234,7 @@ async fn http_provider_ignoring_none_cannot_execute_summary_tools() {
     let dir = tempfile::tempdir().unwrap();
     let models = Models::load(ModelsOptions {
         http_client: None,
+        websocket_client: None,
         cache_dir: None, extended_context: false,
         credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
         config: ModelsConfig::parse_jsonc(&json!({"providers":{"test":{

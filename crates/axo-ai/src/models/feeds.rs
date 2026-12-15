@@ -92,6 +92,10 @@ impl Pending {
 impl Models {
     pub async fn load(opts: ModelsOptions) -> Result<Models, Error> {
         let http = opts.http_client.unwrap_or_else(crate::api::http::client);
+        let responses = match opts.websocket_client {
+            Some(websocket) => ResponsesApi::with_websocket_client(http.clone(), websocket),
+            None => ResponsesApi::new(http.clone()),
+        };
         let mut inputs = Inputs {
             config: opts.config,
             extended_context: opts.extended_context,
@@ -154,7 +158,7 @@ impl Models {
             },
             anthropic: Arc::new(AnthropicApi::new(http.clone())),
             completions: Arc::new(CompletionsApi::new(http.clone())),
-            responses: Arc::new(ResponsesApi::new(http.clone())),
+            responses: Arc::new(responses),
             google: Arc::new(GoogleApi::new(http)),
         };
         models.start_timer(interval, age, attempted);

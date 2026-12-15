@@ -1,7 +1,7 @@
-//! Anthropic Messages adapter for API keys and header-owned auth, with optional
-//! tool-name prefixing (`compat.toolNamePrefix`).
+//! Anthropic Messages adapter for API keys and header-owned auth.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use futures::stream::BoxStream;
@@ -33,11 +33,11 @@ use crate::types::{
 
 #[cfg(test)]
 mod tests;
-mod tool_names;
-
-use tool_names::{PLACEHOLDER, ToolNames, wire_name};
 
 const API_VERSION: &str = "2023-06-01";
+/// The deferred tool that anchors native tool changes; never callable. A transcript that
+/// already names a tool this way gets a numbered variant (`placeholder_name`).
+const PLACEHOLDER: &str = "__deferred_placeholder__";
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
@@ -195,7 +195,6 @@ fn request_options(
 
 struct PreparedRequest {
     request: ProviderRequest,
-    tool_names: Option<HashMap<String, String>>,
     provider_thinking_level: Option<String>,
 }
 
@@ -207,14 +206,8 @@ fn prepare_request(
 ) -> Result<PreparedRequest, String> {
     let compat = AnthropicCompat::of(model, opts.base_url(model));
     let options = request_options(model, transcript, &opts.simple, tier);
-    let names = model
-        .compat
-        .tool_name_prefix
-        .as_deref()
-        .map(|prefix| ToolNames::new(transcript, prefix))
-        .transpose()?;
     let resolved = transcript.resolve(compat.mid_convo_system_messages);
-    let mut built = build_params(model, &resolved, &compat, &options, names.as_ref());
+    let mut built = build_params(model, &resolved, &compat, &options);
     if opts.simple.warm {
         warm_body(&mut built.params)?;
     }
@@ -233,7 +226,6 @@ fn prepare_request(
             headers,
             body: built.params,
         },
-        tool_names: names.map(|names| names.active),
         provider_thinking_level: built.provider_thinking_level,
     })
 }
@@ -287,7 +279,6 @@ async fn run(
     }
 
     let mut blocks = BlockMapper {
-        tool_names: prepared.tool_names,
         open_router: is_open_router(&model.provider, opts.base_url(model)),
         ..Default::default()
     };
@@ -346,8 +337,6 @@ fn read_start_usage(usage: &Value, model: &Model, output: &mut AssistantMessage)
 /// Maps Anthropic's block indices onto `output.content` positions while streaming.
 #[derive(Default)]
 struct BlockMapper {
-    /// With a tool-name prefix, only active tools may enter the canonical event stream.
-    tool_names: Option<HashMap<String, String>>,
     /// Whether the response is OpenRouter's, whose usage carries the billed total.
     open_router: bool,
     /// Anthropic `index` of each content block; `None` once the block stopped.
@@ -490,12 +479,7 @@ impl BlockMapper {
             "tool_use" => (
                 AssistantBlock::ToolCall(ToolCall {
                     id: text("id").to_owned(),
-                    name: match &self.tool_names {
-                        Some(names) => names.get(text("name")).cloned().ok_or_else(|| {
-                            "Anthropic returned an unknown or inactive tool".to_owned()
-                        })?,
-                        None => text("name").to_owned(),
-                    },
+                    name: text("name").to_owned(),
                     arguments: block["input"].as_object().cloned().unwrap_or_default(),
                     arguments_error: None,
                     thought_signature: None,
@@ -647,7 +631,6 @@ fn build_params(
     transcript: &Transcript,
     compat: &AnthropicCompat,
     options: &RequestOptions,
-    names: Option<&ToolNames>,
 ) -> BuiltParams {
     let cache_control = options.cache_retention.cache_control();
     let initial = transcript.initial_system_message();
@@ -676,7 +659,6 @@ fn build_params(
         compat,
         effort_messages.then_some(model.provider.as_str()),
         native_tool_changes,
-        names,
     );
     let active_effort = options.effort.clone().unwrap_or_else(|| "high".to_owned());
     let messages = if effort_messages {
@@ -724,10 +706,9 @@ fn build_params(
             initial_tools,
             compat.eager_tool_input_streaming,
             tool_cache_control,
-            names,
         );
         tools.push(json!({
-            "name": PLACEHOLDER,
+            "name": placeholder_name(transcript),
             "description": "Reserved placeholder. Never available. Never call this.",
             "input_schema": { "type": "object", "properties": {}, "required": [] },
             "defer_loading": true,
@@ -740,7 +721,6 @@ fn build_params(
                 &tools,
                 compat.eager_tool_input_streaming,
                 tool_cache_control,
-                names,
             ));
         }
     }
@@ -779,6 +759,38 @@ fn build_params(
         native_tool_changes,
         provider_thinking_level: effort_messages.then_some(active_effort),
     }
+}
+
+/// Keep the anchor stable until a real tool takes its name. Include removed tools and
+/// past calls so a later removal cannot switch the cached prefix back. Even a decimal
+/// usize suffix leaves the name under Anthropic's 64-character limit.
+fn placeholder_name<'a>(transcript: &'a Transcript) -> Cow<'static, str> {
+    let mut taken = HashSet::new();
+    let mut take = |name: &'a str| {
+        if name.starts_with(PLACEHOLDER) {
+            taken.insert(name);
+        }
+    };
+    for message in transcript.messages() {
+        match message {
+            Message::System(system) => {
+                system.tools_added.iter().for_each(|tool| take(&tool.name));
+                system.tools_removed.iter().for_each(|name| take(name));
+            }
+            Message::Assistant(assistant) => {
+                assistant.tool_calls().for_each(|call| take(&call.name));
+            }
+            Message::User(_) | Message::ToolResult(_) => {}
+        }
+    }
+    if !taken.contains(PLACEHOLDER) {
+        return Cow::Borrowed(PLACEHOLDER);
+    }
+    let name = (1usize..)
+        .map(|n| format!("{PLACEHOLDER}{n}"))
+        .find(|name| !taken.contains(name.as_str()))
+        .expect("finitely many names are taken");
+    Cow::Owned(name)
 }
 
 /// pi `getBetaFeatures`: an `anthropic-beta` header in the auth or request headers
@@ -869,17 +881,12 @@ fn request_headers(
 }
 
 /// pi `convertTools` for tools without constrained sampling.
-fn convert_tools(
-    tools: &[ToolSpec],
-    eager: bool,
-    cache_control: Option<&Value>,
-    names: Option<&ToolNames>,
-) -> Vec<Value> {
+fn convert_tools(tools: &[ToolSpec], eager: bool, cache_control: Option<&Value>) -> Vec<Value> {
     tools
         .iter()
         .enumerate()
         .map(|(index, tool)| {
-            let mut definition = json!({ "name": wire_name(names, &tool.name), "description": tool.description });
+            let mut definition = json!({ "name": tool.name, "description": tool.description });
             if eager {
                 definition["eager_input_streaming"] = Value::Bool(true);
             }
@@ -982,7 +989,6 @@ fn convert_messages(
     compat: &AnthropicCompat,
     managed_provider: Option<&str>,
     native_tool_changes: bool,
-    names: Option<&ToolNames>,
 ) -> (Vec<Value>, HashMap<usize, String>) {
     let mut params: Vec<Value> = Vec::with_capacity(messages.len());
     let mut assistant_levels = HashMap::new();
@@ -1010,15 +1016,12 @@ fn convert_messages(
                         }
                         blocks.push(json!({
                             "type": "tool_removal",
-                            "tool": { "type": "tool_reference", "name": wire_name(names, name) },
+                            "tool": { "type": "tool_reference", "name": name },
                         }));
                     }
-                    for definition in convert_tools(
-                        &system.tools_added,
-                        compat.eager_tool_input_streaming,
-                        None,
-                        names,
-                    ) {
+                    for definition in
+                        convert_tools(&system.tools_added, compat.eager_tool_input_streaming, None)
+                    {
                         blocks.push(json!({
                             "type": "tool_addition",
                             "tool": { "type": "tool_definition", "definition": definition },
@@ -1093,7 +1096,7 @@ fn convert_messages(
                         AssistantBlock::ToolCall(call) => blocks.push(json!({
                             "type": "tool_use",
                             "id": call.id,
-                            "name": wire_name(names, &call.name),
+                            "name": call.name,
                             "input": call.arguments,
                         })),
                     }

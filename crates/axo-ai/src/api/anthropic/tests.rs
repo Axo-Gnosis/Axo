@@ -1,40 +1,28 @@
 use super::*;
-use std::collections::HashSet;
-
 use futures::StreamExt;
 
 use crate::api::ToolChoice;
 use crate::api::sse::SseDecoder;
-use crate::model::{Compat, InputKind};
+use crate::model::Compat;
 use crate::types::{SystemMessage, TextBlock};
 
 fn model() -> Model {
-    Model {
-        prompt_cache: None,
-        tool_changes: None,
-        rank: None,
-        label: None,
-        id: "claude-sonnet-4-5".into(),
-        name: "Prefix fixture".into(),
-        api: ApiKind::AnthropicMessages,
-        provider: "lab".into(),
-        base_url: "https://api.anthropic.com".into(),
-        reasoning: false,
-        provider_options: None,
-        thinking_level_map: None,
-        input: vec![InputKind::Text],
-        cost: None,
-        service_tiers: Default::default(),
-        context_window: 200_000,
-        max_tokens: 4096,
-        compat: Compat {
-            supports_mid_convo_system_messages: Some(true),
-            supports_mid_convo_tool_changes: Some(true),
-            supports_eager_tool_input_streaming: Some(false),
-            tool_name_prefix: Some("_".into()),
-            ..Default::default()
-        },
-    }
+    let mut model = crate::testing::fixture_model(
+        "lab",
+        "claude-sonnet-4-5",
+        "Fixture",
+        ApiKind::AnthropicMessages,
+        "https://api.anthropic.com".into(),
+        200_000,
+    );
+    model.cost = None;
+    model.compat = Compat {
+        supports_mid_convo_system_messages: Some(true),
+        supports_mid_convo_tool_changes: Some(true),
+        supports_eager_tool_input_streaming: Some(false),
+        ..Default::default()
+    };
+    model
 }
 
 fn options() -> StreamOptions {
@@ -49,7 +37,7 @@ fn tool(name: &str) -> ToolSpec {
         description: format!("Run {name}"),
         parameters: json!({
             "type": "object",
-            "properties": {"name": {"type": "string", "enum": ["read", "_read"]}},
+            "properties": {"name": {"type": "string", "enum": ["read"]}},
             "required": ["name"]
         }),
         raw_input: None,
@@ -76,7 +64,7 @@ fn prepare(model: &Model, transcript: &Transcript) -> PreparedRequest {
 }
 
 // Exercise the production parser and mapper within the same terminal-event owner as HTTP.
-async fn decode(model: &Model, prepared: PreparedRequest, name: &str) -> Vec<AssistantEvent> {
+async fn decode(model: &Model, name: &str) -> Vec<AssistantEvent> {
     let frames = [
         json!({"type": "message_start", "message": {"id": "msg_fixture", "usage": {}}}),
         json!({"type": "content_block_start", "index": 0, "content_block": {
@@ -105,10 +93,7 @@ async fn decode(model: &Model, prepared: PreparedRequest, name: &str) -> Vec<Ass
         CancellationToken::new(),
         move |mut reply, _| async move {
             reply.start();
-            let mut blocks = BlockMapper {
-                tool_names: prepared.tool_names,
-                ..Default::default()
-            };
+            let mut blocks = BlockMapper::default();
             let mut decoder = SseDecoder::new();
             let result = (|| {
                 for chunk in wire.as_bytes().chunks(7) {
@@ -164,10 +149,9 @@ fn wire_blocks(body: &Value) -> impl Iterator<Item = &Value> {
 }
 
 #[tokio::test]
-async fn tool_name_prefix_round_trips_through_history() {
+async fn tool_names_round_trip_unchanged() {
     let model = model();
     let original = transcript(&["read", "bash"]);
-    let saved = original.clone();
     let prepared = prepare(&model, &original);
     let request = &prepared.request;
     assert_eq!(
@@ -176,15 +160,15 @@ async fn tool_name_prefix_round_trips_through_history() {
     );
     assert_eq!(request.headers["x-api-key"], "synthetic-access");
     let body = &request.body;
-    assert_eq!(body["tools"][0]["name"], "_read");
-    assert_eq!(body["tools"][1]["name"], "_bash");
+    assert_eq!(body["tools"][0]["name"], "read");
+    assert_eq!(body["tools"][1]["name"], "bash");
     assert_eq!(body["tools"][0]["input_schema"], tool("read").parameters);
     assert_eq!(
         body["tools"][1]["cache_control"],
         json!({"type": "ephemeral"})
     );
-    assert_eq!(original, saved, "Wire names must not modify history");
-    let assistant = terminal_call(&decode(&model, prepared, "_read").await, "read");
+    assert_eq!(anchor(body), PLACEHOLDER);
+    let assistant = terminal_call(&decode(&model, "read").await, "read");
     let mut messages = original.clone().into_messages();
     messages.push(Message::Assistant(assistant));
     messages.push(Message::ToolResult(ToolResultMessage {
@@ -198,165 +182,114 @@ async fn tool_name_prefix_round_trips_through_history() {
         timestamp: 0,
         duration_ms: None,
     }));
-    let history = Transcript::new(messages);
+    let history = Transcript::new(messages.clone());
     let next = prepare(&model, &history);
     let blocks: Vec<_> = wire_blocks(&next.request.body).collect();
     assert_eq!(blocks[0]["type"], "tool_use");
-    assert_eq!(blocks[0]["name"], "_read");
+    assert_eq!(blocks[0]["name"], "read");
     assert_eq!(blocks[0]["input"], json!({"name": "read"}));
     assert_eq!(blocks[1]["type"], "tool_result");
     assert_eq!(blocks[1]["tool_use_id"], blocks[0]["id"]);
     assert_eq!(blocks[1]["content"], "file contents");
-    let mut inactive_history = history.into_messages();
-    inactive_history.push(Message::System(SystemMessage {
+
+    // Inline changes name tools as they are.
+    messages.push(Message::System(SystemMessage {
         tools_removed: vec!["read".into()],
+        tools_added: vec![tool("grep")],
         ..Default::default()
     }));
-    let inactive = prepare(&model, &Transcript::new(inactive_history));
+    let changed = prepare(&model, &Transcript::new(messages.clone()));
+    let blocks: Vec<_> = wire_blocks(&changed.request.body).collect();
     assert!(
-        wire_blocks(&inactive.request.body)
-            .any(|block| block["type"] == "tool_use" && block["name"] == "_read")
+        blocks
+            .iter()
+            .any(|block| block["type"] == "tool_removal" && block["tool"]["name"] == "read")
     );
-    assert!(!inactive.tool_names.as_ref().unwrap().contains_key("_read"));
+    assert!(
+        blocks.iter().any(|block| block["type"] == "tool_addition"
+            && block["tool"]["definition"]["name"] == "grep")
+    );
 
-    // Without a prefix, names stay canonical.
-    let mut model = model.clone();
-    model.compat.tool_name_prefix = None;
-    let plain = prepare(&model, &original);
-    assert!(plain.tool_names.is_none());
-    assert_eq!(plain.request.body["tools"][0]["name"], "read");
-    terminal_call(&decode(&model, plain, "read").await, "read");
+    // A reply may name any tool, active or not: the agent loop decides what to run (a
+    // deferred tool called directly still runs) and answers the rest with a "not found"
+    // result the model can recover from. The adapter must never fail the reply over a name.
+    for name in ["read", "unknown", PLACEHOLDER] {
+        let events = decode(&model, name).await;
+        terminal_call(&events, name);
+    }
+
     for choice in [ToolChoice::Auto, ToolChoice::None] {
         let mut opts = options();
         opts.simple.tool_choice = Some(choice);
         let request = prepare_request(&model, &original, &opts, ServiceTier::Standard).unwrap();
         assert_eq!(request.request.body["tool_choice"]["type"], choice.as_str());
     }
-}
 
-#[tokio::test]
-async fn tool_name_prefix_inline_changes_and_inactive_tools() {
-    let model = model();
-    let mut messages = transcript(&["read", "_read", "Read"]).into_messages();
+    // A real tool named like the anchor keeps its name; the anchor takes the first free
+    // suffix, considering declarations, removals and calls across the whole transcript.
+    let first = format!("{PLACEHOLDER}1");
+    let second = format!("{PLACEHOLDER}2");
+    let mut messages = transcript(&["read", PLACEHOLDER]).into_messages();
+    let body = prepare(&model, &Transcript::new(messages.clone()))
+        .request
+        .body;
+    assert_eq!(body["tools"][1]["name"], PLACEHOLDER);
+    assert_eq!(anchor(&body), first);
+    messages.push(Message::Assistant(terminal_call(
+        &decode(&model, &first).await,
+        &first,
+    )));
+    let body = prepare(&model, &Transcript::new(messages.clone()))
+        .request
+        .body;
+    assert_eq!(anchor(&body), second);
     messages.push(Message::System(SystemMessage {
-        tools_removed: vec!["read".into()],
+        tools_removed: vec![second.clone()],
         ..Default::default()
     }));
-    let removed = Transcript::new(messages.clone());
-    let prepared = prepare(&model, &removed);
-    assert_eq!(prepared.request.body["tools"][0]["name"], "_read");
-    assert_eq!(prepared.request.body["tools"][1]["name"], "__read");
-    assert_eq!(prepared.request.body["tools"][2]["name"], "_Read");
-    assert!(
-        wire_blocks(&prepared.request.body)
-            .any(|block| block["type"] == "tool_removal" && block["tool"]["name"] == "_read")
-    );
-    assert!(!prepared.tool_names.as_ref().unwrap().contains_key("_read"));
-    for bad in ["_read", "read", "_unknown", "__deferred_placeholder__"] {
-        let events = decode(&model, prepare(&model, &removed), bad).await;
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, AssistantEvent::ToolCallStart { .. }))
-        );
-        let Some(AssistantEvent::Error { message, .. }) = events.last() else {
-            panic!("Unknown/inactive name {bad} was accepted: {events:?}");
-        };
-        assert_eq!(message.tool_calls().count(), 0);
-    }
-    terminal_call(
-        &decode(&model, prepare(&model, &removed), "__read").await,
-        "_read",
-    );
-    terminal_call(
-        &decode(&model, prepare(&model, &removed), "_Read").await,
-        "Read",
-    );
-
-    let mut replacement = tool("read");
-    replacement.description = "Re-added read".into();
+    let body = prepare(&model, &Transcript::new(messages.clone()))
+        .request
+        .body;
+    assert_eq!(anchor(&body), format!("{PLACEHOLDER}3"));
     messages.push(Message::System(SystemMessage {
-        tools_added: vec![replacement.clone()],
+        tools_added: vec![tool(&format!("{PLACEHOLDER}3"))],
         ..Default::default()
     }));
-    let readded = Transcript::new(messages);
-    let prepared = prepare(&model, &readded);
-    let addition = wire_blocks(&prepared.request.body)
-        .find(|block| block["type"] == "tool_addition")
-        .unwrap();
-    assert_eq!(addition["tool"]["definition"]["name"], "_read");
-    assert_eq!(
-        addition["tool"]["definition"]["description"],
-        replacement.description
-    );
-    assert_eq!(
-        addition["tool"]["definition"]["input_schema"],
-        replacement.parameters
-    );
-    terminal_call(&decode(&model, prepared, "_read").await, "read");
-}
-
-#[tokio::test]
-async fn tool_name_prefix_long_names_and_protocol_placeholder_are_distinct() {
-    let model = model();
-    let long = "a".repeat(64);
-    let boundary = "a".repeat(63);
-    let original = transcript(&[
-        &long,
-        &boundary,
-        "_deferred_placeholder__",
-        "__deferred_placeholder__",
-    ]);
-    let prepared = prepare(&model, &original);
-    let names: Vec<_> = prepared.request.body["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
+    let body = prepare(&model, &Transcript::new(messages)).request.body;
+    assert_eq!(anchor(&body), format!("{PLACEHOLDER}4"));
+    let calls: Vec<_> = wire_blocks(&body)
+        .filter(|block| block["type"] == "tool_use")
         .collect();
-    assert_eq!(
-        names,
-        [
-            "t-_-BU_nrgy23GXDr5th1SCfQ5hR20PQulmXM33xVGaOs",
-            &format!("_{boundary}"),
-            "t-CPQUL1OAWz4zFSH63pXzvUlR3EKq0f-V8TlqwdF9oWg",
-            "___deferred_placeholder__",
-            "__deferred_placeholder__",
-        ]
+    assert_eq!(calls[0]["name"], first);
+    assert!(
+        wire_blocks(&body).any(|block| block["type"] == "tool_addition"
+            && block["tool"]["definition"]["name"] == format!("{PLACEHOLDER}3"))
     );
-    assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
-    for prefix in ["", "a b", "a."] {
-        let mut invalid = model.clone();
-        invalid.compat.tool_name_prefix = Some(prefix.into());
-        assert_eq!(
-            prepare_request(&invalid, &original, &options(), ServiceTier::Standard)
-                .err()
-                .as_deref(),
-            Some("Invalid toolNamePrefix")
-        );
-    }
-    assert!(names.iter().all(|name| name.len() <= 64));
-    assert_eq!(prepared.request.body["tools"][4]["defer_loading"], true);
-    let active = prepared.tool_names.as_ref().unwrap();
-    assert_eq!(active.len(), 4);
-    assert!(!active.contains_key("__deferred_placeholder__"));
-    for (wire, canonical) in names[..4].iter().zip([
-        long.as_str(),
-        boundary.as_str(),
-        "_deferred_placeholder__",
-        "__deferred_placeholder__",
-    ]) {
-        terminal_call(
-            &decode(&model, prepare(&model, &original), wire).await,
-            canonical,
-        );
-    }
+}
+
+/// The deferred anchor's name, after checking it closes the tool list uncached while the
+/// last real tool carries the cache breakpoint.
+fn anchor(body: &Value) -> &str {
+    let tools = body["tools"].as_array().unwrap();
+    let [.., last_real, anchor] = &tools[..] else {
+        panic!("Expected a real tool and the anchor: {tools:?}");
+    };
+    assert_eq!(last_real["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(anchor["defer_loading"], true);
+    assert!(anchor.get("cache_control").is_none());
+    assert!(
+        tools
+            .iter()
+            .rev()
+            .skip(1)
+            .all(|tool| tool.get("defer_loading").is_none())
+    );
+    anchor["name"].as_str().unwrap()
 }
 
 /// A plain model with one system prompt, two tools and a user turn: three breakpoints.
 fn breakpoint_fixture() -> (Model, Transcript) {
     let mut model = model();
-    model.compat.tool_name_prefix = None;
     model.compat.supports_mid_convo_tool_changes = None;
     let mut messages = transcript(&["read", "bash"]).into_messages();
     messages.push(Message::User(crate::types::UserMessage {

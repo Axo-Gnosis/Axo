@@ -65,6 +65,5 @@ async fn listing_keeps_first_party_messages_rows_unpriced_and_capped() {
     assert_eq!(model.provider, axo_anthropic_auth::PROVIDER);
     assert_eq!(model.cost, None);
     assert!(model.service_tiers.is_empty());
-    assert_eq!(model.compat.tool_name_prefix.as_deref(), Some("_"));
     assert_eq!(model.context_window, 200_000);
 }

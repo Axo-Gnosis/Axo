@@ -10,13 +10,11 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 axo-ai.workspace = true
-base64.workspace = true
+axo-oauth = { path = "../axo-oauth" }
 jiff.workspace = true
-rand.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 url.workspace = true
 

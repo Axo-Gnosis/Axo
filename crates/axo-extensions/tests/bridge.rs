@@ -207,6 +207,7 @@ impl Host {
                 config: ModelsConfig::default(),
                 credentials: store.clone(),
                 http_client: None,
+                websocket_client: None,
             })
             .await
             .unwrap(),

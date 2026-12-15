@@ -79,6 +79,11 @@ pub struct ModelsOptions {
     pub credentials: Arc<dyn CredentialStore>,
     /// Client shared by catalog, discovery, and provider requests.
     pub http_client: Option<reqwest::Client>,
+    /// Client for the WebSocket upgrades of `compat.websocket` models. It must be HTTP/1.1
+    /// only (`ClientBuilder::http1_only`): the upgrade is an HTTP/1.1 exchange, and one
+    /// negotiated as HTTP/2 fails, sending the session over HTTP. `None` uses
+    /// `api::http::websocket_client`.
+    pub websocket_client: Option<reqwest::Client>,
 }
 
 /// The model registry. One instance serves the host's lifetime: `reload` rebuilds the loaded
