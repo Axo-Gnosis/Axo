@@ -266,8 +266,7 @@ impl Host {
             "providers": providers.iter().map(|(provider, url, login, rewrite)| json!({
                 "id": provider,
                 "models": [model_json(provider, url)],
-                "requiresKey": *login,
-                "login": login,
+                "auth": if *login { json!([{ "type": "key" }, { "type": "login" }]) } else { json!([]) },
                 "rewrite": rewrite,
             })).collect::<Vec<_>>(),
         });
@@ -409,20 +408,10 @@ pub fn register_native(models: &Models, provider: &str, url: &str) {
     models
         .register(
             "host",
-            axo_ai::Provider {
-                stream: None,
-                id: provider.into(),
-                models: vec![serde_json::from_value(model_json(provider, url)).unwrap()],
-                env: Vec::new(),
-                requires_key: false,
-                oauth_only: false,
-                request_metadata_keys: Vec::new(),
-                login: None,
-                rewrite: None,
-                transport: None,
-                list_models: None,
-                usage: None,
-            },
+            axo_ai::testing::fixture_provider(
+                provider,
+                vec![serde_json::from_value(model_json(provider, url)).unwrap()],
+            ),
         )
         .unwrap();
 }

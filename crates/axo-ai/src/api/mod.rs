@@ -211,7 +211,8 @@ impl StreamOptions {
 
 /// Merge header layers in order (`None` removes), keeping the credential header owned by
 /// auth resolution whenever it selected a nonempty `key`; otherwise the layers can supply
-/// it. The credential value is marked sensitive.
+/// it. The credential value is marked sensitive, as is a layer's `authorization` header
+/// always and a layer's credential header when there is no key.
 pub(crate) fn credential_headers(
     key: Option<&str>,
     layers: impl IntoIterator<Item = (String, Option<String>)>,
@@ -224,9 +225,12 @@ pub(crate) fn credential_headers(
         if key.is_some() && name.eq_ignore_ascii_case(credential_name) {
             continue;
         }
+        let sensitive = name.eq_ignore_ascii_case(credential_name)
+            || name.eq_ignore_ascii_case("authorization");
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
         if let Some(value) = value {
-            let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
+            let mut value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
+            value.set_sensitive(sensitive);
             headers.insert(name, value);
         } else {
             headers.remove(name);

@@ -71,6 +71,9 @@ impl ModelsConfig {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
+    /// Display name; wins over the catalog's.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
     /// Raw config value (`$NAME` or literal), resolved at request time; leading `!` is rejected.

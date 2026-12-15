@@ -1,8 +1,0 @@
-{
-  "id": "pi",
-  "entry": "index.ts",
-  "sdk": "0.0.0",
-  "providers": [
-    { "id": "pi", "models": [], "requiresKey": false, "login": true, "stream": true, "listModels": true }
-  ]
-}

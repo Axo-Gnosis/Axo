@@ -97,7 +97,7 @@ async fn listed_again(host: &Host) {
         "id": LISTING,
         "sdk": "0.0.0",
         "entry": "listing.ts",
-        "providers": [{ "id": LISTING, "requiresKey": false, "listModels": true }],
+        "providers": [{ "id": LISTING, "listModels": true }],
     });
     let package = host.path("root").join(LISTING);
     std::fs::write(package.join("extension.json"), manifest.to_string()).unwrap();

@@ -15,18 +15,25 @@ mod registry;
 mod stream;
 mod usage;
 
+#[cfg(feature = "testing")]
+use std::collections::HashSet;
 use std::path::PathBuf;
+#[cfg(feature = "testing")]
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
+#[cfg(feature = "testing")]
+use crate::api::Streamer;
 use crate::api::anthropic::AnthropicApi;
 use crate::api::completions::CompletionsApi;
 use crate::api::google::GoogleApi;
 use crate::api::openai_responses::ResponsesApi;
 use crate::auth::CredentialStore;
+use crate::auth::provider::KeyAuth;
 
 use self::config::ModelsConfig;
 use self::feeds::Inputs;
@@ -37,16 +44,28 @@ use self::registry::{Scope, State, View};
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
     pub id: String,
-    pub env: Vec<String>,
-    pub requires_key: bool,
-    /// This provider accepts only stored OAuth credentials.
-    pub oauth_only: bool,
-    /// The provider supports `Models::login`.
-    pub login: bool,
+    /// Display name; hosts fall back to `id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How the provider signs in, in the order key, login, external. Empty means it needs
+    /// no sign-in. `Models::status` says which is configured now.
+    pub auth: Vec<AuthMethodInfo>,
     /// The provider reports account usage through `Models::usage`.
     pub usage: bool,
     /// The winning contributor of this id.
     pub origin: ProviderOrigin,
+}
+
+/// One sign-in method of a provider, without its callbacks.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AuthMethodInfo {
+    /// An API key, with the environment variables checked for it.
+    Key(KeyAuth),
+    /// A login whose credential axo stores.
+    Login,
+    /// A credential held outside axo.
+    External,
 }
 
 pub struct ModelsOptions {
@@ -120,4 +139,40 @@ struct Shared {
     usage: Mutex<self::usage::UsageReports>,
     /// Bumped whenever a usage report changes.
     usage_changes: watch::Sender<u64>,
+    /// Test support: answers requests to these providers from a script instead of the network.
+    #[cfg(feature = "testing")]
+    script: RwLock<Option<Script>>,
+}
+
+/// A scripted stream installed by `testing::serve_scripted`.
+#[cfg(feature = "testing")]
+pub(crate) struct Script {
+    pub(crate) streamer: Arc<dyn Streamer>,
+    /// Provider ids listed when the script was installed.
+    pub(crate) providers: HashSet<String>,
+}
+
+#[cfg(feature = "testing")]
+impl Models {
+    /// Installs the scripted stream, replacing any earlier one; see `testing::serve_scripted`.
+    pub(crate) fn set_script(&self, script: Script) {
+        *self
+            .view
+            .shared
+            .script
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(script);
+    }
+
+    /// The scripted stream serving `provider`, if one is installed.
+    fn script_for(&self, provider: &str) -> Option<Arc<dyn Streamer>> {
+        self.view
+            .shared
+            .script
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|script| script.providers.contains(provider))
+            .map(|script| script.streamer.clone())
+    }
 }

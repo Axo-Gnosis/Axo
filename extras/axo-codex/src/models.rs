@@ -13,7 +13,6 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::login::account_id;
 use crate::{BASE_URL, PROVIDER};
 
 const MAX_TOKENS: u64 = 128_000;
@@ -177,7 +176,8 @@ struct RowTier {
 }
 
 /// The ChatGPT backend base and headers for an account request (model list, usage). Later
-/// layers win, as for inference requests.
+/// layers win, as for inference requests; the auth's headers carry the account id, which
+/// `CodexLogin::auth` adds.
 pub(crate) fn account_request(auth: ModelAuth) -> Result<(String, HeaderMap), Error> {
     let base = auth.base_url.as_deref().unwrap_or(BASE_URL);
     let base = base.trim_end_matches('/');
@@ -190,7 +190,6 @@ pub(crate) fn account_request(auth: ModelAuth) -> Result<(String, HeaderMap), Er
     let mut headers = HeaderMap::new();
     for (name, value) in [("originator".to_owned(), "axo".to_owned())]
         .into_iter()
-        .chain(account_id(&token).map(|id| ("chatgpt-account-id".to_owned(), id)))
         .chain(auth.headers)
         .chain([("authorization".to_owned(), format!("Bearer {token}"))])
     {

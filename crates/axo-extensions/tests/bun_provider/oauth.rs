@@ -1,7 +1,7 @@
 //! TS-owned OAuth through the public Rust host: cold listing and sessions never start Bun;
 //! a typed device-code login stores a short-lived credential; three concurrent requests
 //! share one locked refresh (one of them canceled while it waits), and the two survivors are
-//! rewritten by TS and parsed by Rust.
+//! rewritten by TS and parsed by Rust; signing out reaches the login's declared `logout`.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -24,7 +24,7 @@ const REFRESH_MARGIN_MS: i64 = 5 * 60_000;
 
 /// What the TS login asked of the host UI, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Asked {
+pub(super) enum Asked {
     OpenUrl(String),
     DeviceCode(DeviceCode),
     Prompt(LoginPrompt),
@@ -44,11 +44,16 @@ enum Answer {
 }
 
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Asked>>, Answer);
+pub(super) struct Recorder(Mutex<Vec<Asked>>, Answer);
 
 impl Recorder {
     fn push(&self, asked: Asked) {
         self.0.lock().unwrap().push(asked);
+    }
+
+    /// Everything asked so far, in order.
+    pub(super) fn asked(&self) -> Vec<Asked> {
+        self.0.lock().unwrap().clone()
     }
 }
 
@@ -110,6 +115,7 @@ pub async fn run(bun: &Path, mode: Supervision) {
 
     prompt_failures(&host).await;
     shared_refresh(&host).await;
+    logout(&host).await;
     host.close().await;
 }
 
@@ -139,9 +145,8 @@ pub async fn login(host: &Host) {
     host.models.login("lab", &ui).await.unwrap();
     let after = now_ms();
 
-    let asked = ui.0.into_inner().unwrap();
     assert_eq!(
-        asked,
+        ui.asked(),
         [
             Asked::DeviceCode(DeviceCode {
                 user_code: "LAB-CODE".into(),
@@ -196,6 +201,17 @@ pub async fn login(host: &Host) {
         }
         other => panic!("login stored {other:?}"),
     }
+}
+
+/// The login declares `"logout": true`, so signing out revokes the stored credential through
+/// the extension before axo removes it.
+async fn logout(host: &Host) {
+    let revoked = host.data_dir(LAB).join("logged-out");
+    assert!(!revoked.exists());
+    host.models.logout("lab").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&revoked).unwrap(), "access-2");
+    let slot = host.models.credential_slot("lab").unwrap();
+    assert_eq!(host.store.get(&slot).await.unwrap(), None);
 }
 
 /// Three concurrent requests over the short-lived credential: the store's lock admits one

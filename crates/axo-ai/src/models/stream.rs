@@ -38,6 +38,15 @@ impl Streamer for Models {
             Err(error) => return setup_failed(model, &error),
         };
         let transcript = transform_messages(transcript, &request.model);
+        // A provider's own stream always wins, then an installed test script, which skips
+        // auth but keeps the event check a provider stream gets.
+        #[cfg(feature = "testing")]
+        if request.stream.is_none()
+            && let Some(script) = self.script_for(&request.model.provider)
+        {
+            let events = script.stream(&request.model, transcript, opts, cancel.clone());
+            return timed(guarded(request.model, events, cancel));
+        }
         // A provider stream serves every model of its provider, whatever wire the row names.
         let route = match (&request.stream, request.model.api) {
             (Some(stream), _) => Route::Provider(stream.clone()),

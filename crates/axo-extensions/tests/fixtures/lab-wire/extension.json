@@ -18,7 +18,6 @@
           "maxTokens": 4096
         }
       ],
-      "requiresKey": false,
       "transport": true,
       "listModels": true
     }

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axo_ai::{Error, ModelAuth};
+use axo_ai::{AuthMethod, Error, ModelAuth};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
 
@@ -26,12 +26,11 @@ pub fn provider() -> Result<axo_ai::Provider, Error> {
     let http = login::client()?;
     Ok(axo_ai::Provider {
         id: PROVIDER.to_owned(),
+        name: Some("Claude subscription".into()),
         models: Vec::new(),
-        env: Vec::new(),
-        requires_key: true,
-        oauth_only: true,
-        request_metadata_keys: Vec::new(),
-        login: Some(Arc::new(login::AnthropicAuthLogin::new(http.clone()))),
+        auth: vec![AuthMethod::Login(Arc::new(login::AnthropicAuthLogin {
+            http: http.clone(),
+        }))],
         rewrite: None,
         transport: Some(Arc::new(transport::AnthropicAuthTransport {
             http: http.clone(),
@@ -42,19 +41,15 @@ pub fn provider() -> Result<axo_ai::Provider, Error> {
     })
 }
 
-/// `GET {BASE_URL}{path}` as the signed-in account: the OAuth token as a bearer, with the
-/// OAuth beta.
+/// `GET {BASE_URL}{path}` as the signed-in account: the credential's bearer `authorization`
+/// header, with the OAuth beta.
 async fn account_get(http: &reqwest::Client, auth: &ModelAuth, path: &str) -> Result<Value, Error> {
-    let token = auth
-        .api_key
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| Error::LoginRequired {
-            provider: PROVIDER.to_owned(),
-        })?;
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| Error::Auth("Invalid Anthropic access token".into()))?;
-    bearer.set_sensitive(true);
+    let header = auth
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION.as_str()))
+        .map(|(_, value)| value.as_str());
+    let bearer = bearer(header)?;
     Ok(http
         .get(format!("{BASE_URL}{path}"))
         .header(AUTHORIZATION, bearer)
@@ -67,4 +62,22 @@ async fn account_get(http: &reqwest::Client, auth: &ModelAuth, path: &str) -> Re
         .error_for_status()?
         .json()
         .await?)
+}
+
+/// A request's `authorization` value, which must carry a non-blank bearer token, as a
+/// sensitive header value.
+pub(crate) fn bearer(value: Option<&str>) -> Result<HeaderValue, Error> {
+    let value = value
+        .filter(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .is_some_and(|token| !token.trim().is_empty())
+        })
+        .ok_or_else(|| Error::LoginRequired {
+            provider: PROVIDER.to_owned(),
+        })?;
+    let mut value = HeaderValue::from_str(value)
+        .map_err(|_| Error::Auth("Invalid Claude subscription access token".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
 }

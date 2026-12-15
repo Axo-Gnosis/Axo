@@ -16,7 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-use axo_ai::{Credential, Error, LoginInteraction, LoginPrompt, ProviderLogin, now_ms};
+use axo_ai::{
+    Credential, Error, LoginInteraction, LoginPrompt, ModelAuth, ProviderLogin, login_auth, now_ms,
+};
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -27,18 +29,13 @@ const CALLBACK_PATH: &str = "/auth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 const ORIGINATOR: &str = "axo";
+const ACCOUNT_HEADER: &str = "chatgpt-account-id";
 const PROVIDER_NAME: &str = "OpenAI";
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15); // pi DEFAULT_OAUTH_REFRESH_TIMEOUT_MS
 
 /// OpenAI Codex login and refresh, the [`ProviderLogin`] for `openai-codex`.
 pub(crate) struct CodexLogin {
-    http: reqwest::Client,
-}
-
-impl CodexLogin {
-    pub(crate) fn new(http: reqwest::Client) -> Self {
-        Self { http }
-    }
+    pub(crate) http: reqwest::Client,
 }
 
 #[async_trait]
@@ -132,6 +129,22 @@ impl ProviderLogin for CodexLogin {
         .map_err(|err| Error::Auth(format!("OpenAI Codex token refresh error: {err}")))?;
         credential_from_response(response, "refresh").await
     }
+
+    /// The token as the key, plus the ChatGPT account id from its claims as the
+    /// `chatgpt-account-id` header, replacing any stored spelling of it. A token without the
+    /// claim is an auth error, so axo also rejects such a login or refresh before storing it.
+    fn auth(&self, credential: &Credential) -> Result<ModelAuth, Error> {
+        let mut auth = login_auth(credential)?;
+        let id = auth
+            .api_key
+            .as_deref()
+            .and_then(account_id)
+            .ok_or_else(|| Error::Auth("Failed to extract accountId from token".into()))?;
+        auth.headers
+            .retain(|name, _| !name.eq_ignore_ascii_case(ACCOUNT_HEADER));
+        auth.headers.insert(ACCOUNT_HEADER.to_owned(), id);
+        Ok(auth)
+    }
 }
 
 async fn exchange(http: &reqwest::Client, code: &str, verifier: &str) -> Result<Credential, Error> {
@@ -163,8 +176,8 @@ fn token_request(http: &reqwest::Client, params: &[(&str, &str)]) -> reqwest::Re
         .body(body)
 }
 
-/// Reads a token response into a credential that carries the ChatGPT account id as its
-/// `chatgpt-account-id` header.
+/// Reads a token response into a credential. `CodexLogin::auth` checks that the access token
+/// carries a ChatGPT account id; axo runs it on every login and refresh before storing.
 async fn credential_from_response(
     response: reqwest::Response,
     operation: &str,
@@ -198,14 +211,11 @@ async fn credential_from_response(
     };
     let expires = now_ms() + (expires_in * 1000.0) as i64;
 
-    let account_id = account_id(access)
-        .ok_or_else(|| Error::Auth("Failed to extract accountId from token".into()))?;
-
     Ok(Credential::Oauth {
         access: access.to_owned(),
         refresh: refresh.to_owned(),
         expires,
-        headers: BTreeMap::from([("chatgpt-account-id".to_owned(), account_id)]),
+        headers: BTreeMap::new(),
         base_url: None,
         extra: Map::new(),
     })

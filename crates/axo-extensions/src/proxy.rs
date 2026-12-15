@@ -1,16 +1,16 @@
-//! The provider a winning extension contributes: its static catalog plus login, refresh,
-//! rewrite, transport, stream and model-listing callbacks routed through the owning
-//! placement's live peer.
+//! The provider a winning extension contributes: its static catalog plus sign-in, rewrite,
+//! transport, stream and model-listing callbacks routed through the owning placement's live
+//! peer.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axo_ai::{
-    AssistantEvent, Credential, Error, LoginInteraction, LoginSelect, Model, ModelsRequest,
-    Provider, ProviderLogin, ProviderModels, ProviderRequest, ProviderResponse, ProviderStream,
-    ProviderStreamRequest, ProviderTransport, RequestContext, RequestRewrite, Transcript,
-    error_event,
+    AssistantEvent, Credential, Error, ExternalAuth, ExternalStatus, LoginInteraction, LoginSelect,
+    Model, ModelAuth, ModelsRequest, Provider, ProviderLogin, ProviderModels, ProviderRequest,
+    ProviderResponse, ProviderStream, ProviderStreamRequest, ProviderTransport, RequestContext,
+    RequestRewrite, Transcript, error_event, login_auth,
 };
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -19,12 +19,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::manifest::ProviderDecl;
+use crate::manifest::{ExternalDecl, LoginDecl, ProviderDecl};
 use crate::peer::{BridgeCode, Callbacks, Refusal, decode};
 use crate::placement::Placement;
 use crate::remote::{self, CALL_DEADLINE, Failure};
 use crate::wire_value::{
-    decode_credential, decode_head, decode_request, encode_request, mark_sensitive,
+    decode_auth, decode_credential, decode_head, decode_request, encode_request, mark_sensitive,
 };
 
 /// The provider `desc` declares, owned by extension `ext` in `placement`. Once `retired`
@@ -40,11 +40,10 @@ pub fn bind(
         provider: desc.id.clone(),
         placement,
         retired,
+        login: desc.login().cloned().unwrap_or_default(),
+        external: desc.external().unwrap_or_default(),
     });
-    let mut provider = desc.provider();
-    if desc.login {
-        provider.login = Some(bridge.clone());
-    }
+    let mut provider = desc.provider_with(&bridge);
     if desc.rewrite {
         provider.rewrite = Some(bridge.clone());
     }
@@ -63,14 +62,8 @@ pub fn bind(
 /// A winner that cannot run keeps its declared capabilities in `Models::providers`;
 /// the registry gate rejects before this is reached, and it fails the same way if it is.
 pub(super) fn unready(descriptor: &ProviderDecl, reason: String) -> Provider {
-    let mut provider = descriptor.provider();
-    let unready = Arc::new(Unready {
-        provider: provider.id.clone(),
-        reason,
-    });
-    if descriptor.login {
-        provider.login = Some(unready.clone());
-    }
+    let unready = Arc::new(Unready::new(descriptor, reason));
+    let mut provider = descriptor.provider_with(&unready);
     if descriptor.transport {
         provider.transport = Some(unready.clone());
     }
@@ -83,12 +76,23 @@ pub(super) fn unready(descriptor: &ProviderDecl, reason: String) -> Provider {
     provider
 }
 
-struct Unready {
+/// The sign-in methods of a declared provider that cannot run: every call fails with
+/// `reason`, and an external method reports signed out.
+pub(crate) struct Unready {
     provider: String,
     reason: String,
+    external: ExternalDecl,
 }
 
 impl Unready {
+    pub(crate) fn new(decl: &ProviderDecl, reason: String) -> Self {
+        Self {
+            provider: decl.id.clone(),
+            reason,
+            external: decl.external().unwrap_or_default(),
+        }
+    }
+
     fn error(&self) -> axo_ai::Error {
         axo_ai::Error::ProviderUnavailable {
             provider: self.provider.clone(),
@@ -104,6 +108,25 @@ impl ProviderLogin for Unready {
     }
 
     async fn refresh(&self, _: Credential) -> Result<Credential, axo_ai::Error> {
+        Err(self.error())
+    }
+}
+
+#[async_trait]
+impl ExternalAuth for Unready {
+    async fn status(&self) -> ExternalStatus {
+        self.external.status(false, self.provider.clone())
+    }
+
+    async fn resolve(&self) -> Result<Option<ModelAuth>, Error> {
+        Err(self.error())
+    }
+
+    async fn login(&self, _: &dyn LoginInteraction) -> Result<(), Error> {
+        Err(self.error())
+    }
+
+    async fn logout(&self) -> Result<(), Error> {
         Err(self.error())
     }
 }
@@ -144,6 +167,10 @@ struct Bridge {
     provider: String,
     placement: Arc<Placement>,
     retired: CancellationToken,
+    /// The declared login method; the default when none is declared.
+    login: LoginDecl,
+    /// The declared external method; the default when none is declared.
+    external: ExternalDecl,
 }
 
 impl Bridge {
@@ -211,6 +238,90 @@ impl ProviderLogin for Bridge {
             .call("refresh", args, None, Some(CALL_DEADLINE))
             .await?;
         decode_credential(value, &self.label("refresh")).map_err(Error::Auth)
+    }
+
+    /// `login_auth` plus the declared metadata keys the credential carries as strings.
+    fn auth(&self, credential: &Credential) -> Result<ModelAuth, Error> {
+        let mut auth = login_auth(credential)?;
+        let Credential::Oauth { extra, .. } = credential else {
+            return Ok(auth);
+        };
+        for key in &self.login.request_metadata_keys {
+            let Some(value) = extra.get(key) else {
+                continue;
+            };
+            let text = value.as_str().ok_or_else(|| {
+                Error::Auth(format!(
+                    "Invalid OAuth credential metadata for provider {}: expected a string",
+                    self.provider
+                ))
+            })?;
+            auth.credential_metadata
+                .insert(key.clone(), text.to_owned());
+        }
+        Ok(auth)
+    }
+
+    async fn logout(&self, credential: Credential) -> Result<(), Error> {
+        if !self.login.logout {
+            return Ok(());
+        }
+        let args = json!({ "provider": self.provider, "credential": credential });
+        self.call("logout", args, None, Some(CALL_DEADLINE)).await?;
+        Ok(())
+    }
+}
+
+/// What an extension's `auth.status` reports.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AuthStatus {
+    signed_in: bool,
+    label: String,
+}
+
+#[async_trait]
+impl ExternalAuth for Bridge {
+    async fn status(&self) -> ExternalStatus {
+        let args = json!({ "provider": self.provider });
+        let status = self
+            .call("authStatus", args, None, Some(CALL_DEADLINE))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|value| {
+                serde_json::from_value::<AuthStatus>(value)
+                    .map_err(|_| format!("{}: invalid status", self.label("authStatus")))
+            })
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "external sign-in status failed; reporting signed out");
+                AuthStatus {
+                    signed_in: false,
+                    label: self.ext.clone(),
+                }
+            });
+        self.external.status(status.signed_in, status.label)
+    }
+
+    async fn resolve(&self) -> Result<Option<ModelAuth>, Error> {
+        let args = json!({ "provider": self.provider });
+        let value = self
+            .call("authResolve", args, None, Some(CALL_DEADLINE))
+            .await?;
+        decode_auth(value, &self.label("authResolve")).map_err(Error::Auth)
+    }
+
+    async fn login(&self, interaction: &dyn LoginInteraction) -> Result<(), Error> {
+        let args = json!({ "provider": self.provider });
+        let ui = LoginCallbacks(interaction);
+        self.call("authLogin", args, Some(&ui), None).await?;
+        Ok(())
+    }
+
+    async fn logout(&self) -> Result<(), Error> {
+        let args = json!({ "provider": self.provider });
+        self.call("authLogout", args, None, Some(CALL_DEADLINE))
+            .await?;
+        Ok(())
     }
 }
 

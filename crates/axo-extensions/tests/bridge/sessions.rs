@@ -1053,9 +1053,10 @@ async fn held_dependency_retry_clears_the_previous_failure() {
     let http = Http::start();
     let manifest = json!({
         "id": LAB, "entry": "index.ts",
-        "providers": [{"id": LAB, "requiresKey": false, "rewrite": true, "models": [model_json(LAB, &http.url)]}],
+        "providers": [{"id": LAB, "rewrite": true, "models": [model_json(LAB, &http.url)]}],
         "tools": [{"name": "probe", "description": "Probe", "parameters": {"type": "object"}}],
-    }).to_string();
+    })
+    .to_string();
     let package = host.path("root/lab");
     host.write_package("root", LAB, &manifest);
     let extensions = host.manager();

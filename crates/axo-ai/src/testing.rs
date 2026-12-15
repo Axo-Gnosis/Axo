@@ -1,6 +1,6 @@
 //! A deterministic [`Streamer`] that replays scripted turns, for tests.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
@@ -16,7 +16,7 @@ use crate::api::{ABORTED, ProviderStream, ProviderStreamRequest, SimpleStreamOpt
 use crate::auth::provider::Provider;
 use crate::event::AssistantEvent;
 use crate::model::{ApiKind, Compat, Cost, InputKind, Model};
-use crate::models::Models;
+use crate::models::{Models, Script};
 use crate::transcript::Transcript;
 use crate::types::{
     AssistantBlock, AssistantMessage, ServiceTier, StopReason, ToolCall, Usage, now_ms,
@@ -43,37 +43,20 @@ impl ProviderStream for Scripted {
     }
 }
 
-/// Answers every model `models` lists now from `streamer` instead of the network: each
-/// provider is registered again as a keyless runtime provider (owner `script`) with the
-/// same models and `streamer` as its stream. A registration hides later `Models::reload`
-/// changes to its provider; `Models::unregister` it and call this again to pick them up.
+/// Answers every request to the providers `models` lists now from `streamer` instead of the
+/// network. Providers keep their registration, sign-in methods and model list, so
+/// `Models::reload` and `Models::register` stay visible. A provider with its own stream still
+/// uses it. Call again to cover providers added later.
 pub fn serve_scripted(models: &Models, streamer: std::sync::Arc<dyn Streamer>) {
-    let mut providers: HashMap<String, Vec<Model>> = HashMap::new();
-    for model in models.all().iter() {
-        providers
-            .entry(model.provider.clone())
-            .or_default()
-            .push(Model::clone(model));
-    }
-    for (id, models_) in providers {
-        let provider = Provider {
-            id,
-            models: models_,
-            env: Vec::new(),
-            requires_key: false,
-            oauth_only: false,
-            request_metadata_keys: Vec::new(),
-            login: None,
-            rewrite: None,
-            transport: None,
-            stream: Some(scripted_stream(streamer.clone())),
-            list_models: None,
-            usage: None,
-        };
-        models
-            .register("script", provider)
-            .expect("listed models are valid");
-    }
+    let providers: HashSet<String> = models
+        .all()
+        .iter()
+        .map(|model| model.provider.clone())
+        .collect();
+    models.set_script(Script {
+        streamer,
+        providers,
+    });
 }
 
 /// A keyless model with stable limits for deterministic scripted sessions.
@@ -116,6 +99,22 @@ pub fn fixture_model(
         context_window,
         max_tokens: 4096,
         compat: Compat::default(),
+    }
+}
+
+/// A provider with only an id and models: no name, no sign-in and no callbacks. Set more
+/// fields with struct update (`Provider { auth, ..fixture_provider(id, models) }`).
+pub fn fixture_provider(id: &str, models: Vec<Model>) -> Provider {
+    Provider {
+        id: id.into(),
+        name: None,
+        models,
+        auth: Vec::new(),
+        rewrite: None,
+        transport: None,
+        stream: None,
+        list_models: None,
+        usage: None,
     }
 }
 

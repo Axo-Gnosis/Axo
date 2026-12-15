@@ -23,6 +23,8 @@ pub(crate) type Catalog = IndexMap<String, DevProvider>;
 #[derive(Debug, Deserialize)]
 pub(crate) struct DevProvider {
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub env: Vec<String>,
     #[serde(default)]
     pub models: IndexMap<String, Value>,

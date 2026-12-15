@@ -7,10 +7,8 @@ use axo_ai::{
     Error, Model, ProviderRequest, ProviderResponse, ProviderTransport, RequestContext, now_ms,
 };
 use futures::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderMap, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-
-use crate::login::account_id;
 
 /// pi `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`.
 const SESSION_ID_MAX_CHARS: usize = 64;
@@ -73,8 +71,7 @@ fn codex_url(url: &str) -> String {
     }
 }
 
-/// Codex protocol headers. The account id derived from a ChatGPT token is only a default: a
-/// credential's `chatgpt-account-id` header wins, and other tokens send none.
+/// Codex protocol headers. The `chatgpt-account-id` header comes from `CodexLogin::auth`.
 fn codex_headers(headers: &mut HeaderMap, context: &RequestContext) -> Result<(), Error> {
     let value = |value: &str| {
         HeaderValue::from_str(value)
@@ -83,15 +80,6 @@ fn codex_headers(headers: &mut HeaderMap, context: &RequestContext) -> Result<()
     headers.insert("openai-beta", value("responses=experimental")?);
     if !headers.contains_key("originator") {
         headers.insert("originator", value("axo")?);
-    }
-    if !headers.contains_key("chatgpt-account-id")
-        && let Some(id) = headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .and_then(account_id)
-    {
-        headers.insert("chatgpt-account-id", value(&id)?);
     }
     if let Some(session_id) = context.session_id.as_deref().filter(|id| !id.is_empty()) {
         let session_id: String = session_id.chars().take(SESSION_ID_MAX_CHARS).collect();

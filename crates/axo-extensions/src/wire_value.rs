@@ -2,11 +2,15 @@
 //! before Rust accepts it. Errors name the owner and method (the caller's `label`) and the
 //! failing check, never an author-supplied name or value: credentials and requests carry secrets.
 
-use axo_ai::{Credential, ProviderRequest};
+use axo_ai::{Credential, ModelAuth, ProviderRequest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
+
+/// `Credential::Oauth`'s typed fields as they appear on the wire.
+pub(crate) const OAUTH_FIELDS: [&str; 6] =
+    ["type", "access", "refresh", "expires", "headers", "baseUrl"];
 
 /// Credential fields axo reads; an extra field spelled like one of them (any case, `_` or
 /// `-`) would be ambiguous.
@@ -168,10 +172,8 @@ pub(crate) fn decode_credential(value: Value, label: &str) -> Result<Credential,
                 check_credential_headers(headers).map_err(bad)?;
             }
             if fields.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "type" | "access" | "refresh" | "expires" | "headers" | "baseUrl"
-                ) && CREDENTIAL_FIELDS.contains(&normalize(key).as_str())
+                !OAUTH_FIELDS.contains(&key.as_str())
+                    && CREDENTIAL_FIELDS.contains(&normalize(key).as_str())
             }) {
                 return Err(bad("field collides with a reserved field"));
             }
@@ -179,6 +181,34 @@ pub(crate) fn decode_credential(value: Value, label: &str) -> Result<Credential,
         _ => return Err(bad("type")),
     }
     serde_json::from_value(value).map_err(|_| bad("shape"))
+}
+
+/// An external sign-in's request auth: `null` when signed out, else
+/// `{apiKey?, headers?, baseUrl?, credentialMetadata?}` with valid headers and an HTTP base URL.
+pub(crate) fn decode_auth(value: Value, label: &str) -> Result<Option<ModelAuth>, String> {
+    let bad = |what: &str| format!("{label}: invalid auth ({what})");
+    let fields = match &value {
+        Value::Null => return Ok(None),
+        Value::Object(fields) => fields,
+        _ => return Err(bad("not an object")),
+    };
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "apiKey" | "headers" | "baseUrl" | "credentialMetadata"
+        )
+    }) {
+        return Err(bad("unknown field"));
+    }
+    if let Some(headers) = fields.get("headers") {
+        check_credential_headers(headers).map_err(bad)?;
+    }
+    if let Some(Value::String(url)) = fields.get("baseUrl") {
+        check_url(url).map_err(|what| bad(&format!("baseUrl {what}")))?;
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|_| bad("shape"))
 }
 
 /// The credential `headers` object: valid, case-insensitively distinct header names with

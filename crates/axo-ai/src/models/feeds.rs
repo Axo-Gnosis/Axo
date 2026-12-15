@@ -147,6 +147,8 @@ impl Models {
                     timer: Mutex::new(None),
                     usage: Mutex::new(Default::default()),
                     usage_changes: watch::Sender::new(0),
+                    #[cfg(feature = "testing")]
+                    script: RwLock::new(None),
                 }),
                 scope: None,
             },
@@ -230,20 +232,6 @@ impl Models {
         if let Some(previous) = std::mem::replace(&mut *timer, task) {
             previous.abort();
         }
-    }
-
-    /// Removes the stored credential for `provider`'s current origin and drops its runtime
-    /// model list, so the provider shows its static models until it is listed again without
-    /// a credential. Unknown providers fail with `Error::Config`; a missing stored credential
-    /// succeeds. Environment and `models.jsonc` keys are untouched.
-    pub async fn logout(&self, provider: &str) -> Result<(), Error> {
-        let info = self.provider(provider, false)?;
-        self.view.shared.credentials.remove(&info.slot).await?;
-        // A listed set belongs to the credential's principal; re-list without it.
-        self.view.shared.forget_listed(&info.slot).await;
-        self.view.shared.forget_usage(&info.slot);
-        self.view.spawn_listing(provider, false);
-        Ok(())
     }
 
     /// Lists `provider`'s models again in the background, replacing its runtime list when the

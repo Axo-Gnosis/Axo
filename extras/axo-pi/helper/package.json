@@ -1,5 +1,5 @@
 {
-  "name": "axo-pi-extension",
+  "name": "axo-pi-helper",
   "private": true,
   "type": "module",
   "dependencies": {

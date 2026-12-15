@@ -516,7 +516,10 @@ impl Shared {
             .iter()
             .map(|d| {
                 json!({
-                    "id": d.id, "login": d.login, "rewrite": d.rewrite,
+                    "id": d.id,
+                    "login": d.login().map(|login| json!({ "logout": login.logout })),
+                    "external": d.external(),
+                    "rewrite": d.rewrite,
                     "transport": d.transport, "stream": d.stream,
                     "listModels": d.list_models,
                 })

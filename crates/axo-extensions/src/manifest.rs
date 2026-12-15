@@ -15,11 +15,15 @@ use axo::context::skills::load_skills;
 use axo::{Definitions, Exposure};
 use axo::{ExtensionListError, valid_extension_id};
 use axo_agent::{ExecutionMode, Replay};
-use axo_ai::{Model, Provider};
+use std::sync::Arc;
+
+use axo_ai::{AuthMethod, ExternalAuth, ExternalStatus, KeyAuth, Model, Provider, ProviderLogin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
+use crate::proxy::Unready;
+use crate::wire_value::OAUTH_FIELDS;
 use crate::{ExtensionOptions, ExtensionProblem, ProblemKind, SDK_VERSION, problem, store};
 
 pub const MANIFEST: &str = "extension.json";
@@ -43,18 +47,14 @@ pub struct Member {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderDecl {
     pub id: String,
+    /// Display name; hosts fall back to `id`.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub models: Vec<Model>,
+    /// How the provider signs in; empty means it needs no sign-in.
     #[serde(default)]
-    pub env: Vec<String>,
-    #[serde(default = "yes")]
-    pub requires_key: bool,
-    #[serde(default)]
-    pub oauth_only: bool,
-    #[serde(default)]
-    pub request_metadata_keys: Vec<String>,
-    #[serde(default)]
-    pub login: bool,
+    pub auth: Vec<AuthDecl>,
     #[serde(default)]
     pub rewrite: bool,
     #[serde(default)]
@@ -67,27 +67,94 @@ pub struct ProviderDecl {
     pub list_models: bool,
 }
 
-fn yes() -> bool {
-    true
+/// One sign-in method a provider declares (`"auth": [{ "type": "key" }, ...]`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AuthDecl {
+    Key(KeyAuth),
+    Login(LoginDecl),
+    External(ExternalDecl),
+}
+
+/// A login whose credential axo stores and the extension refreshes.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoginDecl {
+    /// Non-secret string fields of the stored credential passed to the provider's hooks as
+    /// credential metadata.
+    #[serde(default)]
+    pub request_metadata_keys: Vec<String>,
+    /// The extension revokes the credential on sign-out.
+    #[serde(default)]
+    pub logout: bool,
+}
+
+/// A credential the extension holds itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalDecl {
+    /// The extension signs in through the host UI.
+    #[serde(default)]
+    pub login: bool,
+    /// The extension signs out through the host.
+    #[serde(default)]
+    pub logout: bool,
+}
+
+impl ExternalDecl {
+    /// The status a provider with this declaration reports.
+    pub(crate) fn status(self, signed_in: bool, label: String) -> ExternalStatus {
+        ExternalStatus {
+            signed_in,
+            label,
+            can_login: self.login,
+            can_logout: self.logout,
+        }
+    }
 }
 
 impl ProviderDecl {
-    /// The catalog metadata alone, without callbacks.
-    pub fn provider(&self) -> Provider {
+    /// The catalog metadata with `Login` and `External` methods answered by `methods`.
+    pub(crate) fn provider_with<T>(&self, methods: &Arc<T>) -> Provider
+    where
+        T: ProviderLogin + ExternalAuth + 'static,
+    {
+        let auth = self
+            .auth
+            .iter()
+            .map(|decl| match decl {
+                AuthDecl::Key(key) => AuthMethod::Key(key.clone()),
+                AuthDecl::Login(_) => AuthMethod::Login(methods.clone()),
+                AuthDecl::External(_) => AuthMethod::External(methods.clone()),
+            })
+            .collect();
         Provider {
-            stream: None,
             id: self.id.clone(),
+            name: self.name.clone(),
             models: self.models.clone(),
-            env: self.env.clone(),
-            requires_key: self.requires_key,
-            oauth_only: self.oauth_only,
-            request_metadata_keys: self.request_metadata_keys.clone(),
-            login: None,
+            auth,
             rewrite: None,
             transport: None,
+            stream: None,
             list_models: None,
             usage: None,
         }
+    }
+
+    /// The declared login method.
+    pub fn login(&self) -> Option<&LoginDecl> {
+        self.auth.iter().find_map(|decl| match decl {
+            AuthDecl::Login(login) => Some(login),
+            _ => None,
+        })
+    }
+
+    /// The declared external method.
+    pub fn external(&self) -> Option<ExternalDecl> {
+        self.auth.iter().find_map(|decl| match decl {
+            AuthDecl::External(external) => Some(*external),
+            _ => None,
+        })
     }
 }
 
@@ -370,7 +437,8 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
         &manifest.providers,
         |decl| decl.id.as_str(),
         |decl| {
-            decl.provider()
+            let methods = Arc::new(Unready::new(decl, "not activated".to_owned()));
+            decl.provider_with(&methods)
                 .validate()
                 .map_err(|error| error.to_string())?;
             if decl.stream && (decl.rewrite || decl.transport) {
@@ -390,9 +458,13 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
                     decl.id, model.id
                 ));
             }
-            if decl.oauth_only && !decl.login {
+            if let Some(key) = decl.login().and_then(|login| {
+                login.request_metadata_keys.iter().find(|key| {
+                    key.is_empty() || OAUTH_FIELDS.contains(&key.as_str())
+                })
+            }) {
                 return Err(format!(
-                    "OAuth-only provider {:?} must declare login",
+                    "provider {}: request metadata key {key:?} is empty or a reserved credential field",
                     decl.id
                 ));
             }
@@ -794,64 +866,103 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_credential_policy() {
+        use axo_ai::AuthMethod;
+
         let temp = tempfile::tempdir().unwrap();
-        for (provider, admitted) in [
-            (json!({ "id": "ordinary" }), true),
+        let with_auth = |auth: Value| json!({ "id": "lab", "auth": auth });
+        // `Ok(kinds)`: admitted with these method kinds; `Err(text)`: rejected naming `text`.
+        let mut cases: Vec<(Value, Result<&str, &str>)> = vec![
+            (json!({ "id": "ordinary" }), Ok("")),
             (
-                json!({ "id": "oauth", "oauthOnly": true, "login": true }),
-                true,
+                with_auth(json!([{ "type": "key", "env": ["LAB_KEY"] }, { "type": "login" }])),
+                Ok("key login"),
             ),
-            (json!({ "id": "missing-login", "oauthOnly": true }), false),
-            (json!({ "id": "streams", "stream": true }), true),
+            (with_auth(json!([{ "type": "login" }])), Ok("login")),
             (
-                json!({ "id": "both", "stream": true, "transport": true }),
-                false,
+                with_auth(json!([{ "type": "external", "login": true, "logout": true }])),
+                Ok("external"),
             ),
             (
-                json!({ "id": "encoded", "models": [{
-                    "id": "m", "name": "m", "api": "provider-encoded", "provider": "encoded",
+                with_auth(json!([
+                    { "type": "login", "requestMetadataKeys": ["projectId"], "logout": true }
+                ])),
+                Ok("login"),
+            ),
+            (
+                with_auth(json!([{ "type": "key" }, { "type": "key" }])),
+                Err("more than one key sign-in method"),
+            ),
+            (
+                with_auth(json!([{ "type": "login" }, { "type": "external" }])),
+                Err("a login and an external sign-in cannot be combined"),
+            ),
+            (
+                with_auth(json!([{ "type": "key", "env": [" "] }])),
+                Err("empty environment variable name"),
+            ),
+            (
+                with_auth(json!([{ "type": "login", "refresh": true }])),
+                Err("unknown field"),
+            ),
+            (
+                with_auth(json!([{ "type": "password" }])),
+                Err("unknown variant"),
+            ),
+            (
+                json!({ "id": "lab", "oauthOnly": true, "login": true }),
+                Err("unknown field"),
+            ),
+            (json!({ "id": "lab", "stream": true }), Ok("")),
+            (
+                json!({ "id": "lab", "stream": true, "transport": true }),
+                Err(r#"provider "lab": a stream replaces rewrite and transport"#),
+            ),
+            (
+                json!({ "id": "lab", "models": [{
+                    "id": "m", "name": "m", "api": "provider-encoded", "provider": "lab",
                     "baseUrl": "", "reasoning": false, "input": ["text"],
                     "contextWindow": 1000, "maxTokens": 100,
                 }] }),
-                false,
+                Err("provider-encoded but the provider declares no stream"),
             ),
-            (
-                json!({
-                    "id": "keyless", "oauthOnly": true, "login": true, "requiresKey": false
-                }),
-                false,
-            ),
-            (
-                json!({
-                    "id": "environment", "oauthOnly": true, "login": true, "env": ["API_KEY"]
-                }),
-                false,
-            ),
-            (
-                json!({ "id": "metadata", "requestMetadataKeys": ["projectId"] }),
-                true,
-            ),
-            (
-                json!({ "id": "reserved", "requestMetadataKeys": ["headers"] }),
-                false,
-            ),
-        ] {
+        ];
+        // Metadata keys may not be empty or name a field the credential already types.
+        for key in OAUTH_FIELDS.into_iter().chain([""]) {
+            cases.push((
+                with_auth(json!([{ "type": "login", "requestMetadataKeys": ["projectId", key] }])),
+                Err("is empty or a reserved credential field"),
+            ));
+        }
+        for (provider, expected) in cases {
             let dir = package(
                 temp.path(),
                 "lab",
                 &json!({ "id": "lab", "entry": "index.ts", "providers": [provider.clone()] }),
                 Some("index.ts"),
             );
-            let result = load("lab", &dir).await;
-            assert_eq!(result.is_ok(), admitted, "{provider}: {result:?}");
-            if let Ok(found) = result {
-                let declaration = &found.metadata.providers[0];
-                let expected = provider["oauthOnly"].as_bool().unwrap_or(false);
-                assert_eq!(declaration.oauth_only, expected);
-                let metadata = declaration.provider();
-                assert_eq!(metadata.oauth_only, expected);
-                // Admission checks declarations without requiring a bound runner callback.
-                assert!(metadata.login.is_none());
+            match (load("lab", &dir).await, expected) {
+                (Ok(found), Ok(kinds)) => {
+                    let decl = &found.metadata.providers[0];
+                    let metadata = decl.provider_with(&Arc::new(Unready::new(decl, String::new())));
+                    let found: Vec<&str> = metadata
+                        .auth
+                        .iter()
+                        .map(|method| match method {
+                            AuthMethod::Key(_) => "key",
+                            AuthMethod::Login(_) => "login",
+                            AuthMethod::External(_) => "external",
+                        })
+                        .collect();
+                    assert_eq!(found.join(" "), kinds, "{provider}");
+                }
+                (Err(error), Err(text)) => {
+                    assert!(
+                        error.message.contains(text),
+                        "{provider}: {}",
+                        error.message
+                    )
+                }
+                (result, _) => panic!("{provider}: {result:?}"),
             }
         }
     }
@@ -921,7 +1032,10 @@ mod tests {
         }
         let roots = [first.clone(), second.clone()];
         let declare = |id: &str, entry: &str, providers: Value| json!({ "id": id, "entry": entry, "providers": providers });
-        let lab = json!([{ "id": "lab", "models": [model("lab", "m1")], "login": true, "rewrite": true }]);
+        let lab = json!([{
+            "id": "lab", "name": "Lab", "models": [model("lab", "m1")],
+            "auth": [{ "type": "login" }], "rewrite": true,
+        }]);
 
         // Defaults, first root wins, a duplicate later root is diagnosed, not imported.
         let dir = package(
@@ -956,30 +1070,22 @@ mod tests {
             panic!("one provider")
         };
         assert_eq!(
-            (
-                descriptor.login,
-                descriptor.rewrite,
-                descriptor.requires_key
-            ),
-            (true, true, true)
+            (descriptor.login(), descriptor.rewrite),
+            (Some(&LoginDecl::default()), true)
         );
-        assert!(descriptor.env.is_empty());
-        let provider = descriptor.provider();
-        assert!(provider.login.is_none() && provider.rewrite.is_none());
-        assert_eq!(provider.models.len(), 1);
+        assert_eq!(descriptor.name.as_deref(), Some("Lab"));
+        assert!(matches!(descriptor.auth.as_slice(), [AuthDecl::Login(_)]));
+        assert_eq!(descriptor.models.len(), 1);
 
         let defaults = declare("plain", "index.ts", json!([{ "id": "plain" }]));
         package(&second, "plain", &defaults, Some("index.ts"));
         let metadata = discover("plain", &roots).await.unwrap().metadata;
         assert_eq!(metadata.session, SessionDecl::default());
         assert!(metadata.diagnostics.is_empty());
+        let plain = &metadata.providers[0];
         assert_eq!(
-            (
-                metadata.providers[0].login,
-                metadata.providers[0].rewrite,
-                metadata.providers[0].requires_key
-            ),
-            (false, false, true)
+            (plain.auth.is_empty(), plain.name.as_deref(), plain.rewrite),
+            (true, None, false)
         );
 
         // Not admitted: absent, malformed, mismatched, duplicate or invalid providers.

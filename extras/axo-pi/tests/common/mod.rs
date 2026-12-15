@@ -1,42 +1,47 @@
-//! A real axo host for the extension: `Models`, an `Axo` and an `Extensions` manager over one
-//! private directory, built from public APIs only. Shared by the acceptance test and the live
-//! smoke example.
+//! A real axo host for pi: `Models` with its own credential file, a process supervisor, and
+//! `Pi::start` over one private directory, built from public APIs only. Shared by the
+//! acceptance test and the live smoke example, which each use part of it.
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axo::{Axo, EnabledExtension, EnvMap, JsonlStore};
+use axo::{EnvMap, ProcessSupervisor, Supervision};
 use axo_ai::{
-    AssistantEvent, FileCredentialStore, Model, Models, ModelsConfig, ModelsOptions,
+    AssistantEvent, FileCredentialStore, Model, Models, ModelsConfig, ModelsOptions, ProviderInfo,
     SimpleStreamOptions, Streamer, Transcript,
 };
-use axo_extensions::{ExtensionOptions, ExtensionPhase, Extensions};
+use axo_pi::{Credentials, HelperState, Options, Pi};
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-/// Covers a first `bun install` of pi over a slow connection.
-const WAIT_LIMIT: Duration = Duration::from_secs(600);
+/// Covers a helper start and, in the smoke run, pi's catalog fetches.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Host {
     pub models: Arc<Models>,
-    pub extensions: Arc<Extensions>,
+    pub supervisor: Arc<ProcessSupervisor>,
+    pub pi: Pi,
+    /// What `pi` was started with.
+    pub options: Options,
     temp: tempfile::TempDir,
 }
 
 impl Host {
-    /// A host whose runners get exactly `env`. `env` receives the host's directory first, so
-    /// it can point `HOME` into it.
-    pub async fn start(bun: &Path, env: impl FnOnce(&Path) -> EnvMap) -> Self {
-        // Under /tmp: the runner's socket path must stay below the Unix path limit.
+    /// A host whose pi runs with `bun` over `<temp>/pi`, with shared credentials, no ambient
+    /// keys and the offline environment of `offline_env`. `configure(temp, options)` may change
+    /// the options, environment included, before the start.
+    pub async fn start(bun: &Path, configure: impl FnOnce(&Path, &mut Options)) -> Self {
+        // Under /tmp: the helper's socket path must stay below the Unix path limit.
         let temp = tempfile::Builder::new()
             .prefix("axopi")
             .tempdir_in("/tmp")
             .unwrap();
-        for sub in ["root", "data", "runtime", "sessions", "home", "tmp"] {
+        for sub in ["home", "tmp"] {
             std::fs::create_dir(temp.path().join(sub)).unwrap();
         }
-        // axo's own credential file, where this provider's marker lands.
+        // axo's own credential file: pi's sign-ins must never land here.
         let credentials = Arc::new(FileCredentialStore::new(temp.path().join("auth.json")));
         let models = Arc::new(
             Models::load(ModelsOptions {
@@ -49,26 +54,21 @@ impl Host {
             .await
             .unwrap(),
         );
-        let store = Arc::new(JsonlStore::new(temp.path().join("sessions")));
-        let axo = Arc::new(Axo::builder(models.clone(), store).build());
-        let extensions = Arc::new(
-            Extensions::new(
-                axo,
-                ExtensionOptions {
-                    bun: Some(bun.to_owned()),
-                    roots: vec![temp.path().join("root")],
-                    data_root: temp.path().join("data"),
-                    runtime_dir: temp.path().join("runtime"),
-                    env: Arc::new(env(temp.path())),
-                    store: None,
-                    auto_install: true,
-                },
-            )
-            .unwrap(),
-        );
+        let supervisor = ProcessSupervisor::new(Supervision::ProcessGroup);
+        let mut options = Options {
+            bun: bun.to_owned(),
+            dir: temp.path().join("pi"),
+            env: offline_env(temp.path()),
+            credentials: Credentials::Shared,
+            ambient: false,
+        };
+        configure(temp.path(), &mut options);
+        let pi = Pi::start(&models, supervisor.clone(), options.clone()).unwrap();
         Self {
             models,
-            extensions,
+            supervisor,
+            pi,
+            options,
             temp,
         }
     }
@@ -77,28 +77,14 @@ impl Host {
         self.temp.path().join(sub)
     }
 
-    /// Writes the package into this host's extension root.
-    pub fn write(&self, options: &axo_pi::Options) -> bool {
-        axo_pi::write_extension(&self.path("root"), options).unwrap()
-    }
-
-    pub async fn enable(&self) {
-        let enabled = EnabledExtension {
-            id: axo_pi::EXTENSION_ID.into(),
-            group: None,
-        };
-        self.extensions.configure(&[enabled]).await.unwrap();
-    }
-
-    /// Waits until `check` holds, failing at once when the extension cannot run.
+    /// Waits until `check` holds, failing at once when the helper cannot start.
     pub async fn wait_for(&self, what: &str, mut check: impl FnMut() -> bool) {
         let start = Instant::now();
         while !check() {
-            for status in self.extensions.status() {
+            if let HelperState::Failed(error) = self.pi.status().helper {
                 assert!(
-                    status.phase != ExtensionPhase::Disabled
-                        && status.phase != ExtensionPhase::Unavailable,
-                    "waiting for {what}: {status:?}"
+                    !error.starts_with("cannot start"),
+                    "waiting for {what}: {error}"
                 );
             }
             assert!(start.elapsed() < WAIT_LIMIT, "timed out waiting for {what}");
@@ -106,11 +92,28 @@ impl Host {
         }
     }
 
-    /// Waits until `selector` (`pi/<pi provider>/<pi model>`) is listed, or no longer is.
-    pub async fn wait_model(&self, selector: &str, present: bool) -> Option<Model> {
-        self.wait_for(selector, || self.models.find(selector).is_some() == present)
+    /// Waits until the helper has answered `open`.
+    pub async fn wait_running(&self) {
+        self.wait_for("the pi helper", || {
+            self.pi.status().helper == HelperState::Running
+        })
+        .await;
+    }
+
+    pub fn provider(&self, id: &str) -> Option<ProviderInfo> {
+        self.models.providers().into_iter().find(|p| p.id == id)
+    }
+
+    /// Waits until provider `id` is published.
+    pub async fn wait_provider(&self, id: &str) -> ProviderInfo {
+        self.wait_for(id, || self.provider(id).is_some()).await;
+        self.provider(id).unwrap()
+    }
+
+    /// Waits until provider `id` is gone.
+    pub async fn wait_gone(&self, id: &str) {
+        self.wait_for(&format!("{id} to go"), || self.provider(id).is_none())
             .await;
-        self.models.find(selector)
     }
 
     /// Every event of one request to `model`.
@@ -127,22 +130,19 @@ impl Host {
     }
 
     pub async fn close(self) {
-        self.extensions.shutdown().await;
+        self.pi.shutdown().await;
     }
 }
 
-/// The least a runner needs: a home, a temp directory, the caller's `PATH`, and Bun's
-/// download cache kept outside the host directory so later runs install without the network.
-pub fn base_env(home: &Path, tmp: &Path) -> EnvMap {
+/// The least the helper needs: a home (`<temp>/home`), a temp directory (`<temp>/tmp`) and the
+/// caller's `PATH`, with pi's catalog fetches off (`PI_OFFLINE`); requests still go out.
+fn offline_env(temp: &Path) -> EnvMap {
     let mut env = EnvMap::new();
-    env.insert("HOME".into(), home.into());
-    env.insert("TMPDIR".into(), tmp.into());
+    env.insert("HOME".into(), temp.join("home").into());
+    env.insert("TMPDIR".into(), temp.join("tmp").into());
+    env.insert("PI_OFFLINE".into(), "1".into());
     if let Some(path) = std::env::var_os("PATH") {
         env.insert("PATH".into(), path);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let cache = Path::new(&home).join(".bun/install/cache");
-        env.insert("BUN_INSTALL_CACHE_DIR".into(), cache.into());
     }
     env
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use axo::{Axo, PromptPart, RecoveryPolicy, Session, SessionEvent};
 use axo::{Entry, EntryBase, EntryId, JsonlStore, SeqEntry, SessionStore, SubmissionKind};
 use axo_agent::{AgentEvent, AgentMessage, RunOutcome};
-use axo_ai::testing::{reply_text, reply_tool_calls, scripted_model};
+use axo_ai::testing::{fixture_provider, reply_text, reply_tool_calls, scripted_model};
 use axo_ai::{
     AssistantBlock, AssistantMessage, JsonMap, Message, ScriptedApi, ScriptedTurn, StopReason,
     ToolCall, UserBlock, UserMessage, now_ms,
@@ -1254,23 +1254,12 @@ async fn provider_encoded_session_reopens_and_replays_provider_owned_reasoning()
     // The same rows, now encoded by the provider itself.
     let mut encoded = (*host.models.lookup("test", "m").unwrap()).clone();
     encoded.api = axo_ai::ApiKind::ProviderEncoded;
-    host.models.unregister("test");
     host.models
         .register(
             "script",
             axo_ai::Provider {
-                id: "test".into(),
-                models: vec![encoded],
-                env: Vec::new(),
-                requires_key: false,
-                oauth_only: false,
-                request_metadata_keys: Vec::new(),
-                login: None,
-                rewrite: None,
-                transport: None,
                 stream: Some(axo_ai::testing::scripted_stream(host.api.clone())),
-                list_models: None,
-                usage: None,
+                ..fixture_provider("test", vec![encoded])
             },
         )
         .unwrap();

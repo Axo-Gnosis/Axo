@@ -73,7 +73,7 @@ async fn absent_bun_keeps_claims_names_the_extension_and_spares_natives() {
             host.models
                 .providers()
                 .iter()
-                .any(|p| p.id == "lab" && p.login)
+                .any(|p| p.id == "lab" && p.auth.contains(&axo_ai::AuthMethodInfo::Login))
         );
         assert_eq!(
             extensions.collisions(),

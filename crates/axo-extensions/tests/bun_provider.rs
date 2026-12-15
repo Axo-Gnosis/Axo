@@ -10,6 +10,8 @@
 //! only when `AXO_TEST_BUN` is set; other libtest flags are ignored.
 
 mod common;
+#[path = "bun_provider/external.rs"]
+mod external;
 #[path = "bun_provider/host.rs"]
 mod host;
 #[path = "bun_provider/install.rs"]
@@ -84,6 +86,8 @@ fn main() -> ExitCode {
             println!("bun_provider: sessions ({name}) ... ok");
             install::run(&bun, mode.clone()).await;
             println!("bun_provider: install ({name}) ... ok");
+            external::run(&bun, mode.clone()).await;
+            println!("bun_provider: external ({name}) ... ok");
         }
     });
     drop(runtime);

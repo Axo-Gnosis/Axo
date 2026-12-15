@@ -229,33 +229,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axo-extensions"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "axo",
- "axo-agent",
- "axo-ai",
- "axo-macros",
- "base64 0.23.1",
- "bytes",
- "futures",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "specta",
- "specta-typescript",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "axo-macros"
 version = "0.0.0"
 dependencies = [
@@ -309,12 +282,15 @@ dependencies = [
  "async-trait",
  "axo",
  "axo-ai",
- "axo-extensions",
  "futures",
+ "rand 0.10.4",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3194,15 +3170,6 @@ name = "specta-serde"
 version = "0.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69fbb7f8846160cc2924352f5a3b199281742ea335b6b4328d886a44d398e417"
-dependencies = [
- "specta",
-]
-
-[[package]]
-name = "specta-typescript"
-version = "0.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96519dc9b060d66e50b55ab10fb550bbf56c7576b9c9cca467d580a53cd473d"
 dependencies = [
  "specta",
 ]

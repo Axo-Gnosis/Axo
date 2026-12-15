@@ -16,11 +16,15 @@
 //                                              While the socket is blocked an unsent pong is
 //                                              replaced by the newest one; any pong proves liveness.
 // Rust -> runner methods (arguments supplied by the same-build parent):
-//   activate {entry,dataDir,providers:[{id,login,rewrite,transport,stream,listModels}],
+//   activate {entry,dataDir,providers:[{id,login:null|{logout},external:null|{login,logout},
+//             rewrite,transport,stream,listModels}],
 //             session:{tools:[{name,..}],schemes:[{name,..}],commands:[{name,..}],
 //                      toolPolicy:["before"|"after"],spawnHook,events},
 //             methods:{<object>:[<invokable method>]}} -> null
 //   login {provider} -> Credential; refresh {provider,credential} -> Credential;
+//   logout {provider,credential} -> null
+//   authStatus {provider} -> {signedIn,label}; authResolve {provider} -> null | ModelAuth;
+//   authLogin {provider} -> null; authLogout {provider} -> null
 //   rewrite {provider,model,request} -> ProviderRequest
 //   send {provider,model,request,context} -> null once the body is sent (context: SDK RequestContext)
 //   providerStream {provider,model,messages,options,auth} -> null once the reply is sent
@@ -35,7 +39,7 @@
 //   command {command,session,args} -> null; entry {session,entry} -> null
 //   stream {sub,event} | {sub,lagged} | {sub,closed:true} -> null
 // Runner -> Rust methods with `parent` = a live call of the same `ext`:
-//   under login: openUrl {url,instructions?} -> null; deviceCode {userCode,verificationUrl,
+//   under login and authLogin: openUrl {url,instructions?} -> null; deviceCode {userCode,verificationUrl,
 //   expiresInSeconds?,openBrowserOnConfirm?,copyCodeOnConfirm?} -> null;
 //   prompt {message,placeholder?,secret} -> string;
 //   select {message,options:[{id,label}],default?} -> string; progress {message} -> null.
@@ -73,7 +77,7 @@ import type {
   LoginInteraction,
   Message_Serialize,
   Model,
-  ModelAuth,
+  ModelAuth_Serialize,
   ModelsHandle,
   ProviderHandlers,
   ProviderRequest,
@@ -435,6 +439,11 @@ const handlers: Record<string, Handler> = {
   activate: async (_id, call, args) => activate(call.ext, args as ActivateArgs, call.controller.signal),
   login: providerCall,
   refresh: providerCall,
+  logout: providerCall,
+  authStatus: providerCall,
+  authResolve: providerCall,
+  authLogin: providerCall,
+  authLogout: providerCall,
   rewrite: providerCall,
   send: providerCall,
   providerStream: providerCall,
@@ -563,23 +572,44 @@ async function providerCall(id: string, call: Call, raw: unknown): Promise<unkno
     model: Model;
     request: ProviderRequest;
     context: RequestContext;
-    auth: ModelAuth | null;
+    auth: ModelAuth_Serialize | null;
     messages: Message_Serialize[];
     options: SimpleStreamOptions_Serialize;
   };
   const handlers = extensions.get(ext)?.providers.get(args.provider);
   switch (method) {
     case "login": {
-      if (!handlers?.login) throw new Fail("unsupported");
-      const notices = { pending: new Set<Promise<void>>(), failed: false };
-      const value = await handlers.login(interaction(ext, { id, signal }, notices), signal);
-      while (notices.pending.size) await Promise.allSettled(notices.pending);
-      if (notices.failed) throw new Fail("failed");
-      return credential(value);
+      const login = handlers?.login;
+      if (!login) throw new Fail("unsupported");
+      return credential(await interactive(ext, { id, signal }, (ui) => login(ui, signal)));
     }
     case "refresh": {
       if (!handlers?.refresh) throw new Fail("unsupported");
       return credential(await handlers.refresh(args.credential, signal));
+    }
+    case "logout": {
+      if (!handlers?.logout) throw new Fail("unsupported");
+      await handlers.logout(args.credential, signal);
+      return null;
+    }
+    case "authStatus": {
+      if (!handlers?.auth) throw new Fail("unsupported");
+      return decision(await handlers.auth.status(), { signedIn: "boolean", label: "string" }) ?? invalidReply();
+    }
+    case "authResolve": {
+      if (!handlers?.auth) throw new Fail("unsupported");
+      return modelAuth(await handlers.auth.resolve(signal));
+    }
+    case "authLogin": {
+      const login = handlers?.auth?.login;
+      if (!login) throw new Fail("unsupported");
+      await interactive(ext, { id, signal }, (ui) => login(ui, signal));
+      return null;
+    }
+    case "authLogout": {
+      if (!handlers?.auth?.logout) throw new Fail("unsupported");
+      await handlers.auth.logout(signal);
+      return null;
     }
     case "rewrite": {
       if (!handlers?.rewrite) throw new Fail("unsupported");
@@ -857,8 +887,28 @@ function single<T>(value: unknown, declared: boolean, bind: (handler: unknown) =
 }
 
 type DeclaredProvider = {
-  id: string; login: boolean; rewrite: boolean; transport: boolean; stream: boolean; listModels: boolean;
+  id: string;
+  login: { logout: boolean } | null;
+  external: { login: boolean; logout: boolean } | null;
+  rewrite: boolean;
+  transport: boolean;
+  stream: boolean;
+  listModels: boolean;
 };
+
+/** Binds an `auth` object: `status` and `resolve`, plus `login` / `logout` exactly as declared. */
+function externalAuth(value: unknown, declared: { login: boolean; logout: boolean }): ProviderHandlers["auth"] {
+  if (!isRecord(value)) fail();
+  const wants: Record<string, boolean> = { status: true, resolve: true, ...declared };
+  const bound: Frame = {};
+  for (const key of Object.keys(value)) if (!Object.hasOwn(wants, key)) fail();
+  for (const [key, wanted] of Object.entries(wants)) {
+    const fn = value[key];
+    if (wanted !== (fn !== undefined)) fail();
+    if (wanted) bound[key] = method(fn, value) ?? fail();
+  }
+  return bound as unknown as ProviderHandlers["auth"];
+}
 
 function providers(value: unknown, declared: DeclaredProvider[]): Map<string, ProviderHandlers> {
   const returned: Frame =
@@ -869,12 +919,17 @@ function providers(value: unknown, declared: DeclaredProvider[]): Map<string, Pr
   const out = new Map<string, ProviderHandlers>();
   for (const p of declared) {
     const value = Object.hasOwn(returned, p.id) ? returned[p.id] : undefined;
-    if (value === undefined && !p.login && !p.rewrite && !p.transport && !p.stream && !p.listModels) continue;
+    const external = p.external !== null;
+    if (value === undefined && p.login === null && !external && !p.rewrite && !p.transport && !p.stream && !p.listModels) {
+      continue;
+    }
     if (typeof value !== "object" || value === null) fail();
     const h = value as Record<string, unknown>;
     const wants: Record<string, boolean> = {
-      login: p.login,
-      refresh: p.login,
+      login: p.login !== null,
+      refresh: p.login !== null,
+      logout: p.login?.logout ?? false,
+      auth: external,
       rewrite: p.rewrite,
       send: p.transport,
       stream: p.stream,
@@ -886,10 +941,12 @@ function providers(value: unknown, declared: DeclaredProvider[]): Map<string, Pr
     const bound: ProviderHandlers = {};
     for (const [key, wanted] of Object.entries(wants)) {
       const fn = h[key];
-      if (wanted && typeof fn !== "function") fail();
       if (!wanted && fn !== undefined) fail();
-      if (wanted) (bound as Record<string, unknown>)[key] = (fn as Function).bind(h);
+      if (!wanted || key === "auth") continue;
+      if (typeof fn !== "function") fail();
+      (bound as Record<string, unknown>)[key] = (fn as Function).bind(h);
     }
+    if (p.external) bound.auth = externalAuth(h.auth, p.external);
     out.set(p.id, bound);
   }
   return out;
@@ -990,6 +1047,15 @@ async function openSubscription<E extends StreamEvent>(ext: string, args: Frame,
 }
 
 // ---- Runner -> Rust login callbacks ----
+
+/** Runs a login against the host UI; it settles only after every display call was acknowledged. */
+async function interactive<T>(ext: string, parent: Parent, run: (ui: LoginInteraction) => Promise<T>): Promise<T> {
+  const notices = { pending: new Set<Promise<void>>(), failed: false };
+  const value = await run(interaction(ext, parent, notices));
+  while (notices.pending.size) await Promise.allSettled(notices.pending);
+  if (notices.failed) throw new Fail("failed");
+  return value;
+}
 
 /**
  * The host UI for one login. Display calls (openUrl, deviceCode, progress) are tracked in
@@ -1198,6 +1264,22 @@ function credential(value: unknown): Frame {
     invalidReply();
   }
   return c;
+}
+
+/** An external sign-in's request auth: `null` when signed out; string maps stay string maps. */
+function modelAuth(value: unknown): Frame | null {
+  const auth = decision(value, {
+    apiKey: "string?",
+    headers: "object?",
+    baseUrl: "string?",
+    credentialMetadata: "object?",
+  });
+  if (!auth) return null;
+  for (const [key, v] of Object.entries(auth)) {
+    if (v === null) delete auth[key];
+    else if (isRecord(v) && Object.values(v).some((s) => typeof s !== "string")) invalidReply();
+  }
+  return auth;
 }
 
 function request(value: unknown): ProviderRequest {

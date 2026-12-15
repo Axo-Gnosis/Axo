@@ -447,6 +447,47 @@ export type AttributedChange_Serialize = {
 	outcome?: ChangeOutcome_Serialize,
 };
 
+/**  What the host may offer now. */
+export type AuthActions = {
+	/**  `Models::set_api_key` is accepted. */
+	setKey: boolean,
+	/**  `Models::login` is accepted. */
+	login: boolean,
+	/**  `Models::logout` would remove something: a stored credential or an external sign-in. */
+	logout: boolean,
+};
+
+/**  One sign-in method of a provider, without its callbacks. */
+export type AuthMethodInfo = AuthMethodInfo_Serialize | AuthMethodInfo_Deserialize;
+
+/**  One sign-in method of a provider, without its callbacks. */
+export type AuthMethodInfo_Deserialize = 
+/**  An API key, with the environment variables checked for it. */
+{
+	type: "key",
+} & KeyAuth_Deserialize | 
+/**  A login whose credential axo stores. */
+{ type: "login" } | 
+/**  A credential held outside axo. */
+{ type: "external" };
+
+/**  One sign-in method of a provider, without its callbacks. */
+export type AuthMethodInfo_Serialize = 
+/**  An API key, with the environment variables checked for it. */
+{
+	type: "key",
+} & KeyAuth_Serialize | 
+/**  A login whose credential axo stores. */
+{ type: "login" } | 
+/**  A credential held outside axo. */
+{ type: "external" };
+
+export type AuthState = "signedIn" | 
+/**  A credential is required and none is configured. */
+"signedOut" | 
+/**  The provider runs without a credential and none is configured. */
+"notNeeded";
+
 /**  Raw bytes represented as a base64 string on the wire. */
 export type Base64 = string;
 
@@ -1198,7 +1239,17 @@ export type Cost_Serialize = {
 export type Credential = Credential_Serialize | Credential_Deserialize;
 
 /**  Where a provider's credential comes from, without resolving or validating it. */
-export type CredentialSource = { type: "config" } | { type: "apiKey" } | { type: "oauth" } | { type: "env"; value: string } | { type: "none" };
+export type CredentialSource = 
+/**  The `models.jsonc` key. */
+{ type: "config" } | 
+/**  A stored API key. */
+{ type: "apiKey" } | 
+/**  A stored login. */
+{ type: "oauth" } | 
+/**  This environment variable. */
+{ type: "env"; value: string } | 
+/**  A credential held outside axo, with its `ExternalStatus::label`. */
+{ type: "external"; value: string };
 
 /**
  *  A stored credential (`auth.json` value). An OAuth credential carries everything a request
@@ -2617,6 +2668,25 @@ export type JobStatus = "queued" | "running" |
 /**  Exited with an error, was stopped, or was interrupted when the session closed. */
 "failed";
 
+/**  An API-key sign-in. */
+export type KeyAuth = KeyAuth_Serialize | KeyAuth_Deserialize;
+
+/**  An API-key sign-in. */
+export type KeyAuth_Deserialize = {
+	/**  Environment variables checked in order; the first non-empty one wins. */
+	env?: string[],
+	/**  The provider also runs without a key. */
+	optional?: boolean,
+};
+
+/**  An API-key sign-in. */
+export type KeyAuth_Serialize = {
+	/**  Environment variables checked in order; the first non-empty one wins. */
+	env: string[],
+	/**  The provider also runs without a key. */
+	optional: boolean,
+};
+
 /**  One keyword occurrence a submission would fire; `range` is a byte range into the text. */
 export type KeywordMatch = {
 	name: string,
@@ -3053,37 +3123,34 @@ export type Model = Model_Serialize | Model_Deserialize;
 
 /**
  *  What auth resolution hands to an adapter: the key (if any), extra headers, and a
- *  base URL override. A stored OAuth credential contributes its access token, `headers`,
- *  `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
- *  credential's.
+ *  base URL override. A sign-in method contributes its key, headers, base URL and
+ *  metadata; `models.jsonc` headers and base URL win over the method's.
  */
 export type ModelAuth = ModelAuth_Serialize | ModelAuth_Deserialize;
 
 /**
  *  What auth resolution hands to an adapter: the key (if any), extra headers, and a
- *  base URL override. A stored OAuth credential contributes its access token, `headers`,
- *  `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
- *  credential's.
+ *  base URL override. A sign-in method contributes its key, headers, base URL and
+ *  metadata; `models.jsonc` headers and base URL win over the method's.
  */
 export type ModelAuth_Deserialize = {
 	apiKey?: string | null,
-	headers: { [key in string]: string },
+	headers?: { [key in string]: string },
 	baseUrl?: string | null,
-	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
+	/**  Non-secret strings the sign-in method passes to the provider's hooks. */
 	credentialMetadata?: { [key in string]: string },
 };
 
 /**
  *  What auth resolution hands to an adapter: the key (if any), extra headers, and a
- *  base URL override. A stored OAuth credential contributes its access token, `headers`,
- *  `base_url` and allowlisted metadata; `models.jsonc` headers and base URL win over the
- *  credential's.
+ *  base URL override. A sign-in method contributes its key, headers, base URL and
+ *  metadata; `models.jsonc` headers and base URL win over the method's.
  */
 export type ModelAuth_Serialize = {
 	apiKey?: string,
 	headers: { [key in string]: string },
 	baseUrl?: string,
-	/**  Provider-allowlisted, non-secret strings from the selected OAuth credential's extras. */
+	/**  Non-secret strings the sign-in method passes to the provider's hooks. */
 	credentialMetadata?: { [key in string]: string },
 };
 
@@ -3220,12 +3287,6 @@ export type ModelsCompleteResult_Deserialize = AssistantMessage_Deserialize;
 
 export type ModelsCompleteResult_Serialize = AssistantMessage_Serialize;
 
-export type ModelsCredentialSourceArgs = {
-	provider: string,
-};
-
-export type ModelsCredentialSourceResult = CredentialSource;
-
 export type ModelsEstimateBlocksArgs = {
 	content: UserBlock[],
 };
@@ -3260,11 +3321,25 @@ export type ModelsFindResult_Deserialize = Model_Deserialize | null;
 
 export type ModelsFindResult_Serialize = Model_Serialize | null;
 
-export type ModelsProvidersResult = ProviderInfo[];
+export type ModelsProvidersResult = ModelsProvidersResult_Serialize | ModelsProvidersResult_Deserialize;
+
+export type ModelsProvidersResult_Deserialize = ProviderInfo_Deserialize[];
+
+export type ModelsProvidersResult_Serialize = ProviderInfo_Serialize[];
 
 export type ModelsRelistArgs = {
 	provider: string,
 };
+
+export type ModelsStatusArgs = {
+	provider: string,
+};
+
+export type ModelsStatusResult = ModelsStatusResult_Serialize | ModelsStatusResult_Deserialize;
+
+export type ModelsStatusResult_Deserialize = ProviderStatus_Deserialize;
+
+export type ModelsStatusResult_Serialize = ProviderStatus_Serialize;
 
 /**  Who set a session's name and icon. */
 export type NameSource = 
@@ -3653,14 +3728,34 @@ export type ProviderFailure_Serialize = {
 };
 
 /**  Public provider metadata without credential values. */
-export type ProviderInfo = {
+export type ProviderInfo = ProviderInfo_Serialize | ProviderInfo_Deserialize;
+
+/**  Public provider metadata without credential values. */
+export type ProviderInfo_Deserialize = {
 	id: string,
-	env: string[],
-	requiresKey: boolean,
-	/**  This provider accepts only stored OAuth credentials. */
-	oauthOnly: boolean,
-	/**  The provider supports `Models::login`. */
-	login: boolean,
+	/**  Display name; hosts fall back to `id`. */
+	name?: string | null,
+	/**
+	 *  How the provider signs in, in the order key, login, external. Empty means it needs
+	 *  no sign-in. `Models::status` says which is configured now.
+	 */
+	auth: AuthMethodInfo_Deserialize[],
+	/**  The provider reports account usage through `Models::usage`. */
+	usage: boolean,
+	/**  The winning contributor of this id. */
+	origin: ProviderOrigin,
+};
+
+/**  Public provider metadata without credential values. */
+export type ProviderInfo_Serialize = {
+	id: string,
+	/**  Display name; hosts fall back to `id`. */
+	name?: string,
+	/**
+	 *  How the provider signs in, in the order key, login, external. Empty means it needs
+	 *  no sign-in. `Models::status` says which is configured now.
+	 */
+	auth: AuthMethodInfo_Serialize[],
 	/**  The provider reports account usage through `Models::usage`. */
 	usage: boolean,
 	/**  The winning contributor of this id. */
@@ -3675,6 +3770,34 @@ export type ProviderOrigin =
 "registered" | 
 /**  The loaded catalog (models.dev and `models.jsonc`). */
 "loaded";
+
+/**
+ *  What a host needs to render one provider's sign-in row. Says what is configured, never
+ *  that a server accepts it.
+ */
+export type ProviderStatus = ProviderStatus_Serialize | ProviderStatus_Deserialize;
+
+/**
+ *  What a host needs to render one provider's sign-in row. Says what is configured, never
+ *  that a server accepts it.
+ */
+export type ProviderStatus_Deserialize = {
+	state: AuthState,
+	/**  Where the credential a request would use comes from; `None` unless signed in. */
+	source?: CredentialSource | null,
+	actions: AuthActions,
+};
+
+/**
+ *  What a host needs to render one provider's sign-in row. Says what is configured, never
+ *  that a server accepts it.
+ */
+export type ProviderStatus_Serialize = {
+	state: AuthState,
+	/**  Where the credential a request would use comes from; `None` unless signed in. */
+	source?: CredentialSource,
+	actions: AuthActions,
+};
 
 export type QuestionOption = QuestionOption_Serialize | QuestionOption_Deserialize;
 
@@ -7142,11 +7265,11 @@ export interface Models {
   /**
    * Lists provider metadata without credential values.
    */
-  providers(signal?: AbortSignal): Promise<ModelsProvidersResult>;
+  providers(signal?: AbortSignal): Promise<ModelsProvidersResult_Serialize>;
   /**
-   * Identifies the source of a provider's credential without resolving it.
+   * Reports what is configured for a provider's sign-in and what the host may offer.
    */
-  credentialSource(provider: ModelsCredentialSourceArgs["provider"], signal?: AbortSignal): Promise<ModelsCredentialSourceResult>;
+  status(provider: ModelsStatusArgs["provider"], signal?: AbortSignal): Promise<ModelsStatusResult_Serialize>;
   /**
    * Lists a provider's models again in the background; a failed listing keeps its
    * previous list.

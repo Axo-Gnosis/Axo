@@ -22,14 +22,22 @@ use super::catalog::{Catalog, DevApi, DevCost, DevModel, DevOverride};
 pub(crate) struct CatalogModels {
     /// Every row axo can serve, in feed order.
     pub models: Arc<[Arc<Model>]>,
-    /// API-key environment variables of each provider that contributed a model.
-    pub envs: HashMap<String, Vec<String>>,
+    /// Each provider that contributed a model.
+    pub providers: HashMap<String, CatalogProvider>,
+}
+
+/// What the catalog says about a provider beside its models.
+pub(crate) struct CatalogProvider {
+    /// API-key environment variables; may be empty.
+    pub env: Vec<String>,
+    /// Display name, when the catalog has one.
+    pub name: Option<String>,
 }
 
 /// Maps every catalog row axo can serve.
 pub(crate) fn map_catalog(catalog: &Catalog) -> CatalogModels {
     let mut models = Vec::new();
-    let mut envs = HashMap::new();
+    let mut providers = HashMap::new();
     let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
 
     for (provider_id, provider) in catalog {
@@ -49,22 +57,19 @@ pub(crate) fn map_catalog(catalog: &Catalog) -> CatalogModels {
             }
         }
         if models.len() > before {
-            envs.insert(provider_id.clone(), provider.env.clone());
+            providers.insert(
+                provider_id.clone(),
+                CatalogProvider {
+                    env: provider.env.clone(),
+                    name: provider.name.clone(),
+                },
+            );
         }
     }
     CatalogModels {
         models: models.into(),
-        envs,
+        providers,
     }
-}
-
-/// Every catalog model, plus each contributing provider's API-key environment variables.
-pub(crate) fn build(
-    catalog: Option<&CatalogModels>,
-) -> (Vec<Arc<Model>>, HashMap<String, Vec<String>>) {
-    catalog
-        .map(|catalog| (catalog.models.to_vec(), catalog.envs.clone()))
-        .unwrap_or_default()
 }
 
 /// Without extended context, stop at the lowest context price tier's threshold.
@@ -559,13 +564,14 @@ mod tests {
                 }
             }))
             .unwrap();
-            let (models, envs) = build(Some(&map_catalog(&catalog)));
+            let mapped = map_catalog(&catalog);
             assert!(
-                models
+                mapped
+                    .models
                     .iter()
                     .all(|model| model.provider != "command-provider")
             );
-            assert!(!envs.contains_key("command-provider"));
+            assert!(!mapped.providers.contains_key("command-provider"));
         }
     }
 }

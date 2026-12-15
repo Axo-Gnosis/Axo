@@ -1,75 +1,362 @@
-//! pi as an axo model provider.
+//! pi as axo model providers.
 //!
-//! The provider is an axo Bun extension (`extension/`) that loads pi's own library, pinned to
-//! one release, and lets it sign in, refresh tokens, shape requests and make the calls. This
-//! crate carries that package and writes it where a host's extension manager finds it; see the
-//! crate README for what the host supplies and what the provider can and cannot do.
+//! [`Pi::start`] runs pi's own library in a private Bun helper process and publishes one
+//! provider, `pi-<pi provider id>`, for each account pi has on file. pi signs in, refreshes
+//! tokens, shapes requests and makes the calls; the helper follows pi's files and the
+//! published set follows them. See the crate README for what the host supplies.
 
-use std::io;
-use std::path::Path;
+mod cache;
+mod helper;
+mod provider;
+mod wire;
 
-/// The extension's ID: what a host enables and reloads.
-pub const EXTENSION_ID: &str = "pi";
-/// The model provider the extension serves: models are `pi/<pi provider>/<pi model>`.
-pub const PROVIDER_ID: &str = "pi";
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+
+use axo_ai::{Error, LoginInteraction, Models, ProviderLayer};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::helper::{BUNDLE, Config, Helper, shut_down};
+
+/// Every provider this crate publishes is `PREFIX` + pi's provider id.
+pub const PREFIX: &str = "pi-";
+
+/// The credential owner of every published provider.
+const OWNER: &str = "axo-pi";
+
+/// The helper, built from `helper/` (see the README).
+const BUNDLE_JS: &str = include_str!("../helper/dist/pi-helper.js");
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The Bun that runs the helper.
+    pub bun: PathBuf,
+    /// A directory this crate owns: the helper bundle, the accounts cache, the helper's
+    /// socket, and the login and model files in `Credentials::Separate`.
+    pub dir: PathBuf,
+    /// The helper's whole environment. pi needs `HOME` and `PATH`.
+    pub env: axo::EnvMap,
+    pub credentials: Credentials,
+    /// Also publish providers pi can use only through an environment variable.
+    pub ambient: bool,
+}
 
 /// Where pi keeps logins.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Credentials {
     /// pi's own agent directory (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`): an installed pi
-    /// and this extension see the same logins and the same `models.json`.
+    /// and this crate see the same logins and the same `models.json`.
     #[default]
     Shared,
-    /// Files in the extension's data directory. Starts empty; pi's own files are not read.
+    /// Files under `Options::dir`, starting empty; pi's own files are not read.
     Separate,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Options {
-    pub credentials: Credentials,
+/// What [`Pi::status`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Whether pi's credential directory exists. `false` in shared mode before the first
+    /// sign-in on a machine without pi.
+    pub set_up: bool,
+    pub helper: HelperState,
 }
 
-/// The package as shipped. Its dependencies are installed by the host's extension manager.
-const FILES: [(&str, &str); 8] = [
-    (
-        "extension.json",
-        include_str!("../extension/extension.json"),
-    ),
-    ("package.json", include_str!("../extension/package.json")),
-    ("bun.lock", include_str!("../extension/bun.lock")),
-    ("index.ts", include_str!("../extension/index.ts")),
-    ("pi.ts", include_str!("../extension/pi.ts")),
-    ("provider.ts", include_str!("../extension/provider.ts")),
-    ("convert.ts", include_str!("../extension/convert.ts")),
-    ("login.ts", include_str!("../extension/login.ts")),
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperState {
+    Starting,
+    Running,
+    /// The last start failed, or the helper exited. The only state the next call restarts
+    /// from.
+    Failed(String),
+    /// [`Pi::shutdown`] stopped it; no call starts it again.
+    Stopped,
+}
 
-/// Writes the extension package to `<root>/pi`, creating directories as needed, and returns
-/// whether any file changed. `root` is one of the host's `ExtensionOptions::roots`. Files are
-/// rewritten only when their bytes differ, and `node_modules` is never touched, so an
-/// unchanged package keeps its installed dependencies. After a change on a running host, call
-/// `Extensions::reload(EXTENSION_ID)` and then `Models::relist(PROVIDER_ID)`, since a reload
-/// keeps the model list axo already has.
-pub fn write_extension(root: &Path, options: &Options) -> io::Result<bool> {
-    let package = root.join(EXTENSION_ID);
-    std::fs::create_dir_all(&package)?;
-    let config = match options.credentials {
-        Credentials::Shared => r#"{"credentials":"shared"}"#,
-        Credentials::Separate => r#"{"credentials":"separate"}"#,
-    };
-    let mut changed = false;
-    for (name, content) in FILES.into_iter().chain([("config.json", config)]) {
-        let path = package.join(name);
-        match std::fs::read(&path) {
-            Ok(current) if current == content.as_bytes() => continue,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        std::fs::write(&path, content)?;
-        changed = true;
+/// One published provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// The axo provider id: `PREFIX` + `pi_provider`.
+    pub provider: String,
+    pub pi_provider: String,
+    pub name: String,
+    pub method: Method,
+    /// Whether [`Pi::sign_out`] removes it: only a sign-in pi stored itself.
+    pub can_sign_out: bool,
+    /// How many models it publishes.
+    pub models: usize,
+}
+
+/// How an account signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// A subscription login pi stored.
+    Oauth,
+    /// An API key pi stored.
+    ApiKey,
+    /// A key in pi's `models.json`.
+    Config,
+    /// A key pi finds in the environment or elsewhere outside its files
+    /// (`Options::ambient`).
+    Ambient,
+}
+
+/// A provider pi can sign in to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInOption {
+    pub pi_provider: String,
+    pub name: String,
+    /// Each method (`Oauth` or `ApiKey`) with its label.
+    pub methods: Vec<(Method, String)>,
+}
+
+/// pi's providers in a host. Clones share one helper.
+#[derive(Clone)]
+pub struct Pi {
+    inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    helper: Helper,
+    layer: ProviderLayer,
+    dir: PathBuf,
+    /// Handed to every provider's callbacks.
+    this: Weak<Inner>,
+    /// The accounts published now. Its lock is held while the layer is replaced, so the two
+    /// agree, and fences `shutdown`: nothing is published once the helper is stopped.
+    published: Mutex<Vec<wire::Account>>,
+    follow: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Pi {
+    /// Publishes the cached providers, then starts the helper and follows pi's files.
+    /// Must be called inside a Tokio runtime. Fails only when `dir` cannot be prepared.
+    pub fn start(
+        models: &Models,
+        supervisor: Arc<axo::ProcessSupervisor>,
+        options: Options,
+    ) -> Result<Pi, Error> {
+        let dir = std::path::absolute(&options.dir)?;
+        std::fs::create_dir_all(&dir)?;
+        install(&dir)?;
+        let dir_text = dir
+            .to_str()
+            .ok_or_else(|| Error::Config(format!("pi directory {} is not UTF-8", dir.display())))?;
+        let open = serde_json::to_value(wire::OpenArgs {
+            credentials: options.credentials,
+            dir: dir_text,
+            ambient: options.ambient,
+        })?;
+        let cached = cache::read(&dir);
+        let (helper, changed) = Helper::new(
+            Config {
+                bun: options.bun,
+                dir: dir.clone(),
+                env: options.env,
+                open,
+            },
+            supervisor,
+            !cached.is_empty(),
+        );
+        let inner = Arc::new_cyclic(|this| Inner {
+            helper,
+            layer: models.provider_layer(),
+            dir,
+            this: this.clone(),
+            published: Mutex::new(Vec::new()),
+            follow: Mutex::new(None),
+        });
+        inner.publish(&mut inner.published.lock().unwrap(), cached);
+        let follow = tokio::spawn(follow(Arc::downgrade(&inner), changed));
+        *inner.follow.lock().unwrap() = Some(follow);
+        Ok(Pi { inner })
     }
-    Ok(changed)
+
+    pub fn status(&self) -> Status {
+        Status {
+            set_up: self.inner.helper.set_up(),
+            helper: self.inner.helper.state(),
+        }
+    }
+
+    /// The accounts published now.
+    pub fn accounts(&self) -> Vec<Account> {
+        self.inner
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|account| Account {
+                provider: format!("{PREFIX}{}", account.provider),
+                pi_provider: account.provider.clone(),
+                name: account.name.clone(),
+                method: account.method,
+                can_sign_out: account.can_sign_out,
+                models: account.models.len(),
+            })
+            .collect()
+    }
+
+    /// What pi can sign in to.
+    pub async fn sign_in_options(&self) -> Result<Vec<SignInOption>, Error> {
+        let value = self
+            .inner
+            .helper
+            .call("signInOptions", json!({}), None)
+            .await?;
+        let options: Vec<wire::SignInOption> = serde_json::from_value(value)?;
+        Ok(options
+            .into_iter()
+            .map(|option| SignInOption {
+                pi_provider: option.provider,
+                name: option.name,
+                methods: option
+                    .methods
+                    .into_iter()
+                    .map(|method| (method.method, method.label))
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// Signs in to `provider` (pi's id, with or without `PREFIX`) with pi's own login,
+    /// asking through `interaction`; returns once the provider is published. Signing in
+    /// again replaces pi's stored credential. Cancel by dropping the future.
+    pub async fn sign_in(
+        &self,
+        provider: &str,
+        method: Method,
+        interaction: &dyn LoginInteraction,
+    ) -> Result<(), Error> {
+        if matches!(method, Method::Config | Method::Ambient) {
+            return Err(Error::Auth(format!(
+                "pi cannot sign in with {method:?}; use Oauth or ApiKey"
+            )));
+        }
+        let args = json!({ "provider": pi_id(provider), "method": method });
+        self.inner
+            .helper
+            .call("signIn", args, Some(interaction))
+            .await?;
+        self.inner.relist(false).await
+    }
+
+    /// Removes pi's stored sign-in for `provider` (with or without `PREFIX`); returns once
+    /// the provider is gone.
+    pub async fn sign_out(&self, provider: &str) -> Result<(), Error> {
+        let args = json!({ "provider": pi_id(provider) });
+        self.inner.helper.call("signOut", args, None).await?;
+        self.inner.relist(false).await
+    }
+
+    /// Rereads pi's files, fetches its model catalogs, and republishes.
+    pub async fn refresh(&self) -> Result<(), Error> {
+        self.inner.relist(true).await
+    }
+
+    /// Stops the helper and removes the providers. The cache file stays, so the next start
+    /// publishes them again at once.
+    pub async fn shutdown(&self) {
+        let follow = self.inner.follow.lock().unwrap().take();
+        if let Some(follow) = follow {
+            follow.abort();
+        }
+        self.inner.helper.shutdown().await;
+        let mut published = self.inner.published.lock().unwrap();
+        if let Err(error) = self.inner.layer.replace(Vec::new()) {
+            tracing::warn!("cannot remove pi's providers: {error}");
+        }
+        published.clear();
+    }
+}
+
+impl Inner {
+    /// Asks the helper for the accounts and publishes them.
+    async fn relist(&self, network: bool) -> Result<(), Error> {
+        let value = self
+            .helper
+            .call("accounts", json!({ "network": network }), None)
+            .await?;
+        let reply: wire::Accounts = serde_json::from_value(value)?;
+        let mut published = self.published.lock().unwrap();
+        if self.helper.stopped() {
+            return Err(shut_down());
+        }
+        self.helper.set_set_up(reply.set_up);
+        if let Err(error) = cache::write(&self.dir, &reply.accounts) {
+            tracing::warn!("cannot write pi's accounts cache: {error}");
+        }
+        self.publish(&mut published, reply.accounts);
+        Ok(())
+    }
+
+    /// Replaces the published providers with `accounts`, on the `published` guard the caller
+    /// holds. An account whose provider axo refuses is left out with a warning.
+    fn publish(&self, published: &mut Vec<wire::Account>, accounts: Vec<wire::Account>) {
+        let entries = accounts
+            .iter()
+            .filter_map(|account| {
+                let provider = provider::provider_for(account, &self.this);
+                match provider.validate() {
+                    Ok(()) => Some((OWNER.to_owned(), provider, None)),
+                    Err(error) => {
+                        tracing::warn!("skipping pi provider {}: {error}", account.provider);
+                        None
+                    }
+                }
+            })
+            .collect();
+        if let Err(error) = self.layer.replace(entries) {
+            tracing::warn!("cannot publish pi's providers: {error}");
+            return;
+        }
+        *published = accounts;
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(follow) = self.follow.get_mut().unwrap().take() {
+            follow.abort();
+        }
+    }
+}
+
+/// Publishes the helper's accounts, offline then with catalogs, then again on every change
+/// pi's files report. Holds `pi` weakly so dropping every `Pi` ends it.
+async fn follow(pi: Weak<Inner>, mut changed: mpsc::UnboundedReceiver<()>) {
+    for network in [false, true] {
+        let Some(inner) = pi.upgrade() else { return };
+        if let Err(error) = inner.relist(network).await {
+            tracing::warn!("pi accounts: {error}");
+            break;
+        }
+    }
+    while changed.recv().await.is_some() {
+        while changed.try_recv().is_ok() {}
+        let Some(inner) = pi.upgrade() else { return };
+        if let Err(error) = inner.relist(false).await {
+            tracing::warn!("pi accounts: {error}");
+        }
+    }
+}
+
+/// Writes the embedded bundle to `<dir>/pi-helper.js` when missing or different.
+fn install(dir: &Path) -> Result<(), Error> {
+    let path = dir.join(BUNDLE);
+    match std::fs::read(&path) {
+        Ok(current) if current == BUNDLE_JS.as_bytes() => Ok(()),
+        _ => Ok(std::fs::write(&path, BUNDLE_JS)?),
+    }
+}
+
+/// pi's provider id from an id with or without `PREFIX`.
+fn pi_id(provider: &str) -> &str {
+    provider.strip_prefix(PREFIX).unwrap_or(provider)
 }
 
 #[cfg(test)]
@@ -77,49 +364,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writes_only_what_changed_and_leaves_dependencies() {
-        let root = tempfile::tempdir().unwrap();
-        let package = root.path().join(EXTENSION_ID);
-        let shared = Options::default();
-        assert!(write_extension(root.path(), &shared).unwrap());
-        let mut names: Vec<_> = std::fs::read_dir(&package)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(
-            names,
-            [
-                "bun.lock",
-                "config.json",
-                "convert.ts",
-                "extension.json",
-                "index.ts",
-                "login.ts",
-                "package.json",
-                "pi.ts",
-                "provider.ts"
-            ]
-        );
-        assert!(!write_extension(root.path(), &shared).unwrap());
-
-        let installed = package.join("node_modules/marker");
-        std::fs::create_dir(installed.parent().unwrap()).unwrap();
-        std::fs::write(&installed, "kept").unwrap();
-        let read = |name: &str| std::fs::read_to_string(package.join(name)).unwrap();
-        let before: Vec<_> = FILES.iter().map(|(name, _)| read(name)).collect();
-        let separate = Options {
-            credentials: Credentials::Separate,
-        };
-        assert!(write_extension(root.path(), &separate).unwrap());
-        assert_eq!(read("config.json"), r#"{"credentials":"separate"}"#);
-        let after: Vec<_> = FILES.iter().map(|(name, _)| read(name)).collect();
-        assert_eq!(before, after);
-        assert_eq!(std::fs::read_to_string(installed).unwrap(), "kept");
-
-        // The manifest names the IDs this crate exports.
-        let manifest: serde_json::Value = serde_json::from_str(&read("extension.json")).unwrap();
-        assert_eq!(manifest["id"], EXTENSION_ID);
-        assert_eq!(manifest["providers"][0]["id"], PROVIDER_ID);
+    fn provider_arguments_take_either_id() {
+        assert_eq!(pi_id("pi-openai-codex"), "openai-codex");
+        assert_eq!(pi_id("openai-codex"), "openai-codex");
     }
 }

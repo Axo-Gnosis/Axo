@@ -209,15 +209,13 @@ pub struct Host {
 }
 
 impl Host {
-    /// Reloads `models.jsonc` as `config` and scripts provider `test` again, so its new
-    /// definitions are the ones served.
+    /// Reloads `models.jsonc` as `config`. A provider id the host did not have at start is
+    /// not scripted.
     pub async fn reload(&self, config: Value) {
         self.models
             .reload(serde_json::from_value(config).unwrap(), false)
             .await
             .unwrap();
-        self.models.unregister("test");
-        axo_ai::testing::serve_scripted(&self.models, self.api.clone());
     }
 }
 

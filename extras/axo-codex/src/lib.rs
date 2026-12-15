@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use axo_ai::AuthMethod;
+
 mod login;
 mod models;
 mod transport;
@@ -19,12 +21,11 @@ pub const BASE_URL: &str = "https://chatgpt.com/backend-api";
 pub fn provider(http: reqwest::Client) -> axo_ai::Provider {
     axo_ai::Provider {
         id: PROVIDER.to_owned(),
+        name: Some("OpenAI Codex".into()),
         models: models::floor(),
-        env: Vec::new(),
-        requires_key: true,
-        oauth_only: false,
-        request_metadata_keys: Vec::new(),
-        login: Some(Arc::new(login::CodexLogin::new(http.clone()))),
+        auth: vec![AuthMethod::Login(Arc::new(login::CodexLogin {
+            http: http.clone(),
+        }))],
         rewrite: None,
         transport: Some(Arc::new(transport::CodexTransport { http: http.clone() })),
         list_models: Some(Arc::new(models::CodexModels { http: http.clone() })),

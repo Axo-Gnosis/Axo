@@ -58,7 +58,7 @@ for (const cancel of [false, true]) {
       const ok = (id: string, value: unknown = null) => send({ type: "ok", id, value });
       const activate = (ext: string, module: string, commands: string[]) => call(ext, "activate", {
         entry: join(dir, module), dataDir: dir,
-        providers: [{ id: "constructor", login: false, rewrite: false }],
+        providers: [{ id: "constructor", login: null, external: null, rewrite: false }],
         session: { commands: commands.map(name => ({ name })), tools: [], schemes: [], events: false, spawnHook: false, toolPolicy: [] },
         methods: { host: ["ready", "wait"] },
       });

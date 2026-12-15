@@ -32,12 +32,16 @@ pub use api::{
     StreamOptions, Streamer, ToolChoice, error_event, idle_events,
 };
 pub use auth::provider::{
-    AccountUsage, DeviceCode, LoginInteraction, LoginOption, LoginPrompt, LoginSelect,
-    ModelsRequest, Provider, ProviderLogin, ProviderModels, ProviderUsage, UsageLimit, UsageSpend,
+    AccountUsage, AuthMethod, DeviceCode, ExternalAuth, ExternalStatus, KeyAuth, LoginInteraction,
+    LoginOption, LoginPrompt, LoginSelect, ModelsRequest, Provider, ProviderLogin, ProviderModels,
+    ProviderUsage, UsageLimit, UsageSpend, login_auth,
 };
 pub use auth::resolve::resolve_config_value;
 pub use auth::store::FileCredentialStore;
-pub use auth::{Credential, CredentialSource, CredentialStore, ModelAuth};
+pub use auth::{
+    AuthActions, AuthState, Credential, CredentialSource, CredentialStore, ModelAuth,
+    ProviderStatus,
+};
 pub use error::Error;
 pub use event::{Accumulator, AssistantEvent};
 pub use json::parse_streaming;
@@ -46,7 +50,9 @@ pub use model::{
     ThinkingLevelMap,
 };
 pub use models::config::ModelsConfig;
-pub use models::{Models, ModelsOptions, ProviderInfo, ProviderLayer, ProviderOrigin};
+pub use models::{
+    AuthMethodInfo, Models, ModelsOptions, ProviderInfo, ProviderLayer, ProviderOrigin,
+};
 pub use overflow::{is_context_overflow, is_overflow_diagnostic, is_recoverable_length};
 pub use retry::{is_fatal_error, is_retryable_error};
 #[cfg(feature = "testing")]

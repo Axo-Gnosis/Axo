@@ -30,8 +30,8 @@ pub use lifecycle::{
     ForkReceipt, Forked, Lifecycle, LifecycleSession, SessionRequest, lifecycle_methods,
 };
 pub use manifest::{
-    CommandDecl, ExtensionPackage, PolicyHook, ProviderDecl, SchemeDecl, SessionDecl, ToolDecl,
-    inspect_package,
+    AuthDecl, CommandDecl, ExtensionPackage, ExternalDecl, LoginDecl, PolicyHook, ProviderDecl,
+    SchemeDecl, SessionDecl, ToolDecl, inspect_package,
 };
 pub use origin::ExtensionOrigin;
 pub use remote::Failure;
@@ -67,6 +67,11 @@ pub fn wire_types(types: specta::Types) -> specta::Types {
     types
         .register::<Credential>()
         .register::<axo_ai::ModelAuth>()
+        .register::<axo_ai::ProviderStatus>()
+        .register::<axo_ai::AuthState>()
+        .register::<axo_ai::AuthActions>()
+        .register::<axo_ai::AuthMethodInfo>()
+        .register::<axo_ai::KeyAuth>()
         .register::<axo_ai::RequestContext>()
         .register::<axo_ai::DeviceCode>()
         .register::<axo_ai::LoginPrompt>()

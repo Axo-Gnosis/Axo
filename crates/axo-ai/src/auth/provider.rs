@@ -1,5 +1,5 @@
-//! The runtime provider seam: a provider a host registers with `Models::register`, its
-//! login and refresh, and the host UI a login talks to.
+//! The runtime provider seam: a provider a host registers with `Models::register`, how it
+//! signs in, and the host UI a login talks to.
 
 use std::sync::Arc;
 
@@ -16,17 +16,13 @@ use crate::model::Model;
 #[derive(Clone)]
 pub struct Provider {
     pub id: String,
+    /// Display name; hosts fall back to `id`.
+    pub name: Option<String>,
     /// Every model must have `provider == id`.
     pub models: Vec<Model>,
-    /// API-key environment variables, checked in order.
-    pub env: Vec<String>,
-    /// `false` lets the provider run without any key.
-    pub requires_key: bool,
-    /// Accepts only stored OAuth credentials. Requires an empty `env` and a login handler.
-    pub oauth_only: bool,
-    /// Non-secret string fields to project from the selected OAuth credential's extras.
-    pub request_metadata_keys: Vec<String>,
-    pub login: Option<Arc<dyn ProviderLogin>>,
+    /// How this provider signs in, at most one method of each kind. Empty means it needs no
+    /// sign-in.
+    pub auth: Vec<AuthMethod>,
     pub rewrite: Option<Arc<dyn RequestRewrite>>,
     /// Sends this provider's requests instead of axo's HTTP client. Runs after `rewrite`.
     pub transport: Option<Arc<dyn ProviderTransport>>,
@@ -38,6 +34,87 @@ pub struct Provider {
     pub list_models: Option<Arc<dyn ProviderModels>>,
     /// Reports the account's usage limits; read through `Models::usage`.
     pub usage: Option<Arc<dyn ProviderUsage>>,
+}
+
+/// One way a provider signs in.
+#[derive(Clone)]
+pub enum AuthMethod {
+    /// An API key axo finds: `models.jsonc`, the stored key, then `env`.
+    Key(KeyAuth),
+    /// A login whose credential axo stores and refreshes.
+    Login(Arc<dyn ProviderLogin>),
+    /// A credential held outside axo: the provider says whether it is signed in and
+    /// supplies each request's auth.
+    External(Arc<dyn ExternalAuth>),
+}
+
+/// An API-key sign-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyAuth {
+    /// Environment variables checked in order; the first non-empty one wins.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// The provider also runs without a key.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// A credential axo does not hold: another tool's login, a system keychain, a cloud
+/// identity chain.
+#[async_trait]
+pub trait ExternalAuth: Send + Sync {
+    /// Whether a credential is configured, read locally. Never touches the network or runs
+    /// a command, and says nothing about whether a server would accept it.
+    async fn status(&self) -> ExternalStatus;
+    /// The auth for one request; may refresh. `Ok(None)` means signed out. A provider that
+    /// performs its own requests (`Provider::stream`) returns `ModelAuth::default()`.
+    async fn resolve(&self) -> Result<Option<ModelAuth>, Error>;
+    /// Signs in through the host UI. Called only when `ExternalStatus::can_login`.
+    async fn login(&self, _interaction: &dyn LoginInteraction) -> Result<(), Error> {
+        Err(Error::Auth(
+            "this provider does not sign in through the host".into(),
+        ))
+    }
+    /// Signs out. Called only when `ExternalStatus::can_logout`.
+    async fn logout(&self) -> Result<(), Error> {
+        Err(Error::Auth(
+            "this provider does not sign out through the host".into(),
+        ))
+    }
+}
+
+/// What an external credential reports about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalStatus {
+    pub signed_in: bool,
+    /// Where the credential lives, for display ("system keychain").
+    pub label: String,
+    pub can_login: bool,
+    pub can_logout: bool,
+}
+
+/// `Credential::Oauth` as request auth: the access token as the key, with the credential's
+/// headers and base URL. `Credential::ApiKey` gives the key alone.
+pub fn login_auth(credential: &Credential) -> Result<ModelAuth, Error> {
+    Ok(match credential {
+        Credential::ApiKey { key } => ModelAuth {
+            api_key: Some(key.clone()),
+            ..ModelAuth::default()
+        },
+        Credential::Oauth {
+            access,
+            headers,
+            base_url,
+            ..
+        } => ModelAuth {
+            api_key: Some(access.clone()),
+            headers: headers.clone(),
+            base_url: base_url.clone(),
+            credential_metadata: Default::default(),
+        },
+    })
 }
 
 /// An account's usage limits as its provider reports them.
@@ -145,6 +222,16 @@ pub trait ProviderLogin: Send + Sync {
     /// Exchanges an expiring OAuth credential for a fresh one. Runs under the credential
     /// store's exclusive lock.
     async fn refresh(&self, credential: Credential) -> Result<Credential, Error>;
+    /// The request auth a stored credential gives. Runs on every request: no I/O.
+    /// The default is `login_auth`.
+    fn auth(&self, credential: &Credential) -> Result<ModelAuth, Error> {
+        login_auth(credential)
+    }
+    /// Revokes `credential` at the provider on sign-out. axo removes its stored copy
+    /// whether or not this succeeds.
+    async fn logout(&self, _credential: Credential) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// What a login asks of the host UI. The host renders each request.

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use axo::ext::{Caller, InvokeError, InvokeErrorCode};
 use axo::{Definitions, Error, ErrorCode, HostTool, SessionTools, ToolAccess};
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
-use axo_ai::testing::{reply_text, reply_tool_calls};
+use axo_ai::testing::{fixture_provider, reply_text, reply_tool_calls};
 use axo_ai::{
     AssistantEvent, AssistantMessage, Model, ProviderFailure, ScriptedTurn, SimpleStreamOptions,
     StopReason, Streamer, ThinkingLevel, Transcript,
@@ -406,7 +406,7 @@ async fn models_complete_resolves_model_roles_like_model_selectors() {
 }
 
 #[tokio::test]
-async fn models_exposes_credential_sources_not_credentials() {
+async fn models_exposes_status_not_credentials() {
     fn assert_public(value: &Value) {
         match value {
             Value::Object(fields) => {
@@ -426,8 +426,6 @@ async fn models_exposes_credential_sources_not_credentials() {
 
     let dir = tempfile::tempdir().unwrap();
     let host = common::host(dir.path(), vec![]).await;
-    // The scripted registration is keyless; this is about the configured provider.
-    host.models.unregister("test");
     std::fs::write(
         dir.path().join("auth.json"),
         r#"{"loaded/test":{"type":"api_key","key":"private-test-key"}}"#,
@@ -447,18 +445,25 @@ async fn models_exposes_credential_sources_not_credentials() {
             .any(|p| p["id"] == "test")
     );
     assert_public(&providers);
-    let source = host
+    let status = host
         .axo
         .invoke_models(
             host.axo.models().clone(),
-            "credentialSource",
+            "status",
             vec![json!("test")],
             &caller,
         )
         .await
         .unwrap();
-    assert_public(&source);
-    assert_eq!(source, json!({"type":"apiKey"}));
+    assert_public(&status);
+    assert_eq!(
+        status,
+        json!({
+            "state": "signedIn",
+            "source": {"type": "apiKey"},
+            "actions": {"setKey": true, "login": false, "logout": true}
+        })
+    );
 }
 
 struct CommandProbe(Arc<SessionTools>);
@@ -837,28 +842,21 @@ async fn session_options_models_isolates_scoped_providers_and_supports_scoped_lo
         .replace(vec![(
             "@scope/folder-a/ext".into(),
             axo_ai::Provider {
-                stream: None,
-                id: "folder-a".into(),
-                models: vec![axo_ai::Model {
-                    id: "local-1".into(),
-                    name: "Local 1".into(),
-                    api: axo_ai::ApiKind::OpenAiCompletions,
-                    provider: "folder-a".into(),
-                    base_url: "http://127.0.0.1:1/v1".into(),
-                    cost: None,
-                    context_window: 8192,
-                    max_tokens: 1024,
-                    ..axo_ai::testing::scripted_model()
-                }],
-                env: Vec::new(),
-                requires_key: true,
-                oauth_only: false,
-                request_metadata_keys: Vec::new(),
-                login: None,
-                rewrite: None,
-                transport: None,
-                list_models: None,
-                usage: None,
+                auth: vec![axo_ai::AuthMethod::Key(axo_ai::KeyAuth::default())],
+                ..fixture_provider(
+                    "folder-a",
+                    vec![axo_ai::Model {
+                        id: "local-1".into(),
+                        name: "Local 1".into(),
+                        api: axo_ai::ApiKind::OpenAiCompletions,
+                        provider: "folder-a".into(),
+                        base_url: "http://127.0.0.1:1/v1".into(),
+                        cost: None,
+                        context_window: 8192,
+                        max_tokens: 1024,
+                        ..axo_ai::testing::scripted_model()
+                    }],
+                )
             },
             None,
         )])

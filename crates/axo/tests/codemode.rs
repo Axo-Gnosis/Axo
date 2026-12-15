@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use axo::{Axo, ConfigLayer, JsonlStore, ProjectAccess, Session, ToolPolicy, ToolScope};
 use axo_agent::{BeforeToolCallContext, RunOutcome, ToolCallDecision, ToolError};
-use axo_ai::testing::{reply_text, reply_tool_calls};
+use axo_ai::testing::{fixture_provider, reply_text, reply_tool_calls};
 use axo_ai::transcript::current_system_message;
 use axo_ai::{
     FileCredentialStore, Message, Model, Models, ModelsConfig, ModelsOptions, Provider,
@@ -815,18 +815,8 @@ async fn responses_declares_codemode_as_custom_and_runs_raw_javascript() {
         .register(
             "test",
             Provider {
-                stream: None,
-                id: "test".into(),
-                models: vec![models.find("test/m").unwrap()],
-                env: Vec::new(),
-                requires_key: false,
-                oauth_only: false,
-                request_metadata_keys: Vec::new(),
-                login: None,
-                rewrite: None,
                 transport: Some(transport.clone()),
-                list_models: None,
-                usage: None,
+                ..fixture_provider("test", vec![models.find("test/m").unwrap()])
             },
         )
         .unwrap();

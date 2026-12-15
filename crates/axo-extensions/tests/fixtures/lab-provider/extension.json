@@ -18,8 +18,7 @@
           "maxTokens": 4096
         }
       ],
-      "requiresKey": true,
-      "login": true,
+      "auth": [{ "type": "key" }, { "type": "login", "logout": true }],
       "rewrite": true
     }
   ]

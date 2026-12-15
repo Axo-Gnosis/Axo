@@ -1,74 +1,73 @@
-//! Config-value interpolation and the per-request auth lookup.
+//! Config-value interpolation, the per-request auth lookup, and the sign-in status.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use serde_json::{Map, Value};
 
-use crate::auth::provider::ProviderLogin;
-use crate::auth::{Credential, CredentialSource, CredentialStore, ModelAuth};
+use crate::auth::provider::{ExternalAuth, KeyAuth, ProviderLogin};
+use crate::auth::{
+    AuthActions, AuthState, Credential, CredentialSource, CredentialStore, ModelAuth,
+    ProviderStatus,
+};
 use crate::error::Error;
 use crate::types::now_ms;
 
-/// `Credential::Oauth`'s typed fields; a request metadata key may not name one.
-pub(crate) const RESERVED_CREDENTIAL_FIELDS: [&str; 6] =
-    ["type", "access", "refresh", "expires", "headers", "baseUrl"];
-
-/// What `resolve_auth` needs to know about one provider.
+/// What axo knows about one provider's sign-in: its slot and methods, read by request auth
+/// (`resolve_auth`), `status`, login and logout.
 pub(crate) struct ProviderAuth {
     pub id: String,
+    /// Display name; hosts fall back to `id`.
+    pub name: Option<String>,
     /// Opaque storage key bound to the provider origin at construction.
     pub slot: String,
     /// The raw `apiKey` from `models.jsonc`; resolved here with [`resolve_config_value`].
     pub config_api_key: Option<String>,
-    /// Environment variables checked in order; the first non-empty one wins.
-    pub env: Vec<String>,
-    /// `false` lets the provider run without any key (`api_key: None`).
-    pub requires_key: bool,
-    /// Only a stored OAuth credential may authorize this provider.
-    pub oauth_only: bool,
-    /// Non-secret OAuth extra fields to pass to provider hooks.
-    pub request_metadata_keys: Vec<String>,
-    /// Login and OAuth refresh; without it an expired OAuth credential cannot be refreshed.
+    pub key: Option<KeyAuth>,
     pub login: Option<Arc<dyn ProviderLogin>>,
+    pub external: Option<Arc<dyn ExternalAuth>>,
 }
 
 impl ProviderAuth {
-    /// Reject invalid login or refresh results before they reach storage: an OAuth-only
-    /// provider needs an OAuth access token, and allowlisted metadata must be strings.
+    /// Reject a login or refresh result before it reaches storage: an OAuth credential needs
+    /// an access token, an API key needs a key method, and the login must be able to turn
+    /// the credential into request auth.
     pub(crate) fn validate_login_credential(&self, credential: &Credential) -> Result<(), Error> {
-        if self.oauth_only
-            && !matches!(credential, Credential::Oauth { access, .. } if !access.is_empty())
-        {
-            return Err(Error::LoginRequired {
-                provider: self.id.clone(),
-            });
+        match credential {
+            Credential::Oauth { access, .. } if access.is_empty() => {
+                return Err(Error::LoginRequired {
+                    provider: self.id.clone(),
+                });
+            }
+            Credential::ApiKey { .. } if self.key.is_none() => {
+                return Err(Error::Auth(format!(
+                    "provider {}: login returned an API key, which this provider does not accept",
+                    self.id
+                )));
+            }
+            _ => {}
         }
-        if let Credential::Oauth { extra, .. } = credential {
-            self.credential_metadata(extra)?;
+        if let Some(login) = &self.login {
+            login.auth(credential)?;
         }
         Ok(())
     }
 
-    /// The allowlisted string extras of an OAuth credential.
-    fn credential_metadata(
-        &self,
-        extra: &Map<String, Value>,
-    ) -> Result<BTreeMap<String, String>, Error> {
-        let mut metadata = BTreeMap::new();
-        for key in &self.request_metadata_keys {
-            if let Some(value) = extra.get(key) {
-                let text = value.as_str().ok_or_else(|| {
-                    Error::Auth(format!(
-                        "Invalid OAuth credential metadata for provider {}: expected a string",
-                        self.id
-                    ))
-                })?;
-                metadata.insert(key.clone(), text.to_owned());
-            }
+    /// A provider with no sign-in method, or an optional key, runs without a credential.
+    fn optional(&self) -> bool {
+        match &self.key {
+            Some(key) => key.optional,
+            None => self.login.is_none() && self.external.is_none(),
         }
-        Ok(metadata)
+    }
+
+    /// The first non-empty environment variable of the key method.
+    fn env_credential(&self, env: impl Fn(&str) -> Option<String>) -> Option<(&str, String)> {
+        self.key.as_ref()?.env.iter().find_map(|name| {
+            env(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| (name.as_str(), value))
+        })
     }
 }
 
@@ -153,75 +152,125 @@ fn env_name_prefix_len(text: &str) -> usize {
         .count()
 }
 
-fn env_credential(
-    info: &ProviderAuth,
-    env: impl Fn(&str) -> Option<String>,
-) -> Option<(&str, String)> {
-    info.env.iter().find_map(|name| {
-        env(name)
-            .filter(|value| !value.is_empty())
-            .map(|value| (name.as_str(), value))
-    })
-}
-
-pub(crate) async fn credential_source(
+/// What is configured for `info`'s sign-in and what the host may offer. Never resolves
+/// config values, refreshes, or touches the network.
+pub(crate) async fn status(
     info: &ProviderAuth,
     store: &dyn CredentialStore,
     env: impl Fn(&str) -> Option<String>,
-) -> Result<CredentialSource, Error> {
-    if info.oauth_only {
-        return Ok(match store.get(&info.slot).await? {
-            Some(credential) if info.validate_login_credential(&credential).is_ok() => {
-                CredentialSource::Oauth
-            }
-            _ => CredentialSource::None,
-        });
+) -> Result<ProviderStatus, Error> {
+    let stored = store.get(&info.slot).await?;
+    let external = match &info.external {
+        Some(external) => Some(external.status().await),
+        None => None,
+    };
+    let source = if info.key.is_some() && info.config_api_key.is_some() {
+        Some(CredentialSource::Config)
+    } else {
+        stored
+            .as_ref()
+            .and_then(|credential| stored_source(info, credential))
     }
-    if info.config_api_key.is_some() {
-        return Ok(CredentialSource::Config);
-    }
-    Ok(match store.get(&info.slot).await? {
-        Some(Credential::ApiKey { .. }) => CredentialSource::ApiKey,
-        Some(Credential::Oauth { .. }) => CredentialSource::Oauth,
-        None => env_credential(info, env)
+    .or_else(|| {
+        external
+            .as_ref()
+            .filter(|external| external.signed_in)
+            .map(|external| CredentialSource::External(external.label.clone()))
+    })
+    .or_else(|| {
+        info.env_credential(env)
             .map(|(name, _)| CredentialSource::Env(name.to_owned()))
-            .unwrap_or(CredentialSource::None),
+    });
+    let state = match (&source, info.optional()) {
+        (Some(_), _) => AuthState::SignedIn,
+        (None, true) => AuthState::NotNeeded,
+        (None, false) => AuthState::SignedOut,
+    };
+    let external = external.as_ref();
+    Ok(ProviderStatus {
+        state,
+        source,
+        actions: AuthActions {
+            set_key: info.key.is_some(),
+            login: info.login.is_some() || external.is_some_and(|e| e.can_login),
+            logout: stored.is_some() || external.is_some_and(|e| e.signed_in && e.can_logout),
+        },
     })
 }
 
-/// Resolves config keys and headers together, then falls back to stored credentials
-/// (refreshing OAuth tokens that expire within 5 minutes) and provider environment variables.
+/// Merges a sign-in method's auth into `auth`: its key, metadata and base URL (unless
+/// `models.jsonc` set one), and each header `models.jsonc` does not already set.
+fn merge(auth: &mut ModelAuth, from: ModelAuth, config_base_url: bool) {
+    auth.api_key = from.api_key;
+    auth.credential_metadata = from.credential_metadata;
+    if !config_base_url {
+        auth.base_url = from.base_url;
+    }
+    for (name, value) in from.headers {
+        if !auth
+            .headers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            auth.headers.insert(name, value);
+        }
+    }
+}
+
+/// The source a stored credential counts as, or `None` when the provider does not accept it:
+/// a login with a non-empty access token, or a non-empty API key with a key method.
+fn stored_source(info: &ProviderAuth, credential: &Credential) -> Option<CredentialSource> {
+    match credential {
+        Credential::Oauth { access, .. } if !access.is_empty() && info.login.is_some() => {
+            Some(CredentialSource::Oauth)
+        }
+        Credential::ApiKey { key } if !key.is_empty() && info.key.is_some() => {
+            Some(CredentialSource::ApiKey)
+        }
+        _ => None,
+    }
+}
+
+/// Applies a stored credential the provider accepts; returns whether it did.
+fn apply_stored(
+    info: &ProviderAuth,
+    credential: Credential,
+    auth: &mut ModelAuth,
+    config_base_url: bool,
+) -> Result<bool, Error> {
+    if stored_source(info, &credential).is_none() {
+        return Ok(false);
+    }
+    match credential {
+        Credential::ApiKey { key } => auth.api_key = Some(key),
+        oauth => {
+            if let Some(login) = &info.login {
+                merge(auth, login.auth(&oauth)?, config_base_url);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Resolves `models.jsonc` keys and headers, then the provider's sign-in methods in order: the
+/// stored credential (refreshing a login that expires within 5 minutes), the external
+/// credential, then the key's environment variables.
 pub(crate) async fn resolve_auth(
     info: Arc<ProviderAuth>,
     store: Arc<dyn CredentialStore>,
     headers: BTreeMap<String, String>,
     config_base_url: bool,
 ) -> Result<ModelAuth, Error> {
-    // Check the winning origin's typed credential before evaluating any config or env key.
-    let oauth_credential = if info.oauth_only {
-        let credential = store
-            .get(&info.slot)
-            .await?
-            .ok_or_else(|| Error::LoginRequired {
-                provider: info.id.clone(),
-            })?;
-        info.validate_login_credential(&credential)?;
-        Some(credential)
-    } else {
-        None
-    };
-    let mut auth = if (!info.oauth_only && info.config_api_key.is_some()) || !headers.is_empty() {
+    let config_key = info.key.is_some() && info.config_api_key.is_some();
+    let mut auth = if config_key || !headers.is_empty() {
         let info = Arc::clone(&info);
         tokio::task::spawn_blocking(move || {
             Ok::<_, Error>(ModelAuth {
-                api_key: if info.oauth_only {
-                    None
-                } else {
-                    info.config_api_key
-                        .as_deref()
-                        .map(resolve_config_value)
-                        .transpose()?
-                },
+                api_key: match (&info.key, &info.config_api_key) {
+                    (Some(_), Some(key)) => Some(resolve_config_value(key)?),
+                    _ => None,
+                }
+                .filter(|key| !key.is_empty()),
                 headers: headers
                     .into_iter()
                     .map(|(name, value)| resolve_config_value(&value).map(|value| (name, value)))
@@ -234,60 +283,42 @@ pub(crate) async fn resolve_auth(
     } else {
         ModelAuth::default()
     };
-    if auth.api_key.is_none() {
-        let stored = match if info.oauth_only {
-            oauth_credential
-        } else {
-            store.get(&info.slot).await?
-        } {
-            Some(Credential::Oauth { expires, .. }) if now_ms() + REFRESH_MARGIN_MS >= expires => {
-                refresh(&info, &store).await?
+    let mut resolved = auth.api_key.is_some();
+    if !resolved {
+        let stored = match (store.get(&info.slot).await?, &info.login) {
+            (Some(Credential::Oauth { expires, .. }), Some(login))
+                if now_ms() + REFRESH_MARGIN_MS >= expires =>
+            {
+                refresh(&info, Arc::clone(login), &store).await?
             }
-            other => other,
+            (other, _) => other,
         };
-        if info.oauth_only {
-            let credential = stored.as_ref().ok_or_else(|| Error::LoginRequired {
-                provider: info.id.clone(),
-            })?;
-            info.validate_login_credential(credential)?;
-        }
-        match stored {
-            Some(Credential::ApiKey { key }) => auth.api_key = Some(key),
-            Some(Credential::Oauth {
-                access,
-                headers,
-                base_url,
-                extra,
-                ..
-            }) => {
-                auth.credential_metadata = info.credential_metadata(&extra)?;
-                auth.api_key = Some(access);
-                // `models.jsonc` headers and base URL win over the credential's.
-                if !config_base_url {
-                    auth.base_url = base_url;
-                }
-                for (name, value) in headers {
-                    if !auth
-                        .headers
-                        .keys()
-                        .any(|existing| existing.eq_ignore_ascii_case(&name))
-                    {
-                        auth.headers.insert(name, value);
-                    }
-                }
-            }
-            None => {
-                auth.api_key =
-                    env_credential(&info, |name| std::env::var(name).ok()).map(|(_, value)| value);
-            }
+        if let Some(credential) = stored {
+            resolved = apply_stored(&info, credential, &mut auth, config_base_url)?;
         }
     }
-    if info.requires_key && auth.api_key.as_deref().is_none_or(str::is_empty) {
-        return Err(Error::NoApiKey {
+    if !resolved
+        && let Some(external) = &info.external
+        && let Some(external) = external.resolve().await?
+    {
+        merge(&mut auth, external, config_base_url);
+        resolved = true;
+    }
+    if !resolved && let Some((_, key)) = info.env_credential(|name| std::env::var(name).ok()) {
+        auth.api_key = Some(key);
+        resolved = true;
+    }
+    if resolved || info.optional() {
+        Ok(auth)
+    } else if info.key.is_some() {
+        Err(Error::NoApiKey {
             provider: info.id.clone(),
-        });
+        })
+    } else {
+        Err(Error::LoginRequired {
+            provider: info.id.clone(),
+        })
     }
-    Ok(auth)
 }
 
 /// Refreshes the provider's OAuth credential under the store's exclusive lock. The store is
@@ -295,14 +326,9 @@ pub(crate) async fn resolve_auth(
 /// logout is respected). Returns the current credential.
 async fn refresh(
     info: &Arc<ProviderAuth>,
+    login: Arc<dyn ProviderLogin>,
     store: &Arc<dyn CredentialStore>,
 ) -> Result<Option<Credential>, Error> {
-    let Some(login) = info.login.clone() else {
-        return Err(Error::Auth(format!(
-            "OAuth credential for provider {} has expired and cannot be refreshed",
-            info.id
-        )));
-    };
     // The lock and the rotated token live together in one spawned update: a cancelled request
     // can neither release the lock mid-refresh nor drop the new credential before it is saved.
     let (store, slot) = (Arc::clone(store), info.slot.clone());
@@ -338,16 +364,15 @@ mod tests {
     use super::*;
     use crate::{FileCredentialStore, Models, ModelsConfig, ModelsOptions};
 
-    fn oauth_only_info() -> ProviderAuth {
+    fn login_only_info() -> ProviderAuth {
         ProviderAuth {
             id: "custom-oauth".into(),
+            name: None,
             slot: "runtime/custom-oauth".into(),
             config_api_key: Some("!must not evaluate".into()),
-            env: vec!["PATH".into()],
-            requires_key: true,
-            oauth_only: true,
-            request_metadata_keys: Vec::new(),
+            key: None,
             login: Some(Arc::new(KeyLogin)),
+            external: None,
         }
     }
 
@@ -383,11 +408,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_only_rejects_config_env_and_wrong_store_credentials() {
+    async fn login_only_rejects_config_env_and_wrong_store_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn CredentialStore> =
             Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
-        let info = Arc::new(oauth_only_info());
+        let info = Arc::new(login_only_info());
         // Credentials from another origin must not authorize the winning provider.
         store
             .set("loaded/custom-oauth", oauth("other-origin", i64::MAX))
@@ -400,16 +425,24 @@ mod tests {
             }),
             Some(oauth("", i64::MAX)),
         ] {
+            let stored = credential.is_some();
             if let Some(credential) = credential {
                 store.set(&info.slot, credential).await.unwrap();
             } else {
                 store.remove(&info.slot).await.unwrap();
             }
+            let status = status(&info, store.as_ref(), |_| panic!("must not read env"))
+                .await
+                .unwrap();
+            assert_eq!(status.state, AuthState::SignedOut);
+            assert_eq!(status.source, None);
             assert_eq!(
-                credential_source(&info, store.as_ref(), |_| panic!("must not read env"))
-                    .await
-                    .unwrap(),
-                CredentialSource::None,
+                status.actions,
+                AuthActions {
+                    set_key: false,
+                    login: true,
+                    logout: stored,
+                }
             );
             let error = resolve_auth(info.clone(), store.clone(), BTreeMap::new(), false)
                 .await
@@ -423,10 +456,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            credential_source(&info, store.as_ref(), |_| panic!("must not read env"))
+            status(&info, store.as_ref(), |_| panic!("must not read env"))
                 .await
-                .unwrap(),
-            CredentialSource::Oauth,
+                .unwrap()
+                .source,
+            Some(CredentialSource::Oauth),
         );
         let auth = resolve_auth(
             info.clone(),
@@ -453,17 +487,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_only_rejects_wrong_kind_callback_before_write() {
+    async fn login_only_rejects_wrong_kind_callback_before_write() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn CredentialStore> =
             Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
-        let info = oauth_only_info();
+        let info = login_only_info();
         let expired = oauth("expired", 0);
         store.set(&info.slot, expired.clone()).await.unwrap();
         let key = KeyLogin.refresh(expired.clone()).await.unwrap();
         assert!(matches!(
             info.validate_login_credential(&key),
-            Err(Error::LoginRequired { .. })
+            Err(Error::Auth(message)) if message.contains("does not accept")
         ));
         assert!(matches!(
             info.validate_login_credential(&oauth("", i64::MAX)),
@@ -472,13 +506,13 @@ mod tests {
         let info = Arc::new(info);
         assert!(matches!(
             resolve_auth(info.clone(), store.clone(), BTreeMap::new(), false).await,
-            Err(Error::LoginRequired { .. })
+            Err(Error::Auth(message)) if message.contains("does not accept")
         ));
         assert_eq!(store.get(&info.slot).await.unwrap(), Some(expired));
 
-        // API-key-returning logins and refresh callbacks remain valid for ordinary providers.
+        // A login that returns an API key is valid for a provider that also takes keys.
         let mut info = Arc::try_unwrap(info).ok().unwrap();
-        info.oauth_only = false;
+        info.key = Some(KeyAuth::default());
         info.config_api_key = None;
         info.validate_login_credential(&key).unwrap();
         let slot = info.slot.clone();
@@ -523,9 +557,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_only_rechecks_credential_after_locked_refresh() {
+    async fn login_only_rechecks_credential_after_locked_refresh() {
         let dir = tempfile::tempdir().unwrap();
-        let info = Arc::new(oauth_only_info());
+        let info = Arc::new(login_only_info());
         for replacement in [
             None,
             Some(Credential::ApiKey {
@@ -551,18 +585,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn credential_sources_follow_auth_order_without_resolving_or_refreshing() {
+    async fn status_follows_auth_order_without_resolving_or_refreshing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
         let mut info = ProviderAuth {
             id: "custom".into(),
+            name: None,
             slot: "loaded/custom".into(),
             config_api_key: Some("!must not execute".into()),
-            env: vec!["EMPTY".into(), "FIRST".into(), "SECOND".into()],
-            requires_key: false,
-            oauth_only: false,
-            request_metadata_keys: Vec::new(),
-            login: None,
+            key: Some(KeyAuth {
+                env: vec!["EMPTY".into(), "FIRST".into(), "SECOND".into()],
+                optional: true,
+            }),
+            login: Some(Arc::new(KeyLogin)),
+            external: None,
         };
         let env = |name: &str| {
             Some(
@@ -574,6 +610,9 @@ mod tests {
                 .to_owned(),
             )
         };
+        let source = async |info: &ProviderAuth, env: &dyn Fn(&str) -> Option<String>| {
+            status(info, store.as_ref(), env).await.unwrap().source
+        };
         store
             .set(
                 &info.slot,
@@ -583,14 +622,17 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            credential_source(&info, store.as_ref(), env).await.unwrap(),
-            CredentialSource::Config
-        );
+        assert_eq!(source(&info, &env).await, Some(CredentialSource::Config));
         info.config_api_key = None;
+        assert_eq!(source(&info, &env).await, Some(CredentialSource::ApiKey));
+        // A blank stored key is not used by a request, so it does not count as signed in.
+        store
+            .set(&info.slot, Credential::ApiKey { key: String::new() })
+            .await
+            .unwrap();
         assert_eq!(
-            credential_source(&info, store.as_ref(), env).await.unwrap(),
-            CredentialSource::ApiKey
+            source(&info, &env).await,
+            Some(CredentialSource::Env("FIRST".into()))
         );
         let expired = Credential::Oauth {
             access: "expired".into(),
@@ -601,28 +643,17 @@ mod tests {
             extra: Default::default(),
         };
         store.set(&info.slot, expired.clone()).await.unwrap();
-        assert_eq!(
-            credential_source(&info, store.as_ref(), env).await.unwrap(),
-            CredentialSource::Oauth
-        );
+        assert_eq!(source(&info, &env).await, Some(CredentialSource::Oauth));
         assert_eq!(store.get(&info.slot).await.unwrap(), Some(expired));
         store.remove(&info.slot).await.unwrap();
         assert_eq!(
-            credential_source(&info, store.as_ref(), env).await.unwrap(),
-            CredentialSource::Env("FIRST".into())
+            source(&info, &env).await,
+            Some(CredentialSource::Env("FIRST".into()))
         );
-        assert_eq!(
-            credential_source(&info, store.as_ref(), |_| Some(String::new()))
-                .await
-                .unwrap(),
-            CredentialSource::None
-        );
-        assert_eq!(
-            credential_source(&info, store.as_ref(), |_| None)
-                .await
-                .unwrap(),
-            CredentialSource::None
-        );
+        assert_eq!(source(&info, &|_| Some(String::new())).await, None);
+        let none = status(&info, store.as_ref(), |_| None).await.unwrap();
+        assert_eq!(none.state, AuthState::NotNeeded);
+        assert!(!none.actions.logout);
 
         let models = Models::load(ModelsOptions {
             cache_dir: None,
@@ -634,19 +665,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            models.credential_source("custom").await.unwrap(),
-            CredentialSource::None
+            models.status("custom").await.unwrap(),
+            ProviderStatus {
+                state: AuthState::NotNeeded,
+                source: None,
+                actions: AuthActions {
+                    set_key: true,
+                    login: false,
+                    logout: false,
+                },
+            }
         );
         assert!(matches!(
-            models.credential_source("unknown").await,
+            models.status("unknown").await,
             Err(Error::Config(message)) if message == "unknown provider: unknown"
         ));
         let providers = models.providers();
         assert!(providers.windows(2).all(|pair| pair[0].id < pair[1].id));
         let custom = providers.iter().find(|info| info.id == "custom").unwrap();
-        assert!(custom.env.is_empty());
-        assert!(!custom.requires_key);
-        assert!(!custom.login);
-        assert!(providers.iter().all(|info| !info.login));
+        assert_eq!(
+            custom.auth,
+            vec![crate::AuthMethodInfo::Key(KeyAuth {
+                env: vec![],
+                optional: true
+            })]
+        );
     }
 }

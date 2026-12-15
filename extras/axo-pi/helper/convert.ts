@@ -5,30 +5,19 @@ import type {
   AssistantBlock_Deserialize, AssistantBlock_Serialize, AssistantEventInput, AssistantMessage_Deserialize,
   AssistantMessage_Serialize, Message_Serialize, Model, ProviderFailure_Deserialize, SimpleStreamOptions_Serialize,
   StopReason, TranscriptToolSupport, Usage_Deserialize, Usage_Serialize, Value,
-} from "@axo/extension-sdk";
+} from "../../../packages/axo-extension-sdk/bindings.ts";
 import type {
   Api, AssistantMessage as PiAssistantMessage, AssistantMessageEvent, JsonObject, Message as PiMessage,
   Model as PiModel, ProviderResponse, SimpleStreamOptions as PiOptions, Usage as PiUsage,
 } from "@earendil-works/pi-ai";
 
-/** The axo provider this extension serves; its models are `<pi provider>/<pi model>`. */
-export const PROVIDER = "pi";
+/** axo's provider for pi provider `x` is `pi-x`. */
+const PREFIX = "pi-";
 const API = "provider-encoded";
 
 type PiBlock = PiAssistantMessage["content"][number];
 
 // ---- Models ----
-
-/** axo's ID of a pi model: `<pi provider>/<pi model>`. */
-export function axoId(model: { provider: string; id: string }): string {
-  return `${model.provider}/${model.id}`;
-}
-
-/** The pi provider and model an axo ID names; the model ID may itself contain `/`. */
-export function splitId(id: string): [provider: string, model: string] {
-  const at = id.indexOf("/");
-  return at < 0 ? ["", id] : [id.slice(0, at), id.slice(at + 1)];
-}
 
 /**
  * How pi's adapter for this model takes tool-list changes, read from the same row flags the
@@ -57,7 +46,7 @@ export function toolChanges(model: PiModel<Api>): TranscriptToolSupport {
 const positive = (seconds: number | undefined) => (seconds !== undefined && seconds > 0 ? seconds : undefined);
 
 /**
- * A pi model as an axo model of provider `pi`. Prices that are all zero mean pi does not know
+ * A pi model as an axo model of provider `pi-<pi provider>`, under pi's own model ID. Prices that are all zero mean pi does not know
  * them (a subscription, a local server), which axo expresses by having no price at all.
  */
 export function axoModel(model: PiModel<Api>): Model {
@@ -66,10 +55,10 @@ export function axoModel(model: PiModel<Api>): Model {
   const short = positive(model.promptCache?.short);
   const long = positive(model.promptCache?.long);
   return {
-    id: axoId(model),
+    id: model.id,
     name: model.name,
     api: API,
-    provider: PROVIDER,
+    provider: PREFIX + model.provider,
     baseUrl: model.baseUrl ?? "",
     reasoning: model.reasoning,
     ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
@@ -78,7 +67,7 @@ export function axoModel(model: PiModel<Api>): Model {
     // axo takes whole numbers and rejects a whole list over one bad row; pi accepts any number.
     contextWindow: Math.trunc(model.contextWindow),
     maxTokens: Math.trunc(model.maxTokens),
-    // Warming replays the request through pi's own one-token refresh; see `provider.ts`.
+    // Warming replays the request through pi's own one-token refresh; see `stream.ts`.
     ...(short !== undefined || long !== undefined ? { promptCache: { short, long, warm: short !== undefined } } : {}),
     toolChanges: toolChanges(model),
     ...(model.rank !== undefined ? { rank: Math.trunc(model.rank) } : {}),
@@ -89,13 +78,16 @@ export function axoModel(model: PiModel<Api>): Model {
 /** Every model once, in order: axo rejects a whole list over one repeated ID. */
 export function axoModels(models: readonly PiModel<Api>[]): Model[] {
   const seen = new Set<string>();
-  return models.map(axoModel).filter((model) => !seen.has(model.id) && seen.add(model.id));
+  return models.map(axoModel).filter((model) => {
+    const key = `${model.provider}\n${model.id}`;
+    return !seen.has(key) && seen.add(key);
+  });
 }
 
 // ---- Transcript: axo to pi ----
 
-/** The pi identity (`provider`, `id`, `api`) behind an axo model ID of provider `pi`, if pi still has it. */
-export type PiIdentity = (axoModelId: string) => { provider: string; id: string; api: string } | undefined;
+/** The pi identity (`provider`, `id`, `api`) of a pi provider's model, if pi still has it. */
+export type PiIdentity = (provider: string, modelId: string) => { provider: string; id: string; api: string } | undefined;
 
 function piUsage(usage: Usage_Serialize): PiUsage {
   const cost = usage.cost;
@@ -151,7 +143,9 @@ function piBlock(block: AssistantBlock_Serialize): PiBlock {
  * treats as another model's history.
  */
 function piAssistant(message: AssistantMessage_Serialize, identity: PiIdentity): PiAssistantMessage {
-  const own = message.provider === PROVIDER ? identity(message.model) : undefined;
+  const own = message.provider.startsWith(PREFIX)
+    ? identity(message.provider.slice(PREFIX.length), message.model)
+    : undefined;
   return {
     role: "assistant",
     content: message.content.map(piBlock),
@@ -309,7 +303,7 @@ function axoMessage(
   return {
     content,
     api: API,
-    provider: PROVIDER,
+    provider: model.provider,
     model: model.id,
     ...(message.responseModel !== undefined ? { responseModel: message.responseModel } : {}),
     ...(message.responseId !== undefined ? { responseId: message.responseId } : {}),
@@ -333,7 +327,7 @@ export function errorEvent(model: Readonly<Model>, errorMessage: string, failure
     message: {
       content: [],
       api: API,
-      provider: PROVIDER,
+      provider: model.provider,
       model: model.id,
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       stopReason: "error",

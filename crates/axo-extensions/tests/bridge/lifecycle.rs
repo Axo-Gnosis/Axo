@@ -21,7 +21,7 @@ use super::{
 pub const CASES: &[Case] = &[
     case!(cold_until_a_callback_is_needed_then_rewrites_reach_http),
     case!(logins_and_refresh_run_through_the_runner),
-    case!(oauth_only_extension_uses_generic_policy),
+    case!(login_only_extension_rejects_keys),
     case!(crash_counts_once_and_the_third_disables_the_group_until_retry),
     case!(load_rejection_spares_its_sibling_and_retry_reloads_it),
     case!(startup_death_fails_the_waiter_then_restarts),
@@ -110,14 +110,14 @@ fn expiring() -> Credential {
     }
 }
 
-async fn oauth_only_extension_uses_generic_policy() {
+async fn login_only_extension_rejects_keys() {
     let host = Host::new().await;
     let http = Http::start();
     let mut row = crate::common::model_json("lab", &http.url);
     row["api"] = serde_json::json!("anthropic-messages");
     let manifest = serde_json::json!({
         "id": "lab-provider", "entry": "index.ts",
-        "providers": [{"id": "lab", "oauthOnly": true, "login": true, "models": [row]}],
+        "providers": [{"id": "lab", "auth": [{"type": "login"}], "models": [row]}],
     });
     host.write_package("root", "lab-provider", &manifest.to_string());
     let extensions = host.manager();
@@ -127,7 +127,7 @@ async fn oauth_only_extension_uses_generic_policy() {
         .unwrap();
     assert!(matches!(
         host.models.set_api_key("lab", "wrong".into()).await,
-        Err(Error::LoginRequired { .. })
+        Err(Error::Auth(text)) if text.contains("does not accept an API key")
     ));
     let slot = host.models.credential_slot("lab").unwrap();
     host.store
@@ -792,7 +792,6 @@ fn flagged_package(host: &Host, extra: serde_json::Value) {
     let mut provider = serde_json::json!({
         "id": "lab",
         "models": [crate::common::model_json("lab", "http://127.0.0.1:9/v1")],
-        "requiresKey": false,
     });
     provider
         .as_object_mut()
@@ -808,7 +807,7 @@ async fn extension_transport_streams_the_response() {
     let host = Host::new().await;
     flagged_package(
         &host,
-        serde_json::json!({"transport": true, "requestMetadataKeys": ["projectId"]}),
+        serde_json::json!({"transport": true, "auth": [{"type": "login", "requestMetadataKeys": ["projectId"]}]}),
     );
     let extensions = host.manager();
     extensions
@@ -931,7 +930,7 @@ async fn extension_lists_models_after_login() {
     let host = Host::new().await;
     flagged_package(
         &host,
-        serde_json::json!({"login": true, "listModels": true, "requiresKey": true, "requestMetadataKeys": ["projectId"]}),
+        serde_json::json!({"listModels": true, "auth": [{"type": "key"}, {"type": "login", "requestMetadataKeys": ["projectId"]}]}),
     );
     let extensions = host.manager();
     extensions

@@ -306,7 +306,7 @@ fn source(host: &Host, http: &Http, sdk: &str, lock: bool) -> PathBuf {
         "id": INSTALLED,
         "sdk": sdk,
         "entry": "index.ts",
-        "providers": [{ "id": "lab", "models": [model_json("lab", &http.url)], "requiresKey": false, "rewrite": true }],
+        "providers": [{ "id": "lab", "models": [model_json("lab", &http.url)], "rewrite": true }],
     });
     std::fs::write(dir.join("extension.json"), manifest.to_string()).unwrap();
     std::fs::write(dir.join("index.ts"), "export default () => ({});\n").unwrap();

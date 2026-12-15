@@ -1,24 +1,28 @@
 [package]
 name = "axo-pi"
 version = "0.0.0"
-description = "pi as an axo model provider: a Bun extension that serves pi's logged-in models through pi's own library"
+description = "pi as axo model providers: one per account pi has on file, served through a private Bun helper running pi's own library"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-
-[dev-dependencies]
 async-trait.workspace = true
 axo.workspace = true
-axo-ai = { workspace = true, features = ["testing"] }
-axo-extensions.workspace = true
+axo-ai.workspace = true
 futures.workspace = true
+rand.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axo-ai = { workspace = true, features = ["testing"] }
+sha2.workspace = true
 
 # Harness-less: listed, and so run, only when `AXO_TEST_BUN` is set.
 [[test]]

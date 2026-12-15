@@ -7,16 +7,17 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Wea
 use tokio::sync::watch;
 
 use crate::api::{ProviderStream, ProviderTransport, RequestRewrite};
-use crate::auth::provider::{LoginInteraction, Provider, ProviderModels, ProviderUsage};
-use crate::auth::resolve::{
-    ProviderAuth, RESERVED_CREDENTIAL_FIELDS, credential_source, resolve_auth,
+use crate::auth::provider::{
+    AuthMethod, ExternalAuth, KeyAuth, LoginInteraction, Provider, ProviderLogin, ProviderModels,
+    ProviderUsage,
 };
-use crate::auth::{Credential, CredentialSource, ModelAuth};
+use crate::auth::resolve::{ProviderAuth, resolve_auth, status};
+use crate::auth::{Credential, ModelAuth, ProviderStatus};
 use crate::error::Error;
 use crate::model::{ApiKind, Model};
 
 use super::build::Loaded;
-use super::{Models, ProviderInfo, ProviderLayer, ProviderOrigin, Shared};
+use super::{AuthMethodInfo, Models, ProviderInfo, ProviderLayer, ProviderOrigin, Shared};
 
 /// A scoped overlay above `Shared`'s base state: its own `register`/`ProviderLayer`s win over
 /// base providers for callers using the scoped `Models`, without affecting base or other scopes.
@@ -121,10 +122,15 @@ impl Published {
             .into_values()
             .map(|(info, usage, origin)| ProviderInfo {
                 id: info.id.clone(),
-                env: info.env.clone(),
-                requires_key: info.requires_key,
-                oauth_only: info.oauth_only,
-                login: info.login.is_some(),
+                name: info.name.clone(),
+                auth: info
+                    .key
+                    .clone()
+                    .map(AuthMethodInfo::Key)
+                    .into_iter()
+                    .chain(info.login.as_ref().map(|_| AuthMethodInfo::Login))
+                    .chain(info.external.as_ref().map(|_| AuthMethodInfo::External))
+                    .collect(),
                 usage,
                 origin,
             })
@@ -374,37 +380,27 @@ impl Registered {
         if owner.is_empty() {
             return Err(Error::Config("credential owner must not be empty".into()));
         }
-        provider.validate()?;
+        let (key, login, external) = provider.checked()?;
         require_stream(&provider.id, &provider.models, provider.stream.is_some())?;
-        if provider.oauth_only && provider.login.is_none() {
-            return Err(Error::Config(format!(
-                "provider {}: OAuth-only requires a login handler",
-                provider.id
-            )));
-        }
         let Provider {
             id,
+            name,
             models,
-            env,
-            requires_key,
-            oauth_only,
-            request_metadata_keys,
-            login,
             rewrite,
             transport,
             stream,
             list_models,
             usage,
+            ..
         } = provider;
         let auth = Arc::new(ProviderAuth {
             id: id.clone(),
+            name,
             slot: format!("{kind}/{owner}/{id}"),
             config_api_key: None,
-            env,
-            requires_key,
-            oauth_only,
-            request_metadata_keys,
+            key,
             login,
+            external,
         });
         Ok((
             id,
@@ -440,26 +436,59 @@ struct Layered {
     unavailable: Option<String>,
 }
 
+/// A provider's sign-in methods by kind: key, login, external.
+type Methods = (
+    Option<KeyAuth>,
+    Option<Arc<dyn ProviderLogin>>,
+    Option<Arc<dyn ExternalAuth>>,
+);
+
 impl Provider {
     /// Checks registration metadata without requiring a bound login callback, so manifests
     /// can use it before activation.
     pub fn validate(&self) -> Result<(), Error> {
+        self.checked().map(drop)
+    }
+
+    /// Validates the provider and returns its sign-in methods by kind.
+    fn checked(&self) -> Result<Methods, Error> {
         let id = &self.id;
         if id.is_empty() || id.contains('/') {
             return Err(Error::Config(format!("invalid provider id: {id:?}")));
         }
-        if self.oauth_only && (!self.requires_key || !self.env.is_empty()) {
-            return Err(Error::Config(format!(
-                "provider {id}: OAuth-only requires a credential and cannot use environment variables"
-            )));
+        let (mut key, mut login, mut external) = (None, None, None);
+        let more_than_one = |kind| {
+            Error::Config(format!(
+                "provider {id}: more than one {kind} sign-in method"
+            ))
+        };
+        for method in &self.auth {
+            match method {
+                AuthMethod::Key(method) => {
+                    if key.replace(method.clone()).is_some() {
+                        return Err(more_than_one("key"));
+                    }
+                    if method.env.iter().any(|name| name.trim().is_empty()) {
+                        return Err(Error::Config(format!(
+                            "provider {id}: empty environment variable name"
+                        )));
+                    }
+                }
+                AuthMethod::Login(method) => {
+                    if login.replace(Arc::clone(method)).is_some() {
+                        return Err(more_than_one("login"));
+                    }
+                }
+                AuthMethod::External(method) => {
+                    if external.replace(Arc::clone(method)).is_some() {
+                        return Err(more_than_one("external"));
+                    }
+                }
+            }
         }
-        if let Some(key) = self
-            .request_metadata_keys
-            .iter()
-            .find(|key| key.is_empty() || RESERVED_CREDENTIAL_FIELDS.contains(&key.as_str()))
-        {
+        if login.is_some() && external.is_some() {
             return Err(Error::Config(format!(
-                "provider {id}: request metadata key {key:?} is empty or a reserved credential field"
+                "provider {id}: a login and an external sign-in cannot be combined"
             )));
         }
         if self.stream.is_some() && (self.rewrite.is_some() || self.transport.is_some()) {
@@ -467,7 +496,8 @@ impl Provider {
                 "provider {id}: a stream replaces rewrite and transport"
             )));
         }
-        validate_models(id, &self.models)
+        validate_models(id, &self.models)?;
+        Ok((key, login, external))
     }
 }
 
@@ -641,24 +671,26 @@ impl Models {
         Ok(self.provider(provider, false)?.slot.clone())
     }
 
-    /// Where the provider's credential would come from now, in auth order.
-    /// Never resolves config values, refreshes OAuth tokens, or validates credentials.
-    pub async fn credential_source(&self, provider: &str) -> Result<CredentialSource, Error> {
+    /// What is configured for `provider`'s sign-in and what the host may offer. Local only:
+    /// never resolves config values, refreshes, or touches the network, and says nothing
+    /// about whether a server would accept the credential.
+    pub async fn status(&self, provider: &str) -> Result<ProviderStatus, Error> {
         let info = self.provider(provider, false)?;
-        credential_source(&info, self.view.shared.credentials.as_ref(), |name| {
+        status(&info, self.view.shared.credentials.as_ref(), |name| {
             std::env::var(name).ok()
         })
         .await
     }
 
-    /// Stores an API key in the winning provider's slot. OAuth-only providers reject keys
-    /// even when they have no models. Use `login` for those providers.
+    /// Stores an API key in the winning provider's slot. A provider without a key method
+    /// fails with `Error::Auth`.
     pub async fn set_api_key(&self, provider: &str, key: String) -> Result<(), Error> {
         let info = self.provider(provider, false)?;
-        if info.oauth_only {
-            return Err(Error::LoginRequired {
-                provider: info.id.clone(),
-            });
+        if info.key.is_none() {
+            return Err(Error::Auth(format!(
+                "provider {} does not accept an API key",
+                info.id
+            )));
         }
         if key.trim().is_empty() {
             return Err(Error::Auth("API key cannot be blank".into()));
@@ -668,24 +700,33 @@ impl Models {
             .credentials
             .set(&info.slot, Credential::ApiKey { key })
             .await?;
-        self.view.shared.forget_usage(&info.slot);
-        self.view.spawn_listing(provider, false);
+        self.credential_changed(&info, provider);
         Ok(())
     }
 
-    /// Runs `provider`'s login through `interaction` and stores the credential. Drop the
-    /// future to cancel. An unavailable provider fails with `Error::ProviderUnavailable`
-    /// before its login starts.
+    /// Runs `provider`'s login through `interaction`: a login method's credential is stored,
+    /// an external method signs in where it keeps its credential. Drop the future to cancel.
+    /// An unavailable provider fails with `Error::ProviderUnavailable` before its login
+    /// starts.
     pub async fn login(
         &self,
         provider: &str,
         interaction: &dyn LoginInteraction,
     ) -> Result<(), Error> {
         let info = self.provider(provider, true)?;
-        let login = info
-            .login
-            .as_ref()
-            .ok_or_else(|| Error::Auth(format!("provider {provider} does not support login")))?;
+        let login = match (&info.login, &info.external) {
+            (Some(login), _) => login,
+            (None, Some(external)) => {
+                external.login(interaction).await?;
+                self.credential_changed(&info, provider);
+                return Ok(());
+            }
+            (None, None) => {
+                return Err(Error::Auth(format!(
+                    "provider {provider} does not support login"
+                )));
+            }
+        };
         let credential = login.login(interaction).await?;
         info.validate_login_credential(&credential)?;
         self.view
@@ -693,9 +734,49 @@ impl Models {
             .credentials
             .set(&info.slot, credential)
             .await?;
+        self.credential_changed(&info, provider);
+        Ok(())
+    }
+
+    /// Signs `provider` out: revokes a stored login through `ProviderLogin::logout` (a failed
+    /// revocation is logged and ignored), removes the stored credential for its current
+    /// origin, and signs an external credential out when it allows that. Drops the runtime
+    /// model list, so the provider shows its static models until it is listed again without a
+    /// credential. When the external sign-out fails, its error is returned and the provider
+    /// is listed again with whatever credential remains. Unknown providers fail with
+    /// `Error::Config`; nothing to remove succeeds. Environment and `models.jsonc` keys are
+    /// untouched; `status` reports what remains.
+    pub async fn logout(&self, provider: &str) -> Result<(), Error> {
+        let info = self.provider(provider, false)?;
+        let credentials = &self.view.shared.credentials;
+        if let (Some(credential @ Credential::Oauth { .. }), Some(login)) =
+            (credentials.get(&info.slot).await?, &info.login)
+            && let Err(error) = login.logout(credential).await
+        {
+            tracing::warn!("provider {provider}: revoking the login failed: {error}");
+        }
+        credentials.remove(&info.slot).await?;
+        let signed_out = match &info.external {
+            Some(external) => {
+                let status = external.status().await;
+                if status.signed_in && status.can_logout {
+                    external.logout().await
+                } else {
+                    Ok(())
+                }
+            }
+            None => Ok(()),
+        };
+        // A listed set belongs to the credential's principal; re-list without it.
+        self.view.shared.forget_listed(&info.slot).await;
+        self.credential_changed(&info, provider);
+        signed_out
+    }
+
+    /// After `provider`'s credential changed: its usage and model list belong to the old one.
+    fn credential_changed(&self, info: &ProviderAuth, provider: &str) {
         self.view.shared.forget_usage(&info.slot);
         self.view.spawn_listing(provider, false);
-        Ok(())
     }
 
     /// Resolve the key, headers, base-URL override and credential metadata for `model`.
@@ -933,6 +1014,7 @@ mod tests {
 
     use super::*;
     use crate::models::ModelsOptions;
+    use crate::testing::fixture_provider;
 
     #[tokio::test]
     async fn base_replacement_and_scoped_registration_make_progress() {
@@ -978,23 +1060,7 @@ mod tests {
             barrier.wait();
             for _ in 0..200 {
                 scope
-                    .register(
-                        "test",
-                        Provider {
-                            stream: None,
-                            id: "local".into(),
-                            models: Vec::new(),
-                            env: Vec::new(),
-                            requires_key: false,
-                            oauth_only: false,
-                            request_metadata_keys: Vec::new(),
-                            login: None,
-                            rewrite: None,
-                            transport: None,
-                            list_models: None,
-                            usage: None,
-                        },
-                    )
+                    .register("test", fixture_provider("local", Vec::new()))
                     .unwrap();
                 assert!(scope.unregister("local"));
             }

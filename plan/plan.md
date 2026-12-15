@@ -290,6 +290,8 @@ Live vendor verification is separate from the bridge's deterministic offline che
 
 Unbuilt: extension providers reporting account usage (a `usage` handler mirroring `ProviderUsage`, like `listModels` mirrors `ProviderModels`); their `Provider::usage` is `None` until a Bun provider needs it.
 
+Provider sign-in follows one model: a provider lists its methods (`Key`, `Login`, `External`) and hosts render from `Models::status`; extension providers declare the same list in `extension.json` `auth`. Not built: several accounts under one provider, expiry in the status (see [design](design.md#data-model-and-providers-axo-ai)), newer Claude endpoints and Codex device-code login.
+
 ### MCP tool adapter
 
 - **Configuration files.** Read the first existing ecosystem project-root file of `.mcp.json`, then `mcp.json`, plus host-supplied user MCP configuration (separate from settings), using the `{ "mcpServers": { name: { command, args, env } | { url, headers } } }` format.

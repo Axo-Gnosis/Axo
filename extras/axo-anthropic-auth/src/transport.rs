@@ -6,11 +6,12 @@ use axo_ai::{Error, Model, ProviderRequest, ProviderResponse, ProviderTransport,
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::json;
 
-use crate::{BASE_URL, PROVIDER};
+use crate::{BASE_URL, bearer};
 
 const SUBSCRIPTION_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 pub(crate) const OAUTH_BETA: &str = "oauth-2025-04-20";
-/// The request headers the subscription endpoint receives; every other one is dropped.
+/// The request headers the subscription endpoint receives besides `authorization`; every
+/// other one is dropped.
 const ALLOWED_HEADERS: [&str; 5] = [
     "anthropic-version",
     "anthropic-beta",
@@ -36,21 +37,15 @@ impl ProviderTransport for AnthropicAuthTransport {
     }
 }
 
-/// The request as sent: fixed destination, allowlisted headers, bearer token, OAuth beta
-/// and the identity system block.
+/// The request as sent: fixed destination, allowlisted headers, the credential's bearer
+/// token, OAuth beta and the identity system block.
 fn outgoing(http: &reqwest::Client, request: &ProviderRequest) -> Result<reqwest::Request, Error> {
-    let login_required = || Error::LoginRequired {
-        provider: PROVIDER.to_owned(),
-    };
-    let token = request
-        .headers
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(login_required)?;
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| Error::Auth("Invalid Claude subscription access token".into()))?;
-    bearer.set_sensitive(true);
+    let bearer = bearer(
+        request
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    )?;
 
     let mut headers = HeaderMap::new();
     for name in ALLOWED_HEADERS {
@@ -126,7 +121,8 @@ mod tests {
                     ("anthropic-beta", "inline-tools-2026-09-15"),
                     ("accept", "application/json"),
                     ("content-type", "application/json"),
-                    ("x-api-key", "synthetic-subscription-access"),
+                    ("authorization", "Bearer synthetic-subscription-access"),
+                    ("x-api-key", "stray-key"),
                     ("x-custom", "injected"),
                     ("host", "attacker.invalid"),
                 ],
@@ -164,7 +160,10 @@ mod tests {
         let sent = outgoing(
             &http,
             &request(
-                &[("anthropic-beta", OAUTH_BETA), ("x-api-key", "token")],
+                &[
+                    ("anthropic-beta", OAUTH_BETA),
+                    ("authorization", "Bearer token"),
+                ],
                 json!({"messages": []}),
             ),
         )
@@ -175,9 +174,9 @@ mod tests {
             json!([{"type": "text", "text": SUBSCRIPTION_IDENTITY}])
         );
 
-        for token in [None, Some(""), Some(" \t")] {
-            let headers: Vec<_> = token
-                .map(|token| ("x-api-key", token))
+        for value in [None, Some(""), Some("Bearer  \t"), Some("token")] {
+            let headers: Vec<_> = value
+                .map(|value| ("authorization", value))
                 .into_iter()
                 .collect();
             assert!(matches!(

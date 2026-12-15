@@ -1,12 +1,11 @@
-// `bun test extras/axo-pi/extension`: the mapping in `convert.ts`, which needs neither pi nor axo.
+// `bun test extras/axo-pi/helper`: the mapping in `convert.ts`, which needs neither pi nor axo.
 
 import { expect, test } from "bun:test";
-import type { Message_Serialize, Model, SimpleStreamOptions_Serialize } from "@axo/extension-sdk";
+import type { Message_Serialize, Model, SimpleStreamOptions_Serialize } from "../../../packages/axo-extension-sdk/bindings.ts";
 import type { Api, AssistantMessage, AssistantMessageEvent, Model as PiModel } from "@earendil-works/pi-ai";
 import {
-  axoEvent, axoModel, axoModels, failureOf, piMessages, piOptions, PROVIDER, splitId, toolChanges,
+  axoEvent, axoModel, axoModels, failureOf, piMessages, piOptions, toolChanges,
 } from "./convert.ts";
-import manifest from "./extension.json";
 
 const piModel = (over: Partial<PiModel<Api>> = {}): PiModel<Api> => ({
   id: "gpt",
@@ -37,13 +36,13 @@ const piReply = (over: Partial<AssistantMessage> = {}): AssistantMessage => ({
   ...over,
 });
 
-test("a pi model becomes a provider-encoded model of provider pi", () => {
+test("a pi model becomes a provider-encoded model of provider pi-<pi provider>", () => {
   const model = axoModel(piModel({ rank: 2, label: "preset", thinkingLevelMap: { off: null, high: "hi" } }));
   expect(model).toEqual({
-    id: "openai-codex/gpt",
+    id: "gpt",
     name: "GPT",
     api: "provider-encoded",
-    provider: "pi",
+    provider: "pi-openai-codex",
     baseUrl: "https://example.invalid",
     reasoning: true,
     thinkingLevelMap: { off: null, high: "hi" },
@@ -54,11 +53,10 @@ test("a pi model becomes a provider-encoded model of provider pi", () => {
     rank: 2,
     label: "preset",
   });
-  expect(splitId("openrouter/anthropic/claude")).toEqual(["openrouter", "anthropic/claude"]);
+  // A model ID may contain `/`; it stays pi's.
+  expect(axoModel(piModel({ provider: "openrouter", id: "anthropic/claude" }))).toMatchObject({ id: "anthropic/claude", provider: "pi-openrouter" });
   // axo takes whole token counts.
   expect(axoModel(piModel({ contextWindow: 1000.5, maxTokens: 99.9, rank: 1.5 }))).toMatchObject({ contextWindow: 1000, maxTokens: 99, rank: 1 });
-  // The manifest declares the provider the models are stamped with.
-  expect(manifest.providers[0].id).toBe(PROVIDER);
 });
 
 test("prices, cache lifetimes and repeated models", () => {
@@ -69,10 +67,8 @@ test("prices, cache lifetimes and repeated models", () => {
   // No short lifetime means nothing to keep warm; a zero lifetime would make axo reject the list.
   expect(axoModel(piModel({ promptCache: { long: 3600, short: 0 } })).promptCache).toEqual({ long: 3600, warm: false });
   expect(axoModel(piModel({ promptCache: {} })).promptCache).toBeUndefined();
-  expect(axoModels([piModel(), piModel({ name: "again" }), piModel({ id: "other", name: "Other" })]).map((model) => model.name)).toEqual([
-    "GPT",
-    "Other",
-  ]);
+  const models = [piModel(), piModel({ name: "again" }), piModel({ id: "other", name: "Other" }), piModel({ provider: "openai", name: "Elsewhere" })];
+  expect(axoModels(models).map((model) => model.name)).toEqual(["GPT", "Other", "Elsewhere"]);
 });
 
 test("tool-change support follows the flags pi's adapters read", () => {
@@ -96,7 +92,7 @@ test("the transcript reaches pi with its own replies restored", () => {
       { type: "text", text: "hi", textSignature: "ts" },
       { type: "toolCall", id: "c1", name: "read", arguments: { path: "a" }, thoughtSignature: "th" },
     ],
-    api: provider === "pi" ? "provider-encoded" : "anthropic-messages",
+    api: provider.startsWith("pi-") ? "provider-encoded" : "anthropic-messages",
     provider,
     model,
     usage,
@@ -113,12 +109,12 @@ test("the transcript reaches pi with its own replies restored", () => {
       timestamp: 1,
     },
     { role: "user", content: [{ type: "text", text: "go" }], timestamp: 2 },
-    assistant("pi", "openai-codex/gpt"),
+    assistant("pi-openai-codex", "gpt"),
     { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }], details: { big: 1 }, isError: false, timestamp: 6 },
-    assistant("pi", "gone/model"),
+    assistant("pi-gone", "model"),
     assistant("anthropic", "claude"),
   ];
-  const identity = (id: string) => (id === "openai-codex/gpt" ? piModel() : undefined);
+  const identity = (provider: string, id: string) => (provider === "openai-codex" && id === "gpt" ? piModel() : undefined);
   const [system, user, own, result, gone, foreign] = piMessages(messages, identity);
 
   expect(system).toEqual({
@@ -154,7 +150,7 @@ test("the transcript reaches pi with its own replies restored", () => {
     timestamp: 6,
   });
   // A reply of a model pi no longer has, and one of another axo provider, stay foreign to pi.
-  expect(gone).toMatchObject({ api: "provider-encoded", provider: "pi", model: "gone/model" });
+  expect(gone).toMatchObject({ api: "provider-encoded", provider: "pi-gone", model: "model" });
   expect(foreign).toMatchObject({ api: "anthropic-messages", provider: "anthropic", model: "claude" });
 });
 
@@ -220,7 +216,7 @@ test("reply events", () => {
     { type: "text", text: "hi", textSignature: "ts" },
     { type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } },
   ];
-  const stamped = { api: "provider-encoded", provider: "pi", model: "openai-codex/gpt", usage, timestamp: 7 };
+  const stamped = { api: "provider-encoded", provider: "pi-openai-codex", model: "gpt", usage, timestamp: 7 };
   expect(events.map((event) => axoEvent(event, model))).toEqual([
     { type: "start", partial: { ...stamped, content: [], stopReason: "stop" } },
     { type: "thinking_start", contentIndex: 0 },

@@ -10,16 +10,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use async_trait::async_trait;
-use axo_ai::testing::{fixture_model, http_header_values, serve_http};
+use axo_ai::testing::{fixture_model, fixture_provider, http_header_values, serve_http};
 use axo_ai::{
-    AccountUsage, Api, ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, Credential,
-    CredentialSource, CredentialStore, DeviceCode, Error, FileCredentialStore, LoginInteraction,
-    LoginPrompt, LoginSelect, Message, Model, ModelAuth, Models, ModelsConfig, ModelsOptions,
-    ModelsRequest, Provider, ProviderLogin, ProviderModels, ProviderOrigin, ProviderRequest,
-    ProviderResponse, ProviderTransport, ProviderUsage, RequestContext, RequestRewrite,
-    ResponsesApi, ServiceTier, SimpleStreamOptions, StopReason, StreamOptions, Streamer,
-    SystemMessage, TextBlock, ThinkingLevel, ToolCall, ToolResultMessage, ToolSpec, Transcript,
-    UsageLimit, UserBlock, is_retryable_error, now_ms, transform_messages,
+    AccountUsage, Api, ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, AuthActions,
+    AuthMethod, AuthMethodInfo, AuthState, Credential, CredentialSource, CredentialStore,
+    DeviceCode, Error, ExternalAuth, ExternalStatus, FileCredentialStore, KeyAuth,
+    LoginInteraction, LoginPrompt, LoginSelect, Message, Model, ModelAuth, Models, ModelsConfig,
+    ModelsOptions, ModelsRequest, Provider, ProviderInfo, ProviderLogin, ProviderModels,
+    ProviderOrigin, ProviderRequest, ProviderResponse, ProviderStatus, ProviderTransport,
+    ProviderUsage, RequestContext, RequestRewrite, ResponsesApi, ServiceTier, SimpleStreamOptions,
+    StopReason, StreamOptions, Streamer, SystemMessage, TextBlock, ThinkingLevel, ToolCall,
+    ToolResultMessage, ToolSpec, Transcript, UsageLimit, UserBlock, is_retryable_error, now_ms,
+    transform_messages,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -49,23 +51,6 @@ fn model(provider: &str, id: &str, api: ApiKind, base_url: &str) -> Model {
     fixture_model(provider, id, id, api, base_url.into(), 200_000)
 }
 
-fn provider(id: &str, models: Vec<Model>) -> Provider {
-    Provider {
-        stream: None,
-        id: id.into(),
-        models,
-        env: Vec::new(),
-        requires_key: false,
-        oauth_only: false,
-        request_metadata_keys: Vec::new(),
-        login: None,
-        rewrite: None,
-        transport: None,
-        list_models: None,
-        usage: None,
-    }
-}
-
 async fn load(dir: &tempfile::TempDir) -> (Models, Arc<FileCredentialStore>) {
     let store = Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
     let models = Models::load(ModelsOptions {
@@ -78,6 +63,27 @@ async fn load(dir: &tempfile::TempDir) -> (Models, Arc<FileCredentialStore>) {
     .await
     .unwrap();
     (models, store)
+}
+
+/// Loads from `dir`'s cached catalog with `config`, never fetching.
+async fn load_cached(dir: &tempfile::TempDir, config: Value) -> Models {
+    Models::load(ModelsOptions {
+        cache_dir: Some(dir.path().to_owned()),
+        extended_context: false,
+        config: serde_json::from_value(config).unwrap(),
+        credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
+        http_client: None,
+    })
+    .await
+    .unwrap()
+}
+
+fn info(models: &Models, id: &str) -> ProviderInfo {
+    models
+        .providers()
+        .into_iter()
+        .find(|info| info.id == id)
+        .unwrap_or_else(|| panic!("no provider {id}"))
 }
 
 /// Streams one request and returns its terminal event.
@@ -211,7 +217,7 @@ async fn rewrite_runs_once_across_http_retry() {
             "host",
             Provider {
                 rewrite: Some(rewrite.clone()),
-                ..provider("scripted", vec![model.clone()])
+                ..fixture_provider("scripted", vec![model.clone()])
             },
         )
         .unwrap();
@@ -288,10 +294,12 @@ async fn scripted_provider_logs_in_refreshes_and_rewrites() {
         .register(
             "host",
             Provider {
-                requires_key: true,
-                login: Some(login.clone()),
+                auth: vec![
+                    AuthMethod::Key(KeyAuth::default()),
+                    AuthMethod::Login(login.clone()),
+                ],
                 rewrite: Some(Arc::new(ScriptedRewrite)),
-                ..provider(
+                ..fixture_provider(
                     "scripted",
                     apis.iter()
                         .map(|(id, api)| model("scripted", id, *api, "http://127.0.0.1:9"))
@@ -303,8 +311,12 @@ async fn scripted_provider_logs_in_refreshes_and_rewrites() {
     let slot = models.credential_slot("scripted").unwrap();
 
     // 1. The registration is visible.
-    let info = models.providers();
-    assert!(info.iter().any(|info| info.id == "scripted" && info.login));
+    let listed = models.providers();
+    assert!(
+        listed
+            .iter()
+            .any(|info| info.id == "scripted" && info.auth.contains(&AuthMethodInfo::Login))
+    );
     assert!(models.find("scripted/anthropic").is_some());
 
     // 2. Login runs through the interaction and stores the credential.
@@ -405,19 +417,12 @@ async fn scripted_provider_logs_in_refreshes_and_rewrites() {
         )
         .await
         .unwrap();
-    let origin = |models: &Models| {
-        models
-            .providers()
-            .into_iter()
-            .find(|info| info.id == "loaded")
-            .unwrap()
-            .origin
-    };
+    let origin = |models: &Models| info(models, "loaded").origin;
     assert_eq!(origin(&models), ProviderOrigin::Loaded);
     models
         .register(
             "host",
-            provider(
+            fixture_provider(
                 "loaded",
                 vec![model(
                     "loaded",
@@ -438,7 +443,7 @@ async fn scripted_provider_logs_in_refreshes_and_rewrites() {
 }
 
 #[tokio::test]
-async fn config_base_url_beats_the_credential() {
+async fn stored_logins_apply_only_through_a_login_method() {
     let (url, server) = server(1);
     let dir = tempfile::tempdir().unwrap();
     let (models, store) = load(&dir).await;
@@ -460,19 +465,33 @@ async fn config_base_url_beats_the_credential() {
     .unwrap();
     models.reload(config, false).await.unwrap();
     let model = models.find("scripted/only").unwrap();
+    // A `models.jsonc` provider has no login, so the stored one is not used.
     assert_eq!(models.auth(&model).await.unwrap().base_url, None);
     assert_server_error("scripted/only", stream(&models, &model).await);
     let requests = server.join().unwrap();
     assert_eq!(
         http_header_values(&requests[0].0, "authorization").next(),
-        Some("Bearer access")
+        Some("fabricated-config-header")
     );
 
     models.reload(ModelsConfig::default(), false).await.unwrap();
+    let login = Arc::new(ScriptedLogin {
+        base_url: credential_url.into(),
+        refreshes: AtomicUsize::new(0),
+    });
     models
-        .register("host", provider("scripted", vec![model.clone()]))
+        .register(
+            "host",
+            Provider {
+                auth: vec![AuthMethod::Login(login)],
+                ..fixture_provider("scripted", vec![model.clone()])
+            },
+        )
         .unwrap();
-    assert_eq!(models.auth(&model).await.unwrap().base_url, None);
+    assert!(matches!(
+        models.auth(&model).await,
+        Err(Error::LoginRequired { .. })
+    ));
     let slot = models.credential_slot("scripted").unwrap();
     store.set(&slot, credential).await.unwrap();
     assert_eq!(
@@ -518,7 +537,7 @@ async fn failed_rewrite_ends_the_stream_without_sending() {
                 "host",
                 Provider {
                     rewrite: Some(Arc::new(rewrite)),
-                    ..provider("scripted", vec![model.clone()])
+                    ..fixture_provider("scripted", vec![model.clone()])
                 },
             )
             .unwrap();
@@ -554,7 +573,7 @@ async fn reload_keeps_registrations_and_survives_bad_config() {
     models
         .register(
             "host",
-            provider(
+            fixture_provider(
                 "scripted",
                 vec![model("scripted", "only", ApiKind::OpenAiCompletions, &url)],
             ),
@@ -583,6 +602,69 @@ async fn reload_keeps_registrations_and_survives_bad_config() {
     ));
     assert!(models.find("custom/one").is_some());
     assert!(models.find("scripted/only").is_some());
+}
+
+#[tokio::test]
+async fn scripted_requests_follow_the_live_registry() {
+    use axo_ai::testing::{ScriptedApi, ScriptedTurn, reply_text, serve_scripted};
+
+    fn reply(event: AssistantEvent) -> String {
+        match event {
+            AssistantEvent::Done { message, .. } => match &message.content[..] {
+                [AssistantBlock::Text { text, .. }] => text.clone(),
+                other => panic!("unexpected content: {other:?}"),
+            },
+            other => panic!("expected a scripted reply, got {other:?}"),
+        }
+    }
+    let config = |models: &str| {
+        ModelsConfig::parse_jsonc(&format!(
+            r#"{{"providers":{{"test":{{
+                "api":"openai-completions","baseUrl":"http://127.0.0.1:9","models":[{models}]
+            }}}}}}"#
+        ))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (models, _) = load(&dir).await;
+    models.reload(config(r#"{"id":"m"}"#), false).await.unwrap();
+    let mut native = fixture_provider(
+        "native",
+        vec![model(
+            "native",
+            "n",
+            ApiKind::OpenAiCompletions,
+            "http://127.0.0.1:9",
+        )],
+    );
+    native.auth = vec![AuthMethod::Key(KeyAuth::default())];
+    models.register("host", native).unwrap();
+    let before = models.providers();
+
+    let api = Arc::new(ScriptedApi::new(vec![
+        ScriptedTurn::Reply(reply_text("one")),
+        ScriptedTurn::Reply(reply_text("two")),
+    ]));
+    serve_scripted(&models, api.clone());
+
+    // Providers keep their registration and metadata.
+    assert_eq!(models.providers(), before);
+    let info = before.iter().find(|info| info.id == "native").unwrap();
+    assert_eq!(info.auth, [AuthMethodInfo::Key(KeyAuth::default())]);
+    assert_eq!(info.origin, ProviderOrigin::Registered);
+
+    // A provider that needs a key is answered by the script with none stored.
+    let native_model = models.find("native/n").unwrap();
+    assert_eq!(reply(stream(&models, &native_model).await), "one");
+
+    // A reload's new models reach the script.
+    models
+        .reload(config(r#"{"id":"m"},{"id":"m2"}"#), false)
+        .await
+        .unwrap();
+    let m2 = models.find("test/m2").unwrap();
+    assert_eq!(reply(stream(&models, &m2).await), "two");
+    assert_eq!(api.requests().len(), 2);
 }
 
 /// Asserts a terminal, non-retryable `provider_unavailable` failure naming `reason`.
@@ -620,7 +702,7 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
         "http://127.0.0.1:9",
     );
     models
-        .register("host", provider("lab", vec![native]))
+        .register("host", fixture_provider("lab", vec![native]))
         .unwrap();
     const BAD_FACTORS: [f64; 4] = [0.0, -1.0, f64::NAN, f64::INFINITY];
     const DIAGNOSTIC: &str = "serviceTiers: multipliers must be positive numbers";
@@ -629,7 +711,7 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
         let mut bad = native.clone();
         bad.service_tiers.insert(ServiceTier::Fast, factor);
         assert!(
-            matches!(models.register("host", provider("lab", vec![bad])),
+            matches!(models.register("host", fixture_provider("lab", vec![bad])),
             Err(Error::Config(message)) if message == DIAGNOSTIC)
         );
         assert_eq!(models.find("lab/native").as_ref(), Some(&native));
@@ -642,30 +724,14 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
     assert_eq!(a.hidden("nothing"), None);
     a.replace(vec![(
         "a".into(),
-        provider("lab", vec![a_model.clone()]),
+        fixture_provider("lab", vec![a_model.clone()]),
         None,
     )])
     .unwrap();
     assert_eq!(models.find("lab/a"), Some(a_model.clone()));
     assert!(models.find("lab/native").is_none());
-    assert_eq!(
-        models
-            .providers()
-            .iter()
-            .find(|info| info.id == "lab")
-            .unwrap()
-            .origin,
-        ProviderOrigin::Layer
-    );
-    assert_eq!(
-        models
-            .providers()
-            .iter()
-            .find(|info| info.id == "loaded")
-            .unwrap()
-            .origin,
-        ProviderOrigin::Loaded
-    );
+    assert_eq!(info(&models, "lab").origin, ProviderOrigin::Layer);
+    assert_eq!(info(&models, "loaded").origin, ProviderOrigin::Loaded);
 
     let b = models.provider_layer();
     assert_eq!(b.hidden("lab"), Some(ProviderOrigin::Layer));
@@ -676,7 +742,7 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
         .unwrap();
     b.replace(vec![(
         "b".into(),
-        provider("lab", vec![b_model.clone()]),
+        fixture_provider("lab", vec![b_model.clone()]),
         None,
     )])
     .unwrap();
@@ -708,36 +774,36 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
     );
     assert!(matches!(
         b.replace(vec![
-            ("a".into(), provider("fresh", Vec::new()), None),
-            ("b".into(), provider("lab", vec![stray]), None),
+            ("a".into(), fixture_provider("fresh", Vec::new()), None),
+            ("b".into(), fixture_provider("lab", vec![stray]), None),
         ]),
         Err(Error::Config(_))
     ));
     assert!(matches!(
         b.replace(vec![
-            ("a".into(), provider("fresh", Vec::new()), None),
-            ("b".into(), provider("fresh", Vec::new()), None),
+            ("a".into(), fixture_provider("fresh", Vec::new()), None),
+            ("b".into(), fixture_provider("fresh", Vec::new()), None),
         ]),
         Err(Error::Config(message)) if message.contains("duplicate provider id")
     ));
     assert!(matches!(
         b.replace(vec![
-            ("a".into(), provider("fresh", Vec::new()), None),
-            (String::new(), provider("lab", Vec::new()), None),
+            ("a".into(), fixture_provider("fresh", Vec::new()), None),
+            (String::new(), fixture_provider("lab", Vec::new()), None),
         ]),
         Err(Error::Config(message)) if message == "credential owner must not be empty"
     ));
     assert!(matches!(
-        models.register("", provider("fresh", Vec::new())),
+        models.register("", fixture_provider("fresh", Vec::new())),
         Err(Error::Config(message)) if message == "credential owner must not be empty"
     ));
     let mut mispriced = b_model.clone();
     mispriced.service_tiers.insert(ServiceTier::Standard, 2.0);
-    let invalid = || provider("lab", vec![mispriced.clone()]);
+    let invalid = || fixture_provider("lab", vec![mispriced.clone()]);
     for result in [
         models.register("host", invalid()),
         b.replace(vec![
-            ("a".into(), provider("fresh", Vec::new()), None),
+            ("a".into(), fixture_provider("fresh", Vec::new()), None),
             ("b".into(), invalid(), None),
         ]),
     ] {
@@ -750,8 +816,8 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
         let mut bad = b_model.clone();
         bad.service_tiers.insert(ServiceTier::Fast, factor);
         assert!(matches!(b.replace(vec![
-            ("a".into(), provider("fresh", Vec::new()), None),
-            ("b".into(), provider("lab", vec![bad]), None),
+            ("a".into(), fixture_provider("fresh", Vec::new()), None),
+            ("b".into(), fixture_provider("lab", vec![bad]), None),
         ]), Err(Error::Config(message)) if message == DIAGNOSTIC));
         assert_eq!(models.find("lab/b").as_ref(), Some(&b_model));
         assert!(!models.providers().iter().any(|info| info.id == "fresh"));
@@ -767,7 +833,7 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
         "http://127.0.0.1:9",
     );
     models
-        .register("host", provider("lab", vec![changed.clone()]))
+        .register("host", fixture_provider("lab", vec![changed.clone()]))
         .unwrap();
     models.reload(ModelsConfig::default(), false).await.unwrap();
     assert!(models.find("lab/changed").is_none());
@@ -782,15 +848,7 @@ async fn provider_layers_stack_over_native_registrations_and_reveal_them() {
     assert!(Arc::ptr_eq(&emptied, &models.all()));
     drop(a);
     assert_eq!(models.find("lab/changed"), Some(changed));
-    assert_eq!(
-        models
-            .providers()
-            .iter()
-            .find(|info| info.id == "lab")
-            .unwrap()
-            .origin,
-        ProviderOrigin::Registered
-    );
+    assert_eq!(info(&models, "lab").origin, ProviderOrigin::Registered);
     assert!(models.find("lab/a").is_none());
     assert!(models.find("lab/native").is_none());
     drop(b);
@@ -825,10 +883,12 @@ async fn unavailable_layer_provider_stays_selectable_and_fails_before_auth() {
         .replace(vec![(
             "extension/lab".into(),
             Provider {
-                requires_key: true,
-                login: Some(Arc::new(UnreachableLogin)),
+                auth: vec![
+                    AuthMethod::Key(KeyAuth::default()),
+                    AuthMethod::Login(Arc::new(UnreachableLogin)),
+                ],
                 rewrite: Some(Arc::new(FailingRewrite::Auth)),
-                ..provider("lab", vec![lab.clone()])
+                ..fixture_provider("lab", vec![lab.clone()])
             },
             Some(reason.into()),
         )])
@@ -890,9 +950,8 @@ async fn interrupted_refresh_keeps_its_typed_error_through_the_store() {
         .replace(vec![(
             "extension/lab".into(),
             Provider {
-                requires_key: true,
-                login: Some(Arc::new(InterruptedRefresh)),
-                ..provider("lab", vec![lab.clone()])
+                auth: vec![AuthMethod::Login(Arc::new(InterruptedRefresh))],
+                ..fixture_provider("lab", vec![lab.clone()])
             },
             None,
         )])
@@ -932,17 +991,20 @@ async fn credential_slots_follow_the_origin_not_the_winner() {
         refreshes: AtomicUsize::new(0),
     });
     let entry = || Provider {
-        login: Some(login.clone()),
-        ..provider("lab", vec![model.clone()])
+        auth: vec![
+            AuthMethod::Key(KeyAuth {
+                env: vec![],
+                optional: true,
+            }),
+            AuthMethod::Login(login.clone()),
+        ],
+        ..fixture_provider("lab", vec![model.clone()])
     };
     let key = |value: &str| Credential::ApiKey { key: value.into() };
     let fresh_slot = async |expected: &str| {
         let slot = models.credential_slot("lab").unwrap();
         assert_eq!(slot, expected);
-        assert_eq!(
-            models.credential_source("lab").await.unwrap(),
-            CredentialSource::None
-        );
+        assert_eq!(models.status("lab").await.unwrap().source, None);
         slot
     };
 
@@ -1020,10 +1082,10 @@ async fn credential_slots_follow_the_origin_not_the_winner() {
     ));
     assert!(models.unregister("lab"));
     assert_eq!(models.credential_slot("lab").unwrap(), loaded);
-    assert_eq!(
-        models.credential_source("lab").await.unwrap(),
-        CredentialSource::Oauth
-    );
+    // The loaded provider has no login, so its stored login is kept but unused.
+    let status = models.status("lab").await.unwrap();
+    assert_eq!(status.source, None);
+    assert!(status.actions.logout);
     assert_eq!(store.get(&loaded).await.unwrap(), Some(expired));
     assert_eq!(store.get("lab").await.unwrap(), Some(key("ambiguous")));
 }
@@ -1044,22 +1106,21 @@ impl ProviderLogin for ApiKeyLogin {
 }
 
 #[tokio::test]
-async fn oauth_only_policy_follows_the_winning_provider() {
+async fn login_only_policy_follows_the_winning_provider() {
     let dir = tempfile::tempdir().unwrap();
     let (models, store) = load(&dir).await;
     let (url, server) = server(1);
     let lab = model("lab", "only", ApiKind::AnthropicMessages, &url);
     let interaction = ScriptedInteraction::default();
-    let registration = || Provider {
-        requires_key: true,
-        ..provider("lab", vec![lab.clone()])
-    };
     models
         .register(
             "host",
             Provider {
-                login: Some(Arc::new(ApiKeyLogin)),
-                ..registration()
+                auth: vec![
+                    AuthMethod::Key(KeyAuth::default()),
+                    AuthMethod::Login(Arc::new(ApiKeyLogin)),
+                ],
+                ..fixture_provider("lab", vec![lab.clone()])
             },
         )
         .unwrap();
@@ -1075,19 +1136,14 @@ async fn oauth_only_policy_follows_the_winning_provider() {
         Some("from-login")
     );
 
-    let oauth_only = || Provider {
-        oauth_only: true,
-        ..registration()
-    };
-    assert!(models.register("invalid", oauth_only()).is_err());
     let layer = models.provider_layer();
     let replace = |login: Arc<dyn ProviderLogin>| {
         layer
             .replace(vec![(
                 "ext/lab".into(),
                 Provider {
-                    login: Some(login),
-                    ..oauth_only()
+                    auth: vec![AuthMethod::Login(login)],
+                    ..fixture_provider("lab", vec![lab.clone()])
                 },
                 None,
             )])
@@ -1099,11 +1155,11 @@ async fn oauth_only_policy_follows_the_winning_provider() {
         models
             .providers()
             .iter()
-            .any(|info| info.id == "lab" && info.oauth_only)
+            .any(|info| info.id == "lab" && info.auth == [AuthMethodInfo::Login])
     );
     assert!(matches!(
         models.set_api_key("lab", "forbidden".into()).await,
-        Err(Error::LoginRequired { .. })
+        Err(Error::Auth(message)) if message == "provider lab does not accept an API key"
     ));
     assert!(models.login("lab", &interaction).await.is_err());
     assert_eq!(store.get(&slot).await.unwrap(), None);
@@ -1127,8 +1183,8 @@ async fn oauth_only_policy_follows_the_winning_provider() {
     }));
     models.login("lab", &interaction).await.unwrap();
     assert_eq!(
-        models.credential_source("lab").await.unwrap(),
-        CredentialSource::Oauth
+        models.status("lab").await.unwrap().source,
+        Some(CredentialSource::Oauth)
     );
     assert_server_error("lab", stream(&models, &lab).await);
     let (head, body) = server.join().unwrap().pop().unwrap();
@@ -1152,7 +1208,7 @@ async fn keyless_responses_rewrite_reaches_http() {
             "host",
             Provider {
                 rewrite: Some(Arc::new(ScriptedRewrite)),
-                ..provider("lab", vec![model.clone()])
+                ..fixture_provider("lab", vec![model.clone()])
             },
         )
         .unwrap();
@@ -1171,9 +1227,9 @@ async fn keyless_responses_rewrite_reaches_http() {
         .register(
             "host",
             Provider {
-                requires_key: true,
+                auth: vec![AuthMethod::Key(KeyAuth::default())],
                 rewrite: Some(Arc::new(FailingRewrite::Auth)),
-                ..provider("lab", vec![model.clone()])
+                ..fixture_provider("lab", vec![model.clone()])
             },
         )
         .unwrap();
@@ -1207,7 +1263,7 @@ async fn responses_send_prompt_as_leading_developer_item() {
     models
         .register(
             "host",
-            provider("lab", vec![flagged.clone(), plain.clone()]),
+            fixture_provider("lab", vec![flagged.clone(), plain.clone()]),
         )
         .unwrap();
     let system = |text: &str| {
@@ -1355,7 +1411,7 @@ async fn transport_owns_the_exchange() {
             "host",
             Provider {
                 transport: Some(transport.clone()),
-                ..provider(
+                ..fixture_provider(
                     "carried",
                     wires
                         .iter()
@@ -1788,7 +1844,7 @@ impl ProviderModels for MetadataFixture {
 #[async_trait]
 impl ProviderLogin for MetadataFixture {
     async fn login(&self, _: &dyn LoginInteraction) -> Result<Credential, Error> {
-        // An allowlisted extra that is not a string.
+        // A `projectId` that is not a string, which `auth` below rejects.
         Ok(Credential::Oauth {
             access: "login-access".into(),
             refresh: "login-refresh".into(),
@@ -1818,6 +1874,21 @@ impl ProviderLogin for MetadataFixture {
             extra,
         })
     }
+
+    /// Passes a string `projectId` extra as credential metadata.
+    fn auth(&self, credential: &Credential) -> Result<ModelAuth, Error> {
+        let mut auth = axo_ai::login_auth(credential)?;
+        if let Credential::Oauth { extra, .. } = credential
+            && let Some(value) = extra.get("projectId")
+        {
+            let value = value
+                .as_str()
+                .ok_or_else(|| Error::Auth("metadata must be a string".into()))?;
+            auth.credential_metadata
+                .insert("projectId".to_owned(), value.to_owned());
+        }
+        Ok(auth)
+    }
 }
 
 #[tokio::test]
@@ -1837,11 +1908,16 @@ async fn credential_metadata_follows_the_selected_refreshed_slot() {
     });
     let transport = Arc::new(ScriptedTransport::default());
     let entry = || Provider {
-        request_metadata_keys: vec!["projectId".into(), "notPresent".into()],
-        login: Some(fixture.clone()),
+        auth: vec![
+            AuthMethod::Key(KeyAuth {
+                env: vec![],
+                optional: true,
+            }),
+            AuthMethod::Login(fixture.clone()),
+        ],
         list_models: Some(fixture.clone()),
         transport: Some(transport.clone()),
-        ..provider("lab", vec![row.clone()])
+        ..fixture_provider("lab", vec![row.clone()])
     };
     let seed = |access: &str, expires, project: Value| Credential::Oauth {
         access: access.into(),
@@ -1961,6 +2037,18 @@ async fn credential_metadata_follows_the_selected_refreshed_slot() {
             .get("credentialMetadata")
             .is_none()
     );
+
+    // A login whose credential `ProviderLogin::auth` rejects leaves the stored one alone.
+    assert!(matches!(
+        models.login("lab", &ScriptedInteraction::default()).await,
+        Err(Error::Auth(_))
+    ));
+    assert_eq!(
+        store.get(&slot).await.unwrap(),
+        Some(Credential::ApiKey {
+            key: "stored-key".into()
+        })
+    );
 }
 
 /// Lists two models, or fails, or returns a list naming another provider.
@@ -2008,28 +2096,19 @@ async fn listed_models_replace_the_static_list() {
     // An empty cached catalog keeps the load offline.
     std::fs::write(dir.path().join("models.dev.v2.json"), "{}").unwrap();
     let load = async || {
-        Models::load(ModelsOptions {
-            cache_dir: Some(dir.path().to_owned()),
-            extended_context: false,
-            config: serde_json::from_value(json!({
-                "refreshInterval": 0, "catalogUrl": "http://127.0.0.1:9/api.json"
-            }))
-            .unwrap(),
-            credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
-            http_client: None,
-        })
+        load_cached(
+            &dir,
+            json!({"refreshInterval": 0, "catalogUrl": "http://127.0.0.1:9/api.json"}),
+        )
         .await
-        .unwrap()
     };
     let lister = |listing: Arc<ScriptedModels>| Provider {
-        requires_key: true,
-        login: Some(Arc::new(ScriptedLogin {
+        auth: vec![AuthMethod::Login(Arc::new(ScriptedLogin {
             base_url: "http://127.0.0.1:9".into(),
             refreshes: AtomicUsize::new(0),
-        })),
+        }))],
         list_models: Some(listing),
-        usage: None,
-        ..provider(
+        ..fixture_provider(
             "lister",
             vec![model(
                 "lister",
@@ -2179,10 +2258,10 @@ async fn usage_merges_fetched_and_observed_limits() {
         .register(
             "host",
             Provider {
-                requires_key: true,
+                auth: vec![AuthMethod::Key(KeyAuth::default())],
                 transport: Some(Arc::new(MeteredTransport)),
                 usage: Some(usage.clone()),
-                ..provider(
+                ..fixture_provider(
                     "metered",
                     vec![model(
                         "metered",
@@ -2195,11 +2274,7 @@ async fn usage_merges_fetched_and_observed_limits() {
         )
         .unwrap();
     let mut changes = models.subscribe_usage();
-    let metered_info = models
-        .providers()
-        .into_iter()
-        .find(|info| info.id == "metered")
-        .unwrap();
+    let metered_info = info(&models, "metered");
     assert!(metered_info.usage);
     assert!(
         models
@@ -2268,53 +2343,6 @@ async fn usage_merges_fetched_and_observed_limits() {
     models.set_api_key("metered", "key-2".into()).await.unwrap();
     models.refresh_usage("metered").await.unwrap();
     assert_eq!(usage.fetches.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn request_metadata_keys_reject_reserved_names_and_non_string_logins() {
-    let dir = tempfile::tempdir().unwrap();
-    let (models, store) = load(&dir).await;
-    let row = model(
-        "lab",
-        "only",
-        ApiKind::GoogleGenerativeAi,
-        "https://unreachable.invalid",
-    );
-    let (listed, _listings) = tokio::sync::mpsc::unbounded_channel();
-    let fixture = Arc::new(MetadataFixture {
-        row: row.clone(),
-        listed,
-    });
-    let entry = |keys: &[&str]| Provider {
-        request_metadata_keys: keys.iter().map(|key| (*key).into()).collect(),
-        login: Some(fixture.clone()),
-        ..provider("lab", vec![row.clone()])
-    };
-    for keys in [&["refresh"][..], &[""]] {
-        assert!(matches!(
-            models.register("host", entry(keys)),
-            Err(Error::Config(_))
-        ));
-        assert!(matches!(
-            models
-                .provider_layer()
-                .replace(vec![("addon".into(), entry(keys), None)]),
-            Err(Error::Config(_))
-        ));
-    }
-
-    // A login whose allowlisted extra is not a string leaves the stored credential alone.
-    models.register("host", entry(&["projectId"])).unwrap();
-    let slot = models.credential_slot("lab").unwrap();
-    let working = Credential::ApiKey {
-        key: "working".into(),
-    };
-    store.set(&slot, working.clone()).await.unwrap();
-    assert!(matches!(
-        models.login("lab", &ScriptedInteraction::default()).await,
-        Err(Error::Auth(_))
-    ));
-    assert_eq!(store.get(&slot).await.unwrap(), Some(working));
 }
 
 #[tokio::test]
@@ -2405,4 +2433,404 @@ async fn responses_carry_effort_in_configuration_updates_and_session_headers() {
     assert_eq!(message.provider_thinking_level, None);
     assert!(request.headers.get("session-id").is_none());
     assert!(request.body.get("prompt_cache_key").is_none());
+}
+
+/// A credential kept in a lab keychain: signed in while the flag is set.
+#[derive(Default)]
+struct LabKeychain {
+    signed_in: std::sync::atomic::AtomicBool,
+    logouts: AtomicUsize,
+}
+
+#[async_trait]
+impl ExternalAuth for LabKeychain {
+    async fn status(&self) -> ExternalStatus {
+        ExternalStatus {
+            signed_in: self.signed_in.load(Ordering::SeqCst),
+            label: "lab keychain".into(),
+            can_login: true,
+            can_logout: true,
+        }
+    }
+
+    async fn resolve(&self) -> Result<Option<ModelAuth>, Error> {
+        Ok(self.signed_in.load(Ordering::SeqCst).then(|| ModelAuth {
+            headers: BTreeMap::from([("authorization".into(), "Bearer lab-token".into())]),
+            ..ModelAuth::default()
+        }))
+    }
+
+    async fn login(&self, interaction: &dyn LoginInteraction) -> Result<(), Error> {
+        interaction.progress("keychain").await;
+        self.signed_in.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn logout(&self) -> Result<(), Error> {
+        self.logouts.fetch_add(1, Ordering::SeqCst);
+        self.signed_in.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Sends one request through `transport`, answered with a 400, and returns its headers.
+async fn sent_headers(
+    models: &Models,
+    model: &Model,
+    transport: &ScriptedTransport,
+) -> reqwest::header::HeaderMap {
+    transport
+        .attempts
+        .lock()
+        .unwrap()
+        .push_back(Attempt::Status(400));
+    stream(models, model).await;
+    let (request, _) = transport.seen.lock().unwrap().pop().unwrap();
+    request.headers
+}
+
+#[tokio::test]
+async fn external_auth_resolves_reports_and_signs_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, _) = load(&dir).await;
+    let keychain = Arc::new(LabKeychain::default());
+    let transport = Arc::new(ScriptedTransport::default());
+    let lab = model("lab", "only", ApiKind::AnthropicMessages, "http://unused");
+    models
+        .register(
+            "host",
+            Provider {
+                auth: vec![AuthMethod::External(keychain.clone())],
+                transport: Some(transport.clone()),
+                ..fixture_provider("lab", vec![lab.clone()])
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        models.auth(&lab).await,
+        Err(Error::LoginRequired { provider }) if provider == "lab"
+    ));
+    assert_eq!(
+        models.status("lab").await.unwrap(),
+        ProviderStatus {
+            state: AuthState::SignedOut,
+            source: None,
+            actions: AuthActions {
+                set_key: false,
+                login: true,
+                logout: false,
+            },
+        }
+    );
+    assert_eq!(info(&models, "lab").auth, [AuthMethodInfo::External]);
+
+    let interaction = ScriptedInteraction::default();
+    models.login("lab", &interaction).await.unwrap();
+    assert_eq!(*interaction.events.lock().unwrap(), ["progress keychain"]);
+    let status = models.status("lab").await.unwrap();
+    assert_eq!(status.state, AuthState::SignedIn);
+    assert_eq!(
+        status.source,
+        Some(CredentialSource::External("lab keychain".into()))
+    );
+    assert!(status.actions.logout);
+    let headers = sent_headers(&models, &lab, &transport).await;
+    assert_eq!(headers["authorization"], "Bearer lab-token");
+    assert!(headers["authorization"].is_sensitive());
+    assert!(!headers.contains_key("x-api-key"));
+
+    models.logout("lab").await.unwrap();
+    assert_eq!(keychain.logouts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        models.status("lab").await.unwrap().state,
+        AuthState::SignedOut
+    );
+}
+
+#[tokio::test]
+async fn external_auth_falls_back_to_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, store) = load(&dir).await;
+    let keychain = Arc::new(LabKeychain::default());
+    keychain.signed_in.store(true, Ordering::SeqCst);
+    let lab = model("lab", "only", ApiKind::OpenAiCompletions, "http://unused");
+    // `PATH` is always set, so it stands in for a key in the environment.
+    models
+        .register(
+            "host",
+            Provider {
+                auth: vec![
+                    AuthMethod::External(keychain.clone()),
+                    AuthMethod::Key(KeyAuth {
+                        env: vec!["PATH".into()],
+                        optional: false,
+                    }),
+                ],
+                ..fixture_provider("lab", vec![lab.clone()])
+            },
+        )
+        .unwrap();
+    let source = async || models.status("lab").await.unwrap().source;
+
+    models.set_api_key("lab", "stored".into()).await.unwrap();
+    assert_eq!(
+        models.auth(&lab).await.unwrap().api_key.as_deref(),
+        Some("stored")
+    );
+    assert_eq!(source().await, Some(CredentialSource::ApiKey));
+
+    store
+        .remove(&models.credential_slot("lab").unwrap())
+        .await
+        .unwrap();
+    let auth = models.auth(&lab).await.unwrap();
+    assert_eq!(auth.api_key, None);
+    assert_eq!(auth.headers["authorization"], "Bearer lab-token");
+    assert_eq!(
+        source().await,
+        Some(CredentialSource::External("lab keychain".into()))
+    );
+
+    keychain.signed_in.store(false, Ordering::SeqCst);
+    assert_eq!(
+        models.auth(&lab).await.unwrap().api_key,
+        std::env::var("PATH").ok()
+    );
+    assert_eq!(source().await, Some(CredentialSource::Env("PATH".into())));
+}
+
+/// A login whose token goes in the `authorization` header, and whose revocation fails.
+#[derive(Default)]
+struct BearerLogin {
+    revocations: AtomicUsize,
+}
+
+#[async_trait]
+impl ProviderLogin for BearerLogin {
+    async fn login(&self, _: &dyn LoginInteraction) -> Result<Credential, Error> {
+        Ok(oauth("bearer-access", "r", i64::MAX, "b", "http://unused"))
+    }
+
+    async fn refresh(&self, credential: Credential) -> Result<Credential, Error> {
+        Ok(credential)
+    }
+
+    fn auth(&self, credential: &Credential) -> Result<ModelAuth, Error> {
+        let Credential::Oauth { access, .. } = credential else {
+            return Err(Error::Auth("expected a login".into()));
+        };
+        Ok(ModelAuth {
+            headers: BTreeMap::from([("authorization".into(), format!("Bearer {access}"))]),
+            ..ModelAuth::default()
+        })
+    }
+
+    async fn logout(&self, _credential: Credential) -> Result<(), Error> {
+        self.revocations.fetch_add(1, Ordering::SeqCst);
+        Err(Error::Auth("revocation endpoint is down".into()))
+    }
+}
+
+#[tokio::test]
+async fn login_auth_can_place_the_token_in_a_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, _) = load(&dir).await;
+    let transport = Arc::new(ScriptedTransport::default());
+    let lab = model("lab", "only", ApiKind::AnthropicMessages, "http://unused");
+    models
+        .register(
+            "host",
+            Provider {
+                auth: vec![AuthMethod::Login(Arc::new(BearerLogin::default()))],
+                transport: Some(transport.clone()),
+                ..fixture_provider("lab", vec![lab.clone()])
+            },
+        )
+        .unwrap();
+    models
+        .login("lab", &ScriptedInteraction::default())
+        .await
+        .unwrap();
+    let headers = sent_headers(&models, &lab, &transport).await;
+    assert_eq!(headers["authorization"], "Bearer bearer-access");
+    assert!(headers["authorization"].is_sensitive());
+    assert!(!headers.contains_key("x-api-key"));
+}
+
+#[tokio::test]
+async fn logout_revokes_then_removes_even_when_revocation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, store) = load(&dir).await;
+    let login = Arc::new(BearerLogin::default());
+    models
+        .register(
+            "host",
+            Provider {
+                auth: vec![
+                    AuthMethod::Key(KeyAuth::default()),
+                    AuthMethod::Login(login.clone()),
+                ],
+                ..fixture_provider(
+                    "lab",
+                    vec![model("lab", "only", ApiKind::OpenAiCompletions, "http://x")],
+                )
+            },
+        )
+        .unwrap();
+    let slot = models.credential_slot("lab").unwrap();
+    models
+        .login("lab", &ScriptedInteraction::default())
+        .await
+        .unwrap();
+    models.logout("lab").await.unwrap();
+    assert_eq!(login.revocations.load(Ordering::SeqCst), 1);
+    assert_eq!(store.get(&slot).await.unwrap(), None);
+
+    // A stored key is not a login: nothing to revoke.
+    models.set_api_key("lab", "key".into()).await.unwrap();
+    models.logout("lab").await.unwrap();
+    assert_eq!(login.revocations.load(Ordering::SeqCst), 1);
+    assert_eq!(store.get(&slot).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn status_reports_what_remains_after_sign_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, _) = load(&dir).await;
+    models
+        .register(
+            "host",
+            Provider {
+                auth: vec![AuthMethod::Key(KeyAuth {
+                    env: vec!["PATH".into()],
+                    optional: false,
+                })],
+                ..fixture_provider(
+                    "lab",
+                    vec![model("lab", "only", ApiKind::OpenAiCompletions, "http://x")],
+                )
+            },
+        )
+        .unwrap();
+    models.set_api_key("lab", "stored".into()).await.unwrap();
+    let status = models.status("lab").await.unwrap();
+    assert_eq!(status.source, Some(CredentialSource::ApiKey));
+    assert!(status.actions.logout);
+
+    models.logout("lab").await.unwrap();
+    assert_eq!(
+        models.status("lab").await.unwrap(),
+        ProviderStatus {
+            state: AuthState::SignedIn,
+            source: Some(CredentialSource::Env("PATH".into())),
+            actions: AuthActions {
+                set_key: true,
+                login: false,
+                logout: false,
+            },
+        }
+    );
+}
+
+#[tokio::test]
+async fn invalid_method_combinations_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (models, _) = load(&dir).await;
+    let keychain: Arc<dyn ExternalAuth> = Arc::new(LabKeychain::default());
+    let login: Arc<dyn ProviderLogin> = Arc::new(BearerLogin::default());
+    for (auth, expected) in [
+        (
+            vec![
+                AuthMethod::Key(KeyAuth::default()),
+                AuthMethod::Key(KeyAuth::default()),
+            ],
+            "provider lab: more than one key sign-in method",
+        ),
+        (
+            vec![
+                AuthMethod::Login(login.clone()),
+                AuthMethod::Login(login.clone()),
+            ],
+            "provider lab: more than one login sign-in method",
+        ),
+        (
+            vec![
+                AuthMethod::External(keychain.clone()),
+                AuthMethod::External(keychain.clone()),
+            ],
+            "provider lab: more than one external sign-in method",
+        ),
+        (
+            vec![
+                AuthMethod::Login(login.clone()),
+                AuthMethod::External(keychain.clone()),
+            ],
+            "provider lab: a login and an external sign-in cannot be combined",
+        ),
+        (
+            vec![AuthMethod::Key(KeyAuth {
+                env: vec!["LAB_KEY".into(), " ".into()],
+                optional: false,
+            })],
+            "provider lab: empty environment variable name",
+        ),
+    ] {
+        let provider = Provider {
+            auth,
+            ..fixture_provider("lab", Vec::new())
+        };
+        assert!(
+            matches!(
+                models.register("host", provider),
+                Err(Error::Config(message)) if message == expected
+            ),
+            "{expected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_names_reach_provider_info() {
+    let row = json!({
+        "type": "chat",
+        "capabilities": {"tools": {"supported": true}},
+        "recommended_api": "chat-completions",
+        "api": {"chat-completions": {
+            "base_url": "https://mapped.invalid",
+            "sdk": {"aisdk": "@ai-sdk/openai-compatible"}
+        }}
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("models.dev.v2.json"),
+        json!({
+            "renamed": {"name": "Catalog Renamed", "models": {"row": row}},
+            "catalog": {"name": "Catalog Name", "models": {"row": row}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let models = load_cached(
+        &dir,
+        json!({
+            "refreshInterval": 0,
+            "catalogUrl": "http://127.0.0.1:9/api.json",
+            "providers": {"renamed": {"name": "Config Name"}}
+        }),
+    )
+    .await;
+    models
+        .register(
+            "host",
+            Provider {
+                name: Some("Lab".into()),
+                ..fixture_provider("lab", Vec::new())
+            },
+        )
+        .unwrap();
+    let name = |id: &str| info(&models, id).name;
+    assert_eq!(name("lab").as_deref(), Some("Lab"));
+    assert_eq!(name("renamed").as_deref(), Some("Config Name"));
+    assert_eq!(name("catalog").as_deref(), Some("Catalog Name"));
 }

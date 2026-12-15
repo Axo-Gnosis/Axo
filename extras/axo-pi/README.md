@@ -1,128 +1,142 @@
 # axo-pi
 
-[pi](https://github.com/earendil-works/pi) as an axo model provider. People who use pi and are signed in there get the same models in an axo host, and pi's own code does the work: it signs in, refreshes tokens, shapes each request and makes the HTTP call. Nothing is installed by hand and no `pi` program is needed.
+[pi](https://github.com/earendil-works/pi) as axo model providers. People who use pi and are signed in there get the same models in an axo host, and pi's own code does the work: it signs in, refreshes tokens, shapes each request and makes the HTTP call. Nothing is installed by hand, nothing is downloaded at run time, and no `pi` program is needed.
 
-## How it works
+The crate runs pi's library (`@earendil-works/pi-coding-agent`, pinned to `1.10.0`) in a private Bun helper process and publishes one axo provider per account pi has on file, for example `pi-openai-codex` ("OpenAI Codex"). Hosts treat those providers like any other: they appear in `Models::providers`, render from `Models::status`, and take requests through `Models`.
 
-The crate ships an axo Bun extension (`extension/`). The extension loads pi as a library, `@earendil-works/pi-coding-agent`, pinned to one exact release (`1.10.0`, in `extension/package.json` and `bun.lock`), and serves one axo provider:
-
-- **Provider `pi`.** Its models are whatever pi can use right now, named `pi/<pi provider>/<pi model>`, for example `pi/openai-codex/gpt-5.6-luna`. They never collide with axo's own `openai-codex` or `openrouter`.
-- **Requests.** axo hands the provider the transcript and options; the extension passes them to pi's `ModelRuntime.streamSimple` and turns pi's events back into axo's. axo runs no adapter of its own for these models (`api: "provider-encoded"`).
-- **Identity.** Providers see what they see from pi itself: pi's user agent and attribution headers, and pi's own client IDs for subscription logins.
-
-The Rust side only writes the package to disk:
+## Adding it to a host
 
 ```rust
-/// Writes the package to `<root>/pi`; true when a file changed.
-axo_pi::write_extension(root: &Path, options: &axo_pi::Options) -> io::Result<bool>
-axo_pi::EXTENSION_ID   // "pi": what the host enables and reloads
-axo_pi::PROVIDER_ID    // "pi": the model provider
+let pi = axo_pi::Pi::start(
+    &models,                        // the host's axo_ai::Models
+    supervisor.clone(),             // Arc<axo::ProcessSupervisor>
+    axo_pi::Options {
+        bun: bun_path,              // the Bun that runs the helper
+        dir: data_dir.join("pi"),   // a directory this crate owns
+        env,                        // the helper's whole environment (axo::EnvMap)
+        credentials: axo_pi::Credentials::Shared,
+        ambient: false,
+    },
+)?;
 ```
 
-## Using it from a host
+`Pi::start` must run inside a Tokio runtime and returns at once; it fails only when `dir` cannot be prepared. It publishes the providers it saw last time (from `<dir>/accounts.json`), starts the helper in the background, and replaces them with the live set once pi has answered. Keep the `Pi` (clones share one helper) for sign-in and status; dropping every clone stops the helper, and `Pi::shutdown` stops it and removes the providers.
 
-```rust
-let changed = axo_pi::write_extension(&extensions_root, &axo_pi::Options::default())?;
-// with `axo_pi::EXTENSION_ID` among the enabled extensions:
-extensions.configure(&enabled).await?;
-```
+`dir` holds the helper bundle (`pi-helper.js`, rewritten when the crate's copy differs), the accounts cache, pi's catalog cache (`models-store.json`), the helper's socket (in a private `run-*` directory while it starts) and, with `Credentials::Separate`, pi's login and model files. Keep its path short: the socket path must fit the Unix limit of 107 bytes.
 
-`extensions_root` is one of `ExtensionOptions::roots`. Call `write_extension` at every start: it rewrites only files whose bytes differ and never touches `node_modules`, so an unchanged package keeps its install. When it returns `true` on a host that is already running (a new crate version, or a changed option), call `Extensions::reload(EXTENSION_ID)` and then `Models::relist(PROVIDER_ID)`.
-
-**First use needs the network.** With `ExtensionOptions::auto_install` on, axo runs `bun install` in the package the first time it is enabled: about 120 packages and 100 MB, a few seconds from a warm Bun cache. The extension shows `Installing` meanwhile and the models appear when it finishes. With `auto_install` off, call `ExtensionSet::install_dependencies`.
-
-**The runner's environment is the host's choice.** `ExtensionOptions::env` is the runner's whole environment, and pi reads it:
+**The helper's environment is the host's choice.** `Options::env` is all the helper gets, and pi reads it:
 
 | Variable | Why |
 |---|---|
 | `HOME` | Where pi's agent directory (`~/.pi/agent`) is, for shared credentials |
 | `PI_CODING_AGENT_DIR` | Overrides that directory |
 | `PATH` | For helpers a pi provider may start |
-| Provider key variables (`ANTHROPIC_API_KEY`, ...) | pi counts a provider as available when its key is in the environment. Pass them only if those models should appear |
+| Provider key variables (`ANTHROPIC_API_KEY`, ...) | Used by pi for requests; they publish a provider only with `ambient` (below) |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Bun's HTTP calls honour them |
 | `PI_OFFLINE` | Set to stop pi fetching model catalogs. Requests still go out |
 
-## Where logins live
+## What appears, and when
 
-`Options::credentials` chooses, and can be changed later (write, reload, relist):
+One provider per pi provider **on file**, with id `pi-<pi provider id>` (`axo_pi::PREFIX` is `"pi-"`) and pi's display name. Its models keep pi's model ids (`pi-openai-codex/<pi model id>`), are `api: "provider-encoded"` (axo runs no adapter of its own; the helper hands the request to pi), and carry pi's prices. The ids never collide with axo's own `openai-codex` or `openrouter`.
 
-- **`Credentials::Shared`** (default). pi's own agent directory: its `auth.json` and `models.json`. An installed pi and the host see the same logins, in both directions, under pi's file lock. A host that has never run pi gets an empty `auth.json` created there.
-- **`Credentials::Separate`**. `auth.json`, an optional `models.json` and the catalog cache all live in the extension's data directory (`ExtensionOptions::data_dir("pi")`). It starts empty and pi's own files are neither read nor written.
+On file means pi holds the credential in its own files:
 
-There is no import from one to the other. A subscription login is a rotating refresh token: once a copy refreshes, the original stops working, so a copied login signs out whichever side refreshes second.
+| How pi has it | `Account::method` | `Models::status` actions |
+|---|---|---|
+| A subscription login pi stored | `Oauth` | login (sign in again), logout |
+| An API key pi stored | `ApiKey` | login, logout |
+| A key in pi's `models.json` | `Config` | neither |
+| A key only in the environment, or another fallback pi knows | `Ambient`, only with `Options::ambient` | neither |
 
-In both modes the catalog cache (`models-store.json`) is the extension's own, so an installed pi of another version never reads a cache this release wrote.
+A provider pi can reach only through an environment variable is left out by default, because a host usually passes its whole environment and would otherwise show every key the user happens to have exported. `ambient: true` admits them. An account with no usable models is still published.
+
+Every published provider reports `AuthState::SignedIn` with source `CredentialSource::External("pi")`; the credential owner is `"axo-pi"`. axo's own credential store never holds anything for these providers.
+
+**The set follows pi's files.** The helper watches `auth.json` and `models.json` and the crate republishes on every change (debounced 300 ms), so a login made in an installed pi, or a key added to `models.json`, appears without a host call. After a start the crate lists twice: first from pi's files and catalog cache, then after fetching pi's model catalogs (skipped with `PI_OFFLINE`), so models newer than the pinned release appear. `Pi::refresh` does the same on demand.
+
+`Pi::accounts` lists what is published now, and `Pi::status` says whether pi is set up (its credential directory exists) and whether the helper is `Starting`, `Running`, `Failed` (the last start failed or the helper exited; only this state starts it again on the next call) or `Stopped` (after `Pi::shutdown`).
 
 ## Signing in and out
 
-`Models::login("pi", interaction)` opens a menu through the host's `LoginInteraction::select`:
+```rust
+let options = pi.sign_in_options().await?;          // every provider pi can sign in to, with its methods
+pi.sign_in("openai-codex", axo_pi::Method::Oauth, &interaction).await?;
+pi.sign_out("pi-openai-codex").await?;
+```
 
-- `Sign in: <provider> (<method>)` for every login pi offers: account logins and API keys pi can ask for. Option IDs are `in:<pi provider>:oauth` and `in:<pi provider>:api_key`.
-- `Sign out: <provider>` for every login pi has stored. Option IDs are `out:<pi provider>`.
+Provider arguments take pi's id with or without the `pi-` prefix. `sign_in` runs pi's own flow in the helper over the host's `LoginInteraction`: a URL to open, a device code, a prompt for a pasted code or key, a choice between methods, progress lines. It returns once the new provider is published; drop the future to cancel. A browser login that calls back to a local port needs the browser on the same machine; pi also accepts the pasted redirect URL, and a host that cannot ask for input (`Error::InputUnavailable`) leaves the browser to finish. Flows that identify the installation (OpenAI's "Sign in with ChatGPT") use pi's device ID from `settings.json` in the credential directory, created there on first use as pi's own login command does.
 
-pi then runs its own flow over the host's login UI: a URL to open, a device code, a prompt for a pasted code or key, a choice between methods, progress lines. A browser login that calls back to a local port needs the browser on the same machine; pi also accepts the pasted redirect URL, and a host that cannot ask for input leaves the browser to finish.
+The usual host calls work on a published provider too: `Models::login("pi-x", ui)` signs in again with the same method, and `Models::logout("pi-x")` removes pi's stored login, after which the provider disappears. A `Config` or `Ambient` account cannot be signed out from here; edit `models.json` or the environment.
 
-Two things follow from axo knowing one login per provider while pi holds many:
+## Where logins live
 
-- **axo stores a marker, not a secret**: `{ "type": "api_key", "key": "pi" }`. pi's file holds the real logins. A host that shows credential sources reports an API key for `pi` after the first login.
-- **`Models::logout("pi")` signs out of nothing.** It removes the marker and lists again. Signing out of a pi provider is an entry in the login menu.
+`Options::credentials` chooses:
 
-## Keeping the model list current
+- **`Credentials::Shared`** (default). pi's own agent directory (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`): its `auth.json` and `models.json`. An installed pi and the host see the same logins, in both directions, under pi's file lock. When the directory does not exist the helper creates nothing: no providers, `Status::set_up` is `false`, and `sign_in_options` still works. The first `sign_in` creates it. A pi installed later while the host runs is noticed on `Pi::refresh` or the next start, since there is no directory to watch.
+- **`Credentials::Separate`**. `auth.json` and an optional `models.json` live in `Options::dir`. It starts empty and pi's own files are neither read nor written.
 
-axo lists the provider when the extension is first enabled, after every login through the menu, after the dependency install, and on its periodic refresh (when the host gave `Models` a cache directory). Each listing rereads pi's files, so it reflects pi's logins and `models.json` at that moment. A listing made while a catalog fetch runs (up to 15 seconds after a start or a login) skips the reread, and the fetch ends in a new listing. On top of that:
+There is no import from one to the other. A subscription login is a rotating refresh token: once one copy refreshes, the other stops working, so a copied login signs out whichever side refreshes second.
 
-- After each runner start the extension fetches pi's model catalogs once in the background (unless `PI_OFFLINE` is set) and has axo list again. Models newer than the pinned release appear this way. A failed or timed-out fetch is written to the runner's log.
-- A login made in pi itself while the host runs is not noticed until the next listing. Call `Models::relist("pi")` to pick it up at once, for example when the host's model picker opens.
+In both modes the catalog cache (`models-store.json`) is in `Options::dir`, so an installed pi of another version never reads a cache this release wrote.
 
-## What carries over, and what does not
+## The helper process and the bundle
+
+The helper is a single JavaScript file built from `helper/` (TypeScript) and committed as `helper/dist/pi-helper.js`, with `helper/dist/pi-helper.inputs` recording the hash of every source it was built from. The crate embeds the bundle and writes it to `Options::dir` at start, so a host needs only Bun.
+
+- It runs as `bun run <dir>/pi-helper.js` through the host's `ProcessSupervisor`, in `Options::dir`, with `Options::env`. It connects back over a Unix socket and proves itself with a one-time nonce; frames are length-prefixed JSON (`src/wire.rs` and `helper/main.ts` are the two ends).
+- Its stdout and stderr are logged at `debug` level. It never logs a credential.
+- pi's own retries are off: pi makes one attempt per request and axo's retry decides.
+- When the helper dies, every call in flight fails. A request in flight ends with an error event, "pi helper exited", marked retryable; the next call starts a new helper. `Pi::shutdown` stops it for good: later calls fail with "pi is shut down", and `accounts.json` stays, so the next `Pi::start` publishes the same providers at once.
+
+**Rebuilding.** After changing anything in `helper/`:
+
+```sh
+cd extras/axo-pi/helper
+bun install --frozen-lockfile
+bun run build.ts                # writes dist/pi-helper.js and dist/pi-helper.inputs
+```
+
+Commit both `dist/` files with the sources. The `bundle` test fails with "helper bundle is stale" when a source no longer matches its recorded hash.
+
+**Moving to another pi release.** Change both versions in `helper/package.json`, run `bun install` in `helper/`, rebuild, commit `package.json`, `bun.lock` and `dist/`, then run every check below. pi's library API is not stable across releases: read its changelog for `ModelRuntime`, the login flows and the message and event types first, and run the smoke example's `logins` mode, which shows whether every bundled login flow still loads.
+
+## What carries over, and limits
 
 | | |
 |---|---|
 | Thinking levels, max tokens, temperature, tool choice, session ID, cache retention, extra headers | Passed to pi as they are |
 | Reasoning data needed on the next turn | Stored on axo's thinking blocks as provider-owned replay data and handed back to pi for the same model |
-| Tool changes during a conversation | pi resolves them for the model's API; each model reports what its API takes (`toolChanges`), from the same flags pi's adapters read |
+| Tool changes during a conversation | pi resolves them for the model's API; each model reports what its API takes (`toolChanges`) |
 | Retries | pi makes one attempt. A failure carries the HTTP status, `retry-after` and the provider's `x-should-retry`, so axo's retry decides |
 | Prices and usage | pi's prices; a model pi has no prices for has none in axo. A provider-billed total is passed on |
-| Prompt-cache warming | pi's own one-token refresh, offered for models whose short cache lifetime pi knows. axo still warms only priced models |
-| Service tiers (fast, flex) | Not sent yet: pi's provider-neutral call has no tier option. See [Open work](#open-work) |
+| Prompt-cache warming | pi's own one-token refresh, offered for models whose short cache lifetime pi knows. axo warms only priced models |
+| Service tiers (fast, flex) | Not sent: pi's provider-neutral call has no tier option. See below |
 | Deferred responses | Not supported; one is reported as an error |
-| Account usage limits | Not reported (`Models::usage("pi")` has none) |
+| Account usage limits | Not reported: pi 1.10.0 exports none |
 | Tool-call namespaces on OpenAI Responses | Not kept across turns |
+| Amazon Bedrock | Untested through the bundle |
+| Several accounts per provider | One per pi provider, as pi stores them |
 
-## Open work
+### Open work: service tiers
 
-### Service tiers
+Not built. A service tier is the speed and price lane of a request: fast (OpenAI's `priority`) costs about double and answers sooner, flex costs half and may queue. The design below comes from reading pi 1.10.0 and axo; none of it has been run.
 
-Not built. A service tier is the speed and price lane of a request: fast (OpenAI's `priority`) costs about double and answers sooner, flex costs half and may queue. Today the bridge's models list no tiers, so axo never offers one, and `convert.ts` drops the option. The design below comes from reading pi 1.10.0 and axo; none of it has been run.
-
-1. **List the tiers.** axo offers a tier only on a model whose `serviceTiers` lists it with a price multiplier. pi has no per-model tier data: two adapters hard-code flex ×0.5 and priority ×2 (×2.5 for `gpt-5.5`). axo derives tiers from the models.dev catalog, and `listModels` can read those rows through `request.catalog(provider)`. Copy `serviceTiers` from the catalog row of the same model, which needs a small table from pi provider IDs to catalog provider IDs (pi's `openai-codex` is the catalog's `openai`).
-2. **Send the tier.** pi's `onPayload` option lets the caller edit the request body before pi sends it, and the Chat Completions, Responses, Codex and Anthropic adapters all call it. Set `service_tier` to `priority` (axo's `fast`), `flex` or `ultrafast` there, only for a tier the model lists.
+1. **List the tiers.** axo offers a tier only on a model whose `serviceTiers` lists it with a price multiplier. pi has no per-model tier data: two adapters hard-code flex ×0.5 and priority ×2 (×2.5 for `gpt-5.5`). Copy `serviceTiers` from the models.dev catalog row of the same model, which needs a small table from pi provider IDs to catalog provider IDs (pi's `openai-codex` is the catalog's `openai`).
+2. **Send the tier.** pi's `onPayload` option lets the caller edit the request body before pi sends it, and the Chat Completions, Responses, Codex and Anthropic adapters all call it. Set `service_tier` to `priority` (axo's `fast`), `flex` or `ultrafast` there (`helper/stream.ts`), only for a tier the model lists.
 3. **Report the tier served.** pi's reply has no such field. Read the provider's echo through pi's `onProviderStreamEvent` option, fall back to the tier requested, and set `serviceTier` on the reply.
-4. **Price it once.** pi multiplies the cost only in the two Responses adapters, and only from the provider's echo, so a fast request would be priced right on Responses and at the standard rate on Chat Completions. The bridge should apply the model's own multiplier exactly once, so the cost matches what axo shows for its own providers.
+4. **Price it once.** pi multiplies the cost only in the two Responses adapters, and only from the provider's echo. The bridge should apply the model's own multiplier exactly once, so the cost matches what axo shows for its own providers.
 
-To check before relying on it:
+To check before relying on it: whether the Codex subscription endpoint honours `service_tier` sent this way, and Anthropic fast mode, which needs `speed: "fast"` and a beta header added without losing pi's own beta list.
 
-- Whether the Codex subscription endpoint honours `service_tier` sent this way. One live request, comparing the echoed tier.
-- Anthropic fast mode needs `speed: "fast"` in the body and a beta header. pi replaces its own beta list when the caller passes `anthropic-beta`, so the header must be added without losing pi's. Treat it as a second step.
-
-## Tests and the pinned release
+## Tests
 
 ```sh
-bun test extras/axo-pi/extension                                                                 # the mapping, offline
-AXO_TEST_BUN=<absolute bun> cargo nextest run --manifest-path extras/Cargo.toml -E 'package(axo-pi)'  # real Bun and pi against a loopback provider
-cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun>          # live: list models with your pi logins
-cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> pi/<provider>/<model> [separate]   # live: two turns
+bun test extras/axo-pi/helper                                                    # the mapping, offline
+cargo nextest run --manifest-path extras/Cargo.toml -p axo-pi                    # unit tests and the bundle check
+AXO_TEST_BUN=<absolute bun> cargo test --manifest-path extras/Cargo.toml -p axo-pi --test bridge   # real Bun and pi against a loopback provider
+cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> [list] [separate]               # live: your accounts
+cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> logins separate                 # live: every login flow loads
+cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> <provider>/<model> [separate]   # live: two turns
 ```
 
-The acceptance test installs pi from npm the first time and reuses Bun's cache afterwards; without `AXO_TEST_BUN` it prints a skip. For editor types, `extension/tsconfig.json` points at this repository's `packages/axo-extension-sdk`.
-
-To move to another pi release: change both versions in `extension/package.json`, run `bun install` in `extension/`, commit `package.json` and `bun.lock`, then run all four commands above. pi's library API is not stable across releases, so read its changelog for `ModelRuntime` and the message and event types first.
-
-## Building more on this crate
-
-The package depends on the whole `@earendil-works/pi-coding-agent`, not only its model layer, so the same pinned install also has pi's session files (`SessionManager`, `parseSessionEntries`) and its agent (`createAgentSession`, which accepts an existing `ModelRuntime`). `extension/pi.ts` owns the one pi runtime of the runner; a new tool, command or scheme handler should receive that object from `extension/index.ts` rather than create a second runtime over the same login file. The extension and the provider have separate ID constants for the same reason.
-
-Limits such a feature meets:
-
-- The runner is not a durable process. axo restarts it on `Extensions::reload`, when dependencies change and after a crash; long-running pi work inside it must tolerate being cut off.
-- Activation has a 15 second deadline, and every tool, command and scheme is declared in `extension.json`.
-- The runner's working directory is a private runtime directory, and its environment is exactly what the host passes, shared with every extension in the same group.
+The bridge test needs no network: the bundle is embedded, pi runs with `PI_OFFLINE`, and model traffic goes to a loopback server. Without `AXO_TEST_BUN` it lists no tests (so nextest runs none) and a direct run prints a skip. `logins` starts every subscription sign-in, prints its first request and cancels it; with `separate` it never touches pi's own files. For editor types, `helper/tsconfig.json` resolves this repository's `packages/axo-extension-sdk`.

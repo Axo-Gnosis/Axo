@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axo_ai::estimate::{estimate_blocks_tokens, estimate_message_tokens, estimate_text_tokens};
 use axo_ai::{
-    AssistantEvent, AssistantMessage, CredentialSource, Message, Model, Models, ProviderInfo,
+    AssistantEvent, AssistantMessage, Message, Model, Models, ProviderInfo, ProviderStatus,
     ServiceTier, SimpleStreamOptions, Streamer, ThinkingLevel, ToolChoice, Transcript, UserBlock,
 };
 use axo_macros::expose;
@@ -173,10 +173,10 @@ impl ModelsWire<'_> {
         self.target.models.providers()
     }
 
-    /// Identifies the source of a provider's credential without resolving it.
+    /// Reports what is configured for a provider's sign-in and what the host may offer.
     #[ext]
-    pub async fn credential_source(&self, provider: String) -> Result<CredentialSource, Error> {
-        Ok(self.target.models.credential_source(&provider).await?)
+    pub async fn status(&self, provider: String) -> Result<ProviderStatus, Error> {
+        Ok(self.target.models.status(&provider).await?)
     }
 
     /// Lists a provider's models again in the background; a failed listing keeps its

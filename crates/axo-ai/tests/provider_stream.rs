@@ -4,13 +4,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axo_ai::testing::fixture_model;
+use axo_ai::testing::{fixture_model, fixture_provider};
 use axo_ai::{
     ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, FileCredentialStore, Message, Model,
     ModelPromptCache, Models, ModelsConfig, ModelsOptions, Provider, ProviderFailure,
     ProviderStream, ProviderStreamRequest, ReasoningReplay, ServiceTier, SimpleStreamOptions,
     StopReason, Streamer, ToolCall, ToolResultMessage, Transcript, TranscriptToolSupport,
-    UserBlock, UserMessage, idle_events, is_retryable_error, transform_messages,
+    UserBlock, UserMessage, idle_events, is_retryable_error, now_ms, transform_messages,
 };
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
@@ -37,7 +37,15 @@ impl ProviderStream for Events {
             .lock()
             .unwrap()
             .push((model.clone(), transcript, request));
-        let events = stream::iter(self.events.clone());
+        // Stamp the reply as it is produced, so it counts as started by this request.
+        let events = stream::iter(self.events.clone()).map(|mut event| {
+            if let AssistantEvent::Done { message, .. } | AssistantEvent::Error { message, .. } =
+                &mut event
+            {
+                message.timestamp = now_ms();
+            }
+            event
+        });
         if self.stay_open {
             events.chain(stream::pending()).boxed()
         } else {
@@ -59,18 +67,8 @@ fn encoded(id: &str) -> Model {
 
 fn provider(models: Vec<Model>, stream: Option<Arc<dyn ProviderStream>>) -> Provider {
     Provider {
-        id: "lab".into(),
-        models,
-        env: Vec::new(),
-        requires_key: false,
-        oauth_only: false,
-        request_metadata_keys: Vec::new(),
-        login: None,
-        rewrite: None,
-        transport: None,
         stream,
-        list_models: None,
-        usage: None,
+        ..fixture_provider("lab", models)
     }
 }
 

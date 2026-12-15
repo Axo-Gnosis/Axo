@@ -1,27 +1,46 @@
-//! Live smoke run, never part of the test suite: the extension on a real host with your own
-//! home, so pi uses your logins and the network.
+//! Live smoke run, never part of the test suite: pi on a real host with your own home, so pi
+//! uses your logins and the network.
 //!
 //! ```sh
-//! cargo run -p axo-pi --example smoke -- /absolute/path/to/bun                    # list models
-//! cargo run -p axo-pi --example smoke -- /absolute/path/to/bun pi/<provider>/<model> [separate]
+//! cargo run -p axo-pi --example smoke -- /absolute/path/to/bun [list] [separate]   # accounts
+//! cargo run -p axo-pi --example smoke -- /absolute/path/to/bun logins [separate]   # sign-in flows
+//! cargo run -p axo-pi --example smoke -- /absolute/path/to/bun <provider>/<model> [separate]
 //! ```
 //!
-//! With a model it sends one short prompt and a follow-up turn, printing for each reply the
-//! event count, its text, thinking and tool-call blocks, usage and any failure. `separate` uses the extension's own (empty) login file instead of pi's.
+//! - `list` (the default) prints each published account with its method and model count,
+//!   after pi's catalogs were fetched.
+//! - `logins` prints what pi can sign in to and starts every subscription (OAuth) sign-in,
+//!   printing its first request to the user and then cancelling it. Nothing is stored; it
+//!   checks that each login flow loads from the bundle.
+//! - A model (`pi-openai-codex/<model>`, the `pi-` optional) gets one short prompt and a
+//!   follow-up turn, printing for each reply the event count, its text, thinking and
+//!   tool-call blocks, usage and any failure.
+//!
+//! `separate` uses the crate's own (empty) login files instead of pi's.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axo_ai::{
-    AssistantBlock, AssistantEvent, AssistantMessage, Message, SimpleStreamOptions, SystemMessage,
-    TextBlock, ThinkingLevel, Transcript, UserBlock, UserMessage,
+    AssistantBlock, AssistantEvent, AssistantMessage, DeviceCode, Error, LoginInteraction,
+    LoginPrompt, LoginSelect, Message, SimpleStreamOptions, SystemMessage, TextBlock,
+    ThinkingLevel, Transcript, UserBlock, UserMessage,
 };
-use axo_pi::{Credentials, Options, PROVIDER_ID};
+use axo_pi::{Credentials, Method};
+use tokio::sync::Notify;
 
-use common::{Host, base_env};
+use common::Host;
+
+const USAGE: &str =
+    "usage: smoke <absolute bun path> [list | logins | <provider>/<model>] [separate]";
+
+/// How long a sign-in may take to ask its first question.
+const FIRST_REQUEST: Duration = Duration::from_secs(30);
 
 fn user(text: &str) -> Message {
     Message::User(UserMessage {
@@ -85,68 +104,185 @@ async fn turn(
     Some(message.clone())
 }
 
+/// Records the first request a sign-in makes of the user, then refuses every question.
+#[derive(Default)]
+struct FirstRequest {
+    seen: Mutex<Option<String>>,
+    asked: Notify,
+}
+
+impl FirstRequest {
+    fn record(&self, what: String) {
+        let mut seen = self.seen.lock().unwrap();
+        if seen.is_none() {
+            *seen = Some(what);
+            self.asked.notify_one();
+        }
+    }
+}
+
+#[async_trait]
+impl LoginInteraction for FirstRequest {
+    async fn open_url(&self, url: &str, _instructions: Option<&str>) {
+        self.record(format!("open {url}"));
+    }
+    async fn device_code(&self, code: &DeviceCode) {
+        self.record(format!(
+            "device code {} at {}",
+            code.user_code, code.verification_url
+        ));
+    }
+    async fn prompt(&self, prompt: &LoginPrompt) -> Result<String, Error> {
+        self.record(format!("prompt {:?}", prompt.message));
+        Err(Error::Auth("cancelled by the smoke run".into()))
+    }
+    async fn select(&self, select: &LoginSelect) -> Result<String, Error> {
+        let options: Vec<_> = select.options.iter().map(|o| o.id.as_str()).collect();
+        self.record(format!("select {:?} from {options:?}", select.message));
+        Err(Error::Auth("cancelled by the smoke run".into()))
+    }
+    async fn progress(&self, message: &str) {
+        self.record(format!("progress {message:?}"));
+    }
+}
+
+/// Prints what pi can sign in to, then starts and cancels every OAuth sign-in.
+async fn logins(host: &Host) {
+    let options = host.pi.sign_in_options().await.unwrap();
+    for option in &options {
+        let methods: Vec<_> = option
+            .methods
+            .iter()
+            .map(|(method, label)| format!("{method:?} ({label})"))
+            .collect();
+        println!(
+            "{}\t{}\t{}",
+            option.pi_provider,
+            option.name,
+            methods.join(", ")
+        );
+    }
+    let mut failures = 0;
+    for option in &options {
+        if !option
+            .methods
+            .iter()
+            .any(|(method, _)| *method == Method::Oauth)
+        {
+            continue;
+        }
+        let ui = FirstRequest::default();
+        let outcome = tokio::select! {
+            result = host.pi.sign_in(&option.pi_provider, Method::Oauth, &ui) => match result {
+                // A refused question ends the flow; anything else is a flow that did not load.
+                Err(_) if ui.seen.lock().unwrap().is_some() => Ok(()),
+                Err(error) => Err(error.to_string()),
+                Ok(()) => Err("signed in without asking anything".into()),
+            },
+            () = ui.asked.notified() => Ok(()),
+            () = tokio::time::sleep(FIRST_REQUEST) => Err("asked nothing within 30 s".into()),
+        };
+        match outcome {
+            Ok(()) => println!(
+                "oauth {}: loads; first request: {}",
+                option.pi_provider,
+                ui.seen.lock().unwrap().as_deref().unwrap_or_default()
+            ),
+            Err(error) => {
+                failures += 1;
+                println!("oauth {}: FAILED: {error}", option.pi_provider);
+            }
+        }
+    }
+    println!("{failures} OAuth flow(s) failed");
+}
+
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let bun = PathBuf::from(
-        args.next()
-            .expect("usage: smoke <absolute bun path> [pi/<provider>/<model>] [separate]"),
-    );
-    let selector = args.next();
+    let bun = PathBuf::from(args.next().expect(USAGE));
+    let mode = args.next().unwrap_or_else(|| "list".into());
     let credentials = match args.next().as_deref() {
         None => Credentials::Shared,
         Some("separate") => Credentials::Separate,
-        Some(other) => panic!("unknown argument {other:?}"),
+        Some(other) => panic!("unknown argument {other:?}; {USAGE}"),
     };
 
-    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is not set"));
-    // The whole environment, so provider API keys and proxy settings reach pi as they would in a shell.
-    let host = Host::start(&bun, |temp| {
-        let mut env: axo::EnvMap = std::env::vars_os().collect();
-        env.extend(base_env(&home, &temp.join("tmp")));
-        env
+    assert!(std::env::var_os("HOME").is_some(), "HOME is not set");
+    // The whole environment, your HOME included, so provider API keys and proxy settings reach
+    // pi as they would in a shell, and the catalogs are fetched.
+    let host = Host::start(&bun, |temp, options| {
+        options.env = std::env::vars_os().collect();
+        options.env.insert("TMPDIR".into(), temp.join("tmp").into());
+        options.env.remove(std::ffi::OsStr::new("PI_OFFLINE"));
+        options.credentials = credentials;
     })
     .await;
-    host.write(&Options { credentials });
     let started = Instant::now();
-    host.enable().await;
+    host.wait_running().await;
+    println!("helper running after {:.1?}", started.elapsed());
 
-    let Some(selector) = selector else {
-        // The list settles in two steps: pi's stored catalog, then the fetched one.
-        host.wait_for("pi models", || {
-            host.models.all().iter().any(|m| m.provider == PROVIDER_ID)
-        })
-        .await;
-        println!("first listing after {:.1?}", started.elapsed());
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        for model in host
-            .models
-            .all()
-            .iter()
-            .filter(|m| m.provider == PROVIDER_ID)
-        {
-            println!("{PROVIDER_ID}/{}\t{}", model.id, model.name);
+    match mode.as_str() {
+        "list" => {
+            host.pi.refresh().await.unwrap();
+            println!(
+                "listed with catalogs after {:.1?}; set up: {}",
+                started.elapsed(),
+                host.pi.status().set_up
+            );
+            for account in host.pi.accounts() {
+                println!(
+                    "{}\t{}\t{:?}{}\t{} models",
+                    account.provider,
+                    account.name,
+                    account.method,
+                    if account.can_sign_out {
+                        ", can sign out"
+                    } else {
+                        ""
+                    },
+                    account.models
+                );
+            }
         }
-        return host.close().await;
-    };
-
-    let model = host.wait_model(&selector, true).await.unwrap();
-    println!("{selector} listed after {:.1?}", started.elapsed());
-    let mut messages = vec![
-        Message::System(SystemMessage {
-            content: vec![TextBlock {
-                text: "Answer in one short sentence.".into(),
-            }],
-            ..Default::default()
-        }),
-        user("What is 17 times 23?"),
-    ];
-    println!("turn 1");
-    if let Some(reply) = turn(&host, &model, &messages).await {
-        messages.push(Message::Assistant(reply));
-        messages.push(user("Now add 9 to that."));
-        println!("turn 2");
-        turn(&host, &model, &messages).await;
+        "logins" => logins(&host).await,
+        selector => {
+            let selector = if selector.starts_with(axo_pi::PREFIX) {
+                selector.to_owned()
+            } else {
+                format!("{}{selector}", axo_pi::PREFIX)
+            };
+            let provider = selector
+                .split_once('/')
+                .map(|(provider, _)| provider)
+                .expect(USAGE);
+            host.wait_provider(provider).await;
+            if host.models.find(&selector).is_none() {
+                // Newer than pi's built-in catalog: fetch the catalogs.
+                host.pi.refresh().await.unwrap();
+            }
+            let model = host
+                .models
+                .find(&selector)
+                .unwrap_or_else(|| panic!("{selector} is not listed"));
+            println!("{selector} listed after {:.1?}", started.elapsed());
+            let mut messages = vec![
+                Message::System(SystemMessage {
+                    content: vec![TextBlock {
+                        text: "Answer in one short sentence.".into(),
+                    }],
+                    ..Default::default()
+                }),
+                user("What is 17 times 23?"),
+            ];
+            println!("turn 1");
+            if let Some(reply) = turn(&host, &model, &messages).await {
+                messages.push(Message::Assistant(reply));
+                messages.push(user("Now add 9 to that."));
+                println!("turn 2");
+                turn(&host, &model, &messages).await;
+            }
+        }
     }
     host.close().await;
 }

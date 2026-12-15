@@ -14,6 +14,7 @@
 //   the replacement generation serve requests.
 // - `hold-rewrite`: the next rewrite removes it, writes `rewrite-entered`, then waits until
 //   `release-rewrite` exists, removes that and completes.
+// - `logged-out`: written by `logout` with the revoked credential's access token.
 
 import { spawn } from "node:child_process";
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -127,6 +128,11 @@ const activate: Extension = ({ id, dataDir }) => {
     return { type: "oauth", ...next, expires: Date.now() + 3_600_000 };
   }
 
+  async function logout(credential: CredentialOutput): Promise<void> {
+    if (credential.type !== "oauth") throw new Error("lab logout needs an OAuth credential");
+    writeAtomic(dataDir, "logged-out", credential.access);
+  }
+
   async function rewrite(
     _model: unknown,
     request: ProviderRequest,
@@ -153,7 +159,7 @@ const activate: Extension = ({ id, dataDir }) => {
     };
   }
 
-  return { providers: { [key]: { login, refresh, rewrite } } };
+  return { providers: { [key]: { login, refresh, logout, rewrite } } };
 };
 
 export default activate;

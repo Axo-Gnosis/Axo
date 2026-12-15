@@ -1,0 +1,25 @@
+{
+  "id": "lab-external",
+  "entry": "index.ts",
+  "providers": [
+    {
+      "id": "lab-external",
+      "models": [
+        {
+          "id": "m",
+          "name": "m",
+          "api": "provider-encoded",
+          "provider": "lab-external",
+          "baseUrl": "",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 200000,
+          "maxTokens": 4096,
+          "toolChanges": "additions"
+        }
+      ],
+      "auth": [{ "type": "external", "login": true, "logout": true }],
+      "stream": true
+    }
+  ]
+}

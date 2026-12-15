@@ -20,11 +20,14 @@
 // Everything the model or the host sees is declared statically in `extension.json`; the
 // default export only binds handlers to those declarations, and activation fails unless they
 // match both ways:
-// - `providers` is keyed by the provider IDs declared there. A provider declared with
-//   `"login": true` must supply both `login` and `refresh`; `"rewrite": true` requires
-//   `rewrite`, `"transport": true` requires `send`, `"stream": true` requires `stream`,
-//   `"listModels": true` requires `listModels`. A provider with none of these flags may omit
-//   its handler entry.
+// - `providers` is keyed by the provider IDs declared there. Each provider's `"auth"` methods
+//   decide its sign-in handlers: a `{ "type": "login" }` entry requires `login` and `refresh`,
+//   plus `logout` when it sets `"logout": true`; a `{ "type": "external" }` entry requires an
+//   `auth` object with `status` and `resolve`, plus `login` / `logout` exactly as declared; a
+//   `{ "type": "key" }` entry needs no handler. `"rewrite": true` requires `rewrite`,
+//   `"transport": true` requires `send`, `"stream": true` requires `stream`,
+//   `"listModels": true` requires `listModels`. A provider with no login or external method and
+//   none of these flags may omit its handler entry.
 // - `tools`, `schemes` and `commands` are keyed by the declared names, one handler each.
 // - `toolPolicy` is present exactly when the manifest's `"toolPolicy"` lists hooks, and defines
 //   exactly the listed hooks (`"before"`, `"after"`). `spawnHook` and `onEntry` are present
@@ -34,7 +37,7 @@
 import type {
   AfterToolCall, AssistantEvent, AssistantEventInput, BeforeToolCall, CompletionDetails, CompletionRequest,
   CredentialInput, CredentialOutput, DeviceCodeInput, Host, HostErrorCode, HostLifecycle, LoginPromptInput,
-  LoginSelectInput, Message_Serialize, Model, ModelAuth, Models, PolicyBlockInput, PolicyOverrideInput, RequestContext,
+  LoginSelectInput, Message_Serialize, Model, ModelAuth_Deserialize, ModelAuth_Serialize, Models, PolicyBlockInput, PolicyOverrideInput, RequestContext,
   SchemeResolutionInput, SeqEntry, Session, SessionEvent, SessionEventKind, SimpleStreamOptions_Serialize, SpawnContext,
   SpawnReplyInput, ToolCall, ToolResultInput, ToolScope, Tools, UserBlock, Value,
 } from "./bindings.ts";
@@ -88,8 +91,28 @@ type LoginHandlers =
       login(ui: LoginInteraction, signal: AbortSignal): Promise<CredentialInput>;
       /** Exchanges an expiring OAuth credential for a fresh one, under axo's credential lock. */
       refresh(credential: CredentialOutput, signal: AbortSignal): Promise<CredentialInput>;
+      /** Revokes a stored credential on sign-out; declared with `"logout": true` on the login method. */
+      logout?(credential: CredentialOutput, signal: AbortSignal): Promise<void>;
     }
-  | { login?: never; refresh?: never };
+  | { login?: never; refresh?: never; logout?: never };
+
+interface ExternalAuthHandler {
+  /** A credential the extension holds itself; declared with `{ "type": "external" }`. */
+  auth?: ExternalAuthHandlers;
+}
+
+/**
+ * A credential the extension holds itself (another tool's login, a system keychain).
+ * `login` and `logout` are present exactly when the external method declares them.
+ */
+export interface ExternalAuthHandlers {
+  /** Local check only: no network, no commands. */
+  status(): Promise<{ signedIn: boolean; label: string }>;
+  /** The auth for one request, or null when signed out. A provider with `stream` returns `{}`. */
+  resolve(signal: AbortSignal): Promise<ModelAuth_Deserialize | null>;
+  login?(ui: LoginInteraction, signal: AbortSignal): Promise<void>;
+  logout?(signal: AbortSignal): Promise<void>;
+}
 
 interface RewriteHandler {
   /** Returns the complete replacement request; axo still sends it and parses the response. */
@@ -125,7 +148,7 @@ export interface ProviderStreamRequest {
   messages: Message_Serialize[];
   options: SimpleStreamOptions_Serialize;
   /** The provider's resolved credential; without one, only empty `headers`. */
-  auth: Readonly<ModelAuth>;
+  auth: Readonly<ModelAuth_Serialize>;
 }
 
 interface ListModelsHandler {
@@ -136,12 +159,17 @@ interface ListModelsHandler {
 /** What a model listing receives. */
 export interface ModelsRequest {
   /** The provider's resolved credential; absent without one. */
-  auth?: ModelAuth;
+  auth?: ModelAuth_Serialize;
   /** The models.dev catalog rows axo maps for `provider`, before `models.jsonc`. */
   catalog(provider: string): Promise<Model[]>;
 }
 
-export type ProviderHandlers = LoginHandlers & RewriteHandler & TransportHandler & StreamHandler & ListModelsHandler;
+export type ProviderHandlers = LoginHandlers &
+  ExternalAuthHandler &
+  RewriteHandler &
+  TransportHandler &
+  StreamHandler &
+  ListModelsHandler;
 
 // ---- Sessions ----
 

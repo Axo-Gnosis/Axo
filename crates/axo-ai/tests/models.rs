@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use axo_ai::testing::fixture_provider;
 use axo_ai::thinking::supported_levels;
 use axo_ai::{
     ApiKind, Error, FileCredentialStore, Models, ModelsConfig, ModelsOptions, Provider,
@@ -396,20 +397,7 @@ async fn hidden_discovery_keeps_loaded_ids_without_contacting_the_endpoint() {
         let layer = models.provider_layer();
         let mut winner = old.clone();
         winner.id = "winner".into();
-        let replacement = Provider {
-            stream: None,
-            id: winner.provider.clone(),
-            models: vec![winner],
-            env: Vec::new(),
-            requires_key: false,
-            oauth_only: false,
-            request_metadata_keys: Vec::new(),
-            login: None,
-            rewrite: None,
-            transport: None,
-            list_models: None,
-            usage: None,
-        };
+        let replacement = fixture_provider(&winner.provider.clone(), vec![winner]);
         if gated {
             layer
                 .replace(vec![(
@@ -629,38 +617,31 @@ async fn subscribe_and_scoped_views_isolate_and_propagate() {
 
     // Scoped layer in A is visible only in A and wakes only A.
     let layer_a = scope_a.provider_layer();
-    let make_provider = |id: &str, model_id: &str| axo_ai::Provider {
-        stream: None,
-        id: id.into(),
-        models: vec![axo_ai::Model {
-            prompt_cache: None,
-            tool_changes: None,
-            rank: None,
-            label: None,
-            id: model_id.into(),
-            name: model_id.into(),
-            api: axo_ai::ApiKind::OpenAiCompletions,
-            provider: id.into(),
-            base_url: "http://127.0.0.1:1/v1".into(),
-            reasoning: false,
-            provider_options: None,
-            thinking_level_map: None,
-            input: vec![axo_ai::InputKind::Text],
-            cost: None,
-            service_tiers: Default::default(),
-            context_window: 8192,
-            max_tokens: 1024,
-            compat: Default::default(),
-        }],
-        env: Vec::new(),
-        requires_key: true,
-        oauth_only: false,
-        request_metadata_keys: Vec::new(),
-        login: None,
-        rewrite: None,
-        transport: None,
-        list_models: None,
-        usage: None,
+    let make_provider = |id: &str, model_id: &str| Provider {
+        auth: vec![axo_ai::AuthMethod::Key(axo_ai::KeyAuth::default())],
+        ..fixture_provider(
+            id,
+            vec![axo_ai::Model {
+                prompt_cache: None,
+                tool_changes: None,
+                rank: None,
+                label: None,
+                id: model_id.into(),
+                name: model_id.into(),
+                api: axo_ai::ApiKind::OpenAiCompletions,
+                provider: id.into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                reasoning: false,
+                provider_options: None,
+                thinking_level_map: None,
+                input: vec![axo_ai::InputKind::Text],
+                cost: None,
+                service_tiers: Default::default(),
+                context_window: 8192,
+                max_tokens: 1024,
+                compat: Default::default(),
+            }],
+        )
     };
     layer_a
         .replace(vec![(
@@ -731,7 +712,7 @@ async fn subscribe_and_scoped_views_isolate_and_propagate() {
     assert_eq!(older_base.hidden("ordinal"), None);
     assert_eq!(local.hidden("ordinal"), Some(axo_ai::ProviderOrigin::Layer));
     let mut provider = make_provider("ordinal", "local");
-    provider.requires_key = false;
+    provider.auth.clear();
     local
         .replace(vec![("scope".into(), provider, None)])
         .unwrap();

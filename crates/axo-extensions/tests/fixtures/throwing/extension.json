@@ -18,7 +18,6 @@
           "maxTokens": 4096
         }
       ],
-      "requiresKey": false,
       "rewrite": true
     }
   ]

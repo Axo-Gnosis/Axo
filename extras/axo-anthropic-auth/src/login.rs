@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
-use axo_ai::{Credential, Error, LoginInteraction, LoginPrompt, ProviderLogin, now_ms};
+use axo_ai::{Credential, Error, LoginInteraction, LoginPrompt, ModelAuth, ProviderLogin, now_ms};
 
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
@@ -32,14 +32,10 @@ pub(crate) fn client() -> Result<reqwest::Client, Error> {
 }
 
 pub(crate) struct AnthropicAuthLogin {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
 }
 
 impl AnthropicAuthLogin {
-    pub(crate) fn new(http: reqwest::Client) -> Self {
-        Self { http }
-    }
-
     async fn authorize(
         &self,
         interaction: &dyn LoginInteraction,
@@ -133,6 +129,18 @@ impl ProviderLogin for AnthropicAuthLogin {
             Some(&refresh),
         )
         .await
+    }
+
+    /// The access token as a bearer `authorization` header; no API key, so axo's Anthropic
+    /// adapter sends no `x-api-key`.
+    fn auth(&self, credential: &Credential) -> Result<ModelAuth, Error> {
+        let Credential::Oauth { access, .. } = credential else {
+            return Err(failure("sign-in", "requires an OAuth credential"));
+        };
+        Ok(ModelAuth {
+            headers: [("authorization".to_owned(), format!("Bearer {access}"))].into(),
+            ..ModelAuth::default()
+        })
     }
 }
 
@@ -395,7 +403,7 @@ mod tests {
             .proxy(reqwest::Proxy::all("http://127.0.0.1:0").unwrap())
             .build()
             .unwrap();
-        let login = AnthropicAuthLogin::new(http);
+        let login = AnthropicAuthLogin { http };
         for reply in ["secret-code", "secret-code#wrong-state"] {
             let ui = HangingUi {
                 reply: Some(reply),
@@ -409,7 +417,9 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_auth_expiration_covers_async_ui() {
-        let login = AnthropicAuthLogin::new(client().unwrap());
+        let login = AnthropicAuthLogin {
+            http: client().unwrap(),
+        };
         for hang_open in [false, true] {
             let ui = HangingUi {
                 hang_open,

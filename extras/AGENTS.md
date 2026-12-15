@@ -29,9 +29,10 @@ Run inside the repository's `nix develop` shell (from repo root, or omit `--mani
 cargo clippy --manifest-path extras/Cargo.toml --workspace --all-targets -- -D warnings
 cargo nextest run --manifest-path extras/Cargo.toml --workspace   # or `cargo test`
 cargo fmt --manifest-path extras/Cargo.toml --all --check
-bun test extras/axo-pi/extension                                  # the TypeScript half of axo-pi
+bun test extras/axo-pi/helper                                     # the TypeScript half of axo-pi
+(cd extras/axo-pi/helper && bun install --frozen-lockfile && bun run build.ts)   # after any change in helper/
 ```
 
-`axo-pi` is a Bun extension shipped by a Rust crate: its TypeScript lives in `extras/axo-pi/extension/`. Its acceptance test runs only with `$AXO_TEST_BUN` set to an absolute Bun path and installs pi from npm the first time; without it the test prints a skip.
+`axo-pi` runs a private Bun helper whose TypeScript lives in `extras/axo-pi/helper/`; the crate embeds the committed bundle `helper/dist/pi-helper.js`. Rebuild it with the second Bun command after changing anything in `helper/` and commit `dist/` with the sources; the `bundle` test fails while it is stale. The acceptance test (`--test bridge`) runs only with `$AXO_TEST_BUN` set to an absolute Bun path and needs no network; without it nextest lists nothing and a direct run prints a skip.
 
 The dev shell compiles workspace crates incrementally and takes dependencies from `sccache`. While iterating, run the clippy command instead of `cargo check`: clippy reports everything check does and the two share no work, so running both costs about twice as much.

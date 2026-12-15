@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::auth::CredentialStore;
+use crate::auth::provider::KeyAuth;
 use crate::auth::resolve::ProviderAuth;
 use crate::error::Error;
 use crate::model::{ApiKind, Compat, InputKind, Model};
@@ -25,17 +26,23 @@ pub(super) struct Loaded {
     pub(super) config_base_urls: HashSet<(String, String)>,
 }
 
-/// How a catalog provider authenticates: its env vars and the `models.jsonc` key.
-fn catalog_provider_auth(id: String, env: Vec<String>, config: &ModelsConfig) -> ProviderAuth {
+/// How a loaded provider authenticates: its key method and the `models.jsonc` key. The
+/// `models.jsonc` name wins over the catalog's.
+fn loaded_auth(
+    id: &str,
+    key: KeyAuth,
+    catalog_name: Option<String>,
+    config: &ModelsConfig,
+) -> ProviderAuth {
+    let config = config.providers.get(id);
     ProviderAuth {
-        config_api_key: config.providers.get(&id).and_then(|p| p.api_key.clone()),
-        env,
-        requires_key: true,
-        oauth_only: false,
-        request_metadata_keys: Vec::new(),
-        login: None,
+        id: id.to_owned(),
+        name: config.and_then(|p| p.name.clone()).or(catalog_name),
         slot: format!("loaded/{id}"),
-        id,
+        config_api_key: config.and_then(|p| p.api_key.clone()),
+        key: Some(key),
+        login: None,
+        external: None,
     }
 }
 
@@ -52,15 +59,25 @@ pub(super) async fn build(
 ) -> Result<Loaded, Error> {
     let config = candidate.config;
     config.reject_provider_encoded()?;
-    let (mut models, envs) = rules::build(candidate.catalog);
+    let mut models = candidate
+        .catalog
+        .map(|catalog| catalog.models.to_vec())
+        .unwrap_or_default();
     if !candidate.extended_context {
         models.iter_mut().for_each(rules::cap_at_price_tier);
     }
-    let mut providers: HashMap<String, Arc<ProviderAuth>> = envs
+    // A catalog provider's key is required; it names the provider's own env vars.
+    let mut providers: HashMap<String, Arc<ProviderAuth>> = candidate
+        .catalog
         .into_iter()
-        .map(|(id, env)| {
-            let info = catalog_provider_auth(id.clone(), env, config);
-            (id, Arc::new(info))
+        .flat_map(|catalog| &catalog.providers)
+        .map(|(id, provider)| {
+            let key = KeyAuth {
+                env: provider.env.clone(),
+                optional: false,
+            };
+            let info = loaded_auth(id, key, provider.name.clone(), config);
+            (id.clone(), Arc::new(info))
         })
         .collect();
 
@@ -75,18 +92,14 @@ pub(super) async fn build(
     if let Some(attempted) = attempted {
         attempted.extend(to_discover.iter().map(|(id, _)| (*id).clone()));
     }
-    for (id, provider) in &config.providers {
+    // A config-only provider may run without a key.
+    for id in config.providers.keys() {
         providers.entry(id.clone()).or_insert_with(|| {
-            Arc::new(ProviderAuth {
-                id: id.clone(),
-                slot: format!("loaded/{id}"),
-                config_api_key: provider.api_key.clone(),
+            let key = KeyAuth {
                 env: Vec::new(),
-                requires_key: false,
-                oauth_only: false,
-                request_metadata_keys: Vec::new(),
-                login: None,
-            })
+                optional: true,
+            };
+            Arc::new(loaded_auth(id, key, None, config))
         });
     }
     let results = futures::future::join_all(to_discover.iter().map(|(id, provider)| {

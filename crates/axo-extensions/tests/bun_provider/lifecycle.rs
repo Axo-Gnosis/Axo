@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axo::Supervision;
-use axo_ai::{AssistantEvent, Credential, CredentialStore, Model, Provider};
+use axo_ai::testing::fixture_provider;
+use axo_ai::{AssistantEvent, Credential, CredentialStore, Model};
 use axo_extensions::{ExtensionEvent, ExtensionPhase, Hidden, ProviderCollision, ProviderOrigin};
 use tokio_util::sync::CancellationToken;
 
@@ -356,23 +357,7 @@ fn native_url(host: &Host) -> String {
 fn register_native(host: &Host, provider: &str) -> Model {
     let model: Model = serde_json::from_value(model_json(provider, &native_url(host))).unwrap();
     host.models
-        .register(
-            "host",
-            Provider {
-                stream: None,
-                id: provider.into(),
-                models: vec![model.clone()],
-                env: Vec::new(),
-                requires_key: false,
-                oauth_only: false,
-                request_metadata_keys: Vec::new(),
-                login: None,
-                rewrite: None,
-                transport: None,
-                list_models: None,
-                usage: None,
-            },
-        )
+        .register("host", fixture_provider(provider, vec![model.clone()]))
         .unwrap();
     model
 }

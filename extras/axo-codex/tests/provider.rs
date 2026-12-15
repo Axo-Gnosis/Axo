@@ -6,9 +6,9 @@ use std::thread::JoinHandle;
 
 use axo_ai::testing::{fixture_model, http_header_values, serve_http};
 use axo_ai::{
-    Api, ApiKind, AssistantEvent, AssistantMessage, Cost, CostTier, Message, Model, ModelAuth,
-    ModelsRequest, ResponsesApi, ServiceTier, SimpleStreamOptions, StreamOptions, ThinkingLevel,
-    Transcript, UserBlock, UserMessage,
+    Api, ApiKind, AssistantEvent, AssistantMessage, AuthMethod, Cost, CostTier, Credential, Error,
+    Message, Model, ModelAuth, ModelsRequest, ResponsesApi, ServiceTier, SimpleStreamOptions,
+    StreamOptions, ThinkingLevel, Transcript, UserBlock, UserMessage,
 };
 use base64::Engine;
 use futures::StreamExt;
@@ -22,11 +22,28 @@ fn token() -> String {
     format!("header.{payload}.signature")
 }
 
-async fn stream(
-    model: &Model,
-    session_id: &str,
-    headers: BTreeMap<String, String>,
-) -> AssistantMessage {
+/// The request auth the Codex login gives a stored OAuth credential with this token.
+fn codex_auth_for(access: String, headers: BTreeMap<String, String>) -> Result<ModelAuth, Error> {
+    let provider = axo_codex::provider(reqwest::Client::new());
+    let [AuthMethod::Login(login)] = &provider.auth[..] else {
+        panic!("Codex declares only a login");
+    };
+    login.auth(&Credential::Oauth {
+        access,
+        refresh: "refresh".into(),
+        expires: i64::MAX,
+        headers,
+        base_url: None,
+        extra: Default::default(),
+    })
+}
+
+/// The request auth the Codex login gives a stored OAuth credential.
+fn codex_auth(headers: BTreeMap<String, String>) -> ModelAuth {
+    codex_auth_for(token(), headers).unwrap()
+}
+
+async fn stream(model: &Model, session_id: &str, auth: ModelAuth) -> AssistantMessage {
     let provider = axo_codex::provider(reqwest::Client::new());
     let events: Vec<_> = ResponsesApi::new(reqwest::Client::new())
         .stream(
@@ -41,11 +58,7 @@ async fn stream(
                     session_id: Some(session_id.into()),
                     ..Default::default()
                 },
-                auth: ModelAuth {
-                    api_key: Some(token()),
-                    headers,
-                    ..Default::default()
-                },
+                auth,
                 rewrite: None,
                 transport: provider.transport,
                 observe: None,
@@ -85,15 +98,24 @@ async fn transport_sends_codex_requests_and_explains_usage_limits() {
     };
 
     let session = "s".repeat(80);
-    let reply = stream(&model(url.clone()), &session, BTreeMap::new()).await;
+    // The account id always comes from the token's claims; a stored header of any spelling
+    // is replaced, and a token without the claim cannot authorize a request.
+    let reply = stream(&model(url.clone()), &session, codex_auth(BTreeMap::new())).await;
     assert_eq!(reply.error_message, None);
 
     let reply = stream(
         &model(format!("{url}/codex")),
         "session",
-        BTreeMap::from([("chatgpt-account-id".into(), "from-credential".into())]),
+        codex_auth(BTreeMap::from([(
+            "ChatGPT-Account-Id".into(),
+            "from-credential".into(),
+        )])),
     )
     .await;
+    assert!(matches!(
+        codex_auth_for("header.e30.signature".into(), BTreeMap::new()),
+        Err(Error::Auth(_))
+    ));
     let failure = reply.failure.as_ref().unwrap();
     assert_eq!(failure.status, Some(429));
     assert_eq!(failure.code.as_deref(), Some("usage_limit_reached"));
@@ -123,7 +145,7 @@ async fn transport_sends_codex_requests_and_explains_usage_limits() {
 
     let (head, _) = &requests[1];
     assert!(head.starts_with("POST /codex/responses "), "{head}");
-    assert_eq!(header(head, "chatgpt-account-id"), ["from-credential"]);
+    assert_eq!(header(head, "chatgpt-account-id"), ["test"]);
     assert_eq!(header(head, "session-id"), ["session"]);
 }
 
@@ -214,9 +236,8 @@ async fn listing_prices_the_account_list_from_the_catalog_and_falls_back_to_the_
     let listed = list
         .list(ModelsRequest {
             auth: Some(ModelAuth {
-                api_key: Some(token()),
                 base_url: Some(format!("{url}/codex")),
-                ..Default::default()
+                ..codex_auth(BTreeMap::new())
             }),
             catalog: catalog.clone(),
             extended_context: false,
