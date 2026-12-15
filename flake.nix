@@ -21,6 +21,7 @@
       in {
         default = pkgs.mkShell {
           packages = with pkgs; [
+            bun
             cargo
             cargo-nextest
             clang

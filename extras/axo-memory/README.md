@@ -2,7 +2,7 @@
 
 Long-term memory for an axo host: banks of plain Markdown notes holding typed facts and links, a derived SQLite index with hybrid keyword and vector search, a `memory://` scheme so the agent reads and edits notes with its ordinary file tools, a `memory_search` tool, and capture of durable facts from finished sessions by a background writer agent.
 
-Licensed **AGPL-3.0-or-later** (see `LICENSE` and `NOTICE`); the rest of Axo-Extras is MIT.
+Licensed **AGPL-3.0-or-later** (see `LICENSE` and `NOTICE`); the rest of axo and Axo-Extras is MIT.
 
 ## Layout
 

@@ -107,13 +107,13 @@ To check before relying on it:
 ## Tests and the pinned release
 
 ```sh
-bun test crates/axo-pi/extension                                          # the mapping, offline
-AXO_TEST_BUN=<absolute bun> cargo nextest run -E 'package(axo-pi)'        # real Bun and pi against a loopback provider
-cargo run -p axo-pi --example smoke -- <absolute bun>                     # live: list models with your pi logins
-cargo run -p axo-pi --example smoke -- <absolute bun> pi/<provider>/<model> [separate]   # live: two turns
+bun test extras/axo-pi/extension                                                                 # the mapping, offline
+AXO_TEST_BUN=<absolute bun> cargo nextest run --manifest-path extras/Cargo.toml -E 'package(axo-pi)'  # real Bun and pi against a loopback provider
+cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun>          # live: list models with your pi logins
+cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> pi/<provider>/<model> [separate]   # live: two turns
 ```
 
-The acceptance test installs pi from npm the first time and reuses Bun's cache afterwards; without `AXO_TEST_BUN` it prints a skip. For editor types, `extension/tsconfig.json` expects an axo checkout beside this repository.
+The acceptance test installs pi from npm the first time and reuses Bun's cache afterwards; without `AXO_TEST_BUN` it prints a skip. For editor types, `extension/tsconfig.json` points at this repository's `packages/axo-extension-sdk`.
 
 To move to another pi release: change both versions in `extension/package.json`, run `bun install` in `extension/`, commit `package.json` and `bun.lock`, then run all four commands above. pi's library API is not stable across releases, so read its changelog for `ModelRuntime` and the message and event types first.
 

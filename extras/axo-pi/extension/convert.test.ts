@@ -1,4 +1,4 @@
-// `bun test crates/axo-pi/extension`: the mapping in `convert.ts`, which needs neither pi nor axo.
+// `bun test extras/axo-pi/extension`: the mapping in `convert.ts`, which needs neither pi nor axo.
 
 import { expect, test } from "bun:test";
 import type { Message_Serialize, Model, SimpleStreamOptions_Serialize } from "@axo/extension-sdk";

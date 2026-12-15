@@ -1,20 +1,25 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "axo-anthropic-auth",
+    "axo-codex",
+    "axo-memory",
+    "axo-models",
+    "axo-pi",
+    "axo-predict",
+]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
-repository = "https://git.ryot.foo/toph/Axo-Extras"
+repository = "https://git.ryot.foo/toph/axo"
 
 [workspace.dependencies]
-# The rev of `axo`, `axo-agent`, `axo-ai` and `axo-extensions` must equal the host's axo rev,
-# or Cargo builds two copies of each.
-axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
-axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
-axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
-axo-extensions = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
+axo = { path = "../crates/axo" }
+axo-agent = { path = "../crates/axo-agent" }
+axo-ai = { path = "../crates/axo-ai" }
+axo-extensions = { path = "../crates/axo-extensions" }
 # Versions and features match axo's `[workspace.dependencies]`.
 async-trait = "0.1.92"
 base64 = "0.23.1"

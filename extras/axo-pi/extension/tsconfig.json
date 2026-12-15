@@ -9,7 +9,7 @@
     "skipLibCheck": true,
     "types": ["node"],
     "paths": {
-      "@axo/extension-sdk": ["../../../../axo/packages/axo-extension-sdk/index.ts"]
+      "@axo/extension-sdk": ["../../../packages/axo-extension-sdk/index.ts"]
     }
   },
   "include": ["*.ts"],

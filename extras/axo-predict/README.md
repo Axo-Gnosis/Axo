@@ -11,7 +11,7 @@ Local predictive text for a prompt editor: completes the word being typed and, w
 - `observe(text)` (or `observe_deferred` + `HeadUpdate::compute` + `apply_head` to run the model forward pass off the typing lock): call once per typed run of a submitted prompt, off the typing path. `set_model` is also slow (loads 145 MB, consumes the prompt memory); call it off the typing path.
 - `persist()`: writes only when something was learned; call it periodically and at shutdown.
 - `open` fails on a corrupt or unknown-version snapshot; recover with `reset_dir` and open again.
-- candle-core is patched to a fork in this workspace (see the root README); hosts must carry the same `[patch.crates-io]` line or the language model runs 3–4× slower.
+- candle-core is patched to a fork in this workspace (see `extras/README.md`); hosts must carry the same `[patch.crates-io]` line or the language model runs 3-4x slower.
 
 ## Privacy
 
@@ -23,7 +23,7 @@ English only. Next-word suggestions appear only at the end of a line after plain
 
 ## Bench
 
-`cargo run --release -p axo-predict --example replay -- <prompts.json> <models_root> [held=60]` replays held-out prompts keystroke by keystroke and prints latency and match rates.
+`cargo run --manifest-path extras/Cargo.toml --release -p axo-predict --example replay -- <prompts.json> <models_root> [held=60]` replays held-out prompts keystroke by keystroke and prints latency and match rates.
 
 Measured on Ryzen 9 7900X3D (`held=10`, 791 chars, patched candle, `RAYON_NUM_THREADS=4 CANDLE_NUM_THREADS=4`):
 

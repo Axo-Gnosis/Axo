@@ -27,7 +27,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 - Axome and Axo-Extras are consumers and evidence, not specifications. Restate a need they report as a generic host scenario before designing the API, and name them in docs only as examples.
 - Heavy use by Axome or Extras does not earn a feature a place in core; it must pass rule 1 above. A capability that only some hosts want belongs in Extras, with axo supplying any seam it needs.
 - Nothing in axo's code, prompts, or bundled docs refers to Axophyte or depends on its conventions.
-- Extras pins axo-ai by git rev, which must match its host's axo rev. A breaking axo-ai change means bumping Extras and Axome together.
+- Extras lives in this repository under `extras/` as a separate Cargo workspace excluded from the root workspace, depending on `crates/*` by path. Core crates must never depend on `extras/*`. When a core API changes, update affected `extras/` crates in the same change and run the extras checks alongside core checks; hosts still depend on one `axo` repository. See [extras/AGENTS.md](extras/AGENTS.md) for Extras-specific rules and commands.
 
 ## Embedder-First Design
 
@@ -88,6 +88,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
+- **Separate `extras/` workspace**: Root `--workspace` commands cover only `crates/*` so core builds and tests stay fast. Run `extras/` checks separately against [extras/Cargo.toml](extras/Cargo.toml) (see [extras/AGENTS.md](extras/AGENTS.md)).
 - **Fast iteration**: The dev shell compiles workspace crates incrementally and takes dependencies from `sccache`. While iterating, run the clippy command instead of the check command: clippy reports everything check does and the two share no work, so running both costs about twice as much. Keep `--workspace --all-features` on every command: a `-p <crate>` build resolves different features, so it is a separate build that starts from scratch the first time.
 - **Offline deterministic tests**: All `cargo test` suites must run offline without API keys or network access. Use `crates/*/examples/` for live model smoke runs.
 - **Doc & supervision gates**: `cargo test --workspace --all-features --test doc_identifiers` rejects backticked identifiers in README.md, AGENTS.md, and `crates/axo/docs/` that do not exist in source. Cgroup supervision tests run only with `$AXO_TEST_CGROUP=1` in a delegated cgroup. Real-Bun acceptance (`cargo test --workspace --all-features --test bun_provider`) runs only with `$AXO_TEST_BUN` set to an absolute Bun path.

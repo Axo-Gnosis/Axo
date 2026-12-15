@@ -1,17 +1,17 @@
 # Axo-Extras
 
-Optional capabilities for [axo](https://git.ryot.foo/toph/axo) hosts, kept out of axo's core. These are features worth having that not every host wants, or wants done this way. Each crate is built only on axo's public API, to axo's engineering standards, and assumes nothing about its host ([Axome](https://github.com/tophc7/Axome) is one consumer). A host embeds only the crates it wants.
+Optional capabilities for [axo](../README.md) hosts, kept out of axo's core in a separate Cargo workspace inside this repository. These are features worth having that not every host wants, or wants done this way. Each crate is built only on axo's public API, to axo's engineering standards, and assumes nothing about its host ([Axome](https://github.com/tophc7/Axome) is one consumer). A host embeds only the crates it wants.
 
 | Crate | What it adds |
 |---|---|
-| `axo-memory` | Long-term memory: linked Markdown notes in banks, hybrid keyword and vector search (bundled BGE-small embedder), a `memory://` scheme and `memory_search` tool, and capture of durable facts from sessions by a writer agent. AGPL-3.0-or-later ([README](crates/axo-memory/README.md)) |
+| `axo-memory` | Long-term memory: linked Markdown notes in banks, hybrid keyword and vector search (bundled BGE-small embedder), a `memory://` scheme and `memory_search` tool, and capture of durable facts from sessions by a writer agent. AGPL-3.0-or-later ([README](axo-memory/README.md)) |
 | `axo-models` | Pinned local model files: verified download onto disk and a typed state (missing, downloading, ready, failed) |
-| `axo-pi` | [pi](https://github.com/earendil-works/pi) as a model provider: an axo Bun extension that loads pi's own library, so pi's logins, token refresh, request shaping and HTTP calls serve axo's requests ([README](crates/axo-pi/README.md)) |
-| `axo-predict` | Local predictive text for prompt editors: word completion from a personal n-gram engine, plus next-word suggestion with an optional on-device language model ([README](crates/axo-predict/README.md)) |
+| `axo-pi` | [pi](https://github.com/earendil-works/pi) as a model provider: an axo Bun extension that loads pi's own library, so pi's logins, token refresh, request shaping and HTTP calls serve axo's requests ([README](axo-pi/README.md)) |
+| `axo-predict` | Local predictive text for prompt editors: word completion from a personal n-gram engine, plus next-word suggestion with an optional on-device language model ([README](axo-predict/README.md)) |
 
 ## Licences
 
-Every crate is MIT except `axo-memory`, which is AGPL-3.0-or-later because it ports [Basic Memory](https://github.com/basicmachines-co/basic-memory) (see its `NOTICE`).
+Every crate is MIT (root [LICENSE](../LICENSE)) except `axo-memory`, which is AGPL-3.0-or-later because it ports [Basic Memory](https://github.com/basicmachines-co/basic-memory) (see its [LICENSE](axo-memory/LICENSE) and [NOTICE](axo-memory/NOTICE)).
 
 ## Subscription providers
 
@@ -43,36 +43,28 @@ let changed = axo_pi::write_extension(&extensions_root, &axo_pi::Options::defaul
 extensions.configure(&enabled).await?;
 ```
 
-It needs the host's Bun, and the network the first time: axo's extension manager installs the pinned pi release from npm. Credential modes, login, the runner environment and the limits are in the [crate README](crates/axo-pi/README.md).
+It needs the host's Bun, and the network the first time: axo's extension manager installs the pinned pi release from npm. Credential modes, login, the runner environment and the limits are in the [crate README](axo-pi/README.md).
 
 ## Versioning
 
-`axo`, `axo-agent`, `axo-ai` and `axo-extensions` are pinned by one git rev in `Cargo.toml`. It must equal the host's axo rev, or Cargo builds two copies of each and `Provider`, `Scheme` and `Tool` do not type-check. Bump both together. Crates without an axo dependency (`axo-models`, `axo-predict`, and `axo-pi` outside its tests) are exempt from this rule, but `axo-pi`'s extension is written against one axo extension SDK version (`sdk` in its `extension.json`).
+`extras/` lives in the `axo` repository and depends on `../crates/*` by path, so core and extras always match in the same commit. Hosts point both core and extras dependencies at the same `axo` git repository (branch or rev) and never need coordinated bumps. `axo-pi`'s extension is written against the in-repo extension SDK version (`sdk` in its `extension.json`).
 
-`axo-memory` depends on `rusqlite` with bundled SQLite; its version must equal the host's, because two bundled SQLite copies do not link.
+Two third-party pins still apply to downstream hosts:
 
-`candle-core` is temporarily patched to a fork carrying an unreleased fix (see `[patch.crates-io]` in `Cargo.toml`). Patches do not propagate to dependents: a host that uses `axo-predict` or `axo-memory` must carry the same `[patch.crates-io]` line.
-
-To develop against a local axo checkout, add an untracked `.cargo/config.toml`:
-
-```toml
-[patch."https://git.ryot.foo/toph/axo.git"]
-axo = { path = "../axo/crates/axo" }
-axo-agent = { path = "../axo/crates/axo-agent" }
-axo-ai = { path = "../axo/crates/axo-ai" }
-axo-extensions = { path = "../axo/crates/axo-extensions" }
-```
+- `axo-memory` depends on `rusqlite` with bundled SQLite; its version must equal the host's, because two bundled SQLite copies do not link.
+- `candle-core` is temporarily patched to a fork carrying an unreleased fix (see `[patch.crates-io]` in `extras/Cargo.toml`). Patches do not propagate to dependents: a host that uses `axo-predict` or `axo-memory` must carry the same `[patch.crates-io]` line.
 
 ## Checks
 
+Run inside the repository's `nix develop` shell (from the repo root, or drop `--manifest-path extras/Cargo.toml` when inside `extras/`):
+
 ```sh
-nix develop -c cargo nextest run --workspace   # fast parallel runner (or `cargo test --workspace`)
-nix develop -c cargo check --workspace --all-targets
-nix develop -c cargo clippy --workspace --all-targets -- -D warnings
-nix develop -c cargo fmt --check
-nix develop -c bun test crates/axo-pi/extension                                # axo-pi's TypeScript
-AXO_TEST_BUN=<absolute bun> nix develop -c cargo nextest run -E 'package(axo-pi)'   # real Bun and pi; installs pi from npm once
-cargo run -p axo-pi --example smoke -- <absolute bun> [pi/<provider>/<model>]  # live, with your pi logins
-cargo run -p axo-codex --example login -- --dir <dir> openai-codex            # login, then print usage
-cargo run -p axo-codex --example login -- --dir <dir> anthropic-auth --usage   # usage only
+nix develop -c cargo nextest run --manifest-path extras/Cargo.toml --workspace   # fast parallel runner (or `cargo test`)
+nix develop -c cargo clippy --manifest-path extras/Cargo.toml --workspace --all-targets -- -D warnings
+nix develop -c cargo fmt --manifest-path extras/Cargo.toml --all --check
+nix develop -c bun test extras/axo-pi/extension                                  # axo-pi's TypeScript
+AXO_TEST_BUN=<absolute bun> nix develop -c cargo nextest run --manifest-path extras/Cargo.toml -E 'package(axo-pi)'  # real Bun and pi; installs pi from npm once
+cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> [pi/<provider>/<model>]      # live, with your pi logins
+cargo run --manifest-path extras/Cargo.toml -p axo-codex --example login -- --dir <dir> openai-codex                 # login, then print usage
+cargo run --manifest-path extras/Cargo.toml -p axo-codex --example login -- --dir <dir> anthropic-auth --usage       # usage only
 ```

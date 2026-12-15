@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/axo-ai", "crates/axo-agent", "crates/axo-macros", "crates/axo", "crates/axo-extensions"]
+exclude = ["extras"]
 
 [workspace.package]
 edition = "2024"

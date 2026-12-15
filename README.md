@@ -4,7 +4,7 @@
 
 `axo` is built to be linked directly into Rust hosts such as [Axome](https://github.com/tophc7/Axome), running durable agent sessions in a single process (~92 MiB PSS idle for one to three live sessions; see [plan/research/README.md](plan/research/README.md#memory-measurements)) without a sidecar runtime or terminal UI.
 
-axo stays host-agnostic: Axome is its reference host, not its specification. Useful capabilities that not every host wants, such as subscription providers, local models, and predictive text, live in [Axo-Extras](https://git.ryot.foo/toph/Axo-Extras) as opt-in crates built on axo's public API.
+axo stays host-agnostic: Axome is its reference host, not its specification. Useful capabilities that not every host wants, such as subscription providers, local models, predictive text, and long-term memory, live in [extras/](extras/README.md) as opt-in crates in a separate workspace built on axo's public API.
 
 It ports [pi](https://github.com/earendil-works/pi) v1.3.0's core architecture—a sectioned system prompt stored in the transcript, delta-only streaming events, a tool-calling agent loop, and an append-only JSONL session tree—while adding crash recovery, recoverable `/shake` and cache-preserving compaction, cached Nix flake dev shells, and granular project access controls.
 
@@ -126,7 +126,7 @@ Without `.config(..)`, sessions run on default settings with no project layer. W
 
 Hosts keep one `Models` for their lifetime: `Models::reload` applies configuration changes in place, `Models::refresh` (also run on a timer) applies fresh catalog data and re-lists runtime providers, `Models::relist` re-lists one, open sessions pick up a changed model definition at their next request, `Models::register` and `Models::unregister` add and remove runtime providers (with their own `ProviderLogin`, `RequestRewrite`, `ProviderTransport`, `ProviderModels` and `ProviderUsage`), and `Models::login` runs a provider's login through the host's `LoginInteraction`. Hosts can list provider metadata with `Models::providers()` and inspect credential provenance with `Models::credential_source()` without exposing secrets, validating keys, or refreshing OAuth tokens. See [Models & Credentials](crates/axo/docs/configuration.md#models-axo_aimodelsconfig--credentials).
 
-axo speaks wire protocols only; subscription providers such as ChatGPT Codex and Claude subscription live outside axo (for example in Axo-Extras) and are registered by the host through the same provider seam. See [Runtime providers, login, and reload](crates/axo/docs/configuration.md#runtime-providers-login-and-reload).
+axo speaks wire protocols only; subscription providers such as ChatGPT Codex and Claude subscription live outside core (for example in [extras/](extras/README.md)) and are registered by the host through the same provider seam. See [Runtime providers, login, and reload](crates/axo/docs/configuration.md#runtime-providers-login-and-reload).
 
 Durable server hosts can opt into cgroup supervision (`Supervision::Cgroup`), where commands run in cgroup v2 jobs and the host routes arguments in `main` to `axo::exec::supervisor::run`. See [Command supervision](crates/axo/docs/configuration.md#command-supervision-axosupervision) for the synchronous routing `main` example and failure details.
 
@@ -158,6 +158,13 @@ axo/
 │       └── tests/                  # `bridge`, `bun_provider` (opt-in), `bindings`, `ext_reference`, `runner-activation.test.ts` (Bun)
 ├── packages/
 │   └── axo-extension-sdk/          # Type-only `@axo/extension-sdk` author contract
+├── extras/                         # Optional host-agnostic crates in a separate workspace (see extras/README.md)
+│   ├── axo-anthropic-auth/         # Claude subscription OAuth provider (`anthropic-auth`)
+│   ├── axo-codex/                  # ChatGPT Codex OAuth provider (`openai-codex`)
+│   ├── axo-memory/                 # Long-term Markdown memory, hybrid search, writer capture (AGPL-3.0-or-later)
+│   ├── axo-models/                 # Verified pinned local model downloads
+│   ├── axo-pi/                     # pi as a model provider (Bun extension)
+│   └── axo-predict/                # Local n-gram + optional on-device LM predictive text
 └── plan/                           # Architecture design, pi port studies, and background research
     ├── design.md                   # Goals, non-goals, architecture, and settled core decisions
     ├── plan.md                     # Active planning, next tracks, and open design discussions
@@ -170,7 +177,7 @@ axo/
 
 ## Development
 
-Enter the Nix development shell for the Rust toolchain (`cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer`):
+Enter the Nix development shell for the Rust toolchain (`cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer`) and `bun`:
 
 ```sh
 nix develop
@@ -183,6 +190,15 @@ systemd-run --user --scope -p Delegate=yes -- env AXO_TEST_CGROUP=1 AXO_TEST_BUN
 bun test crates/axo-extensions/tests/runner-activation.test.ts  # embedded runner activation and rollback checks; needs Bun
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
+```
+
+`extras/` is excluded from the root workspace so core builds and tests stay fast and never pull in optional dependencies. Run extras checks through [extras/Cargo.toml](extras/Cargo.toml) (see [extras/README.md](extras/README.md#checks)):
+
+```sh
+cargo clippy --manifest-path extras/Cargo.toml --workspace --all-targets -- -D warnings
+cargo nextest run --manifest-path extras/Cargo.toml --workspace
+cargo fmt --manifest-path extras/Cargo.toml --all --check
+bun test extras/axo-pi/extension
 ```
 
 Drive a live or resumed session from the command line with the `drive` example:
@@ -212,4 +228,4 @@ cargo run --release -p axo --example memory -- --sessions 3
 
 ## License
 
-[MIT](./LICENSE). `axo` ports ideas and prompt text from [pi](https://github.com/earendil-works/pi) and [oh-my-pi](https://github.com/can1357/oh-my-pi), both MIT-licensed; code and prompts adapted from them retain their copyright notices.
+[MIT](./LICENSE) for core (`crates/`) and every `extras/` crate except `extras/axo-memory`, which is an opt-in crate licensed **AGPL-3.0-or-later** (see [extras/axo-memory/LICENSE](extras/axo-memory/LICENSE) and [extras/axo-memory/NOTICE](extras/axo-memory/NOTICE)). `axo` ports ideas and prompt text from [pi](https://github.com/earendil-works/pi) and [oh-my-pi](https://github.com/can1357/oh-my-pi), both MIT-licensed; code and prompts adapted from them retain their copyright notices.
