@@ -6,6 +6,7 @@ Optional capabilities for [axo](https://git.ryot.foo/toph/axo) hosts, kept out o
 |---|---|
 | `axo-memory` | Long-term memory: linked Markdown notes in banks, hybrid keyword and vector search (bundled BGE-small embedder), a `memory://` scheme and `memory_search` tool, and capture of durable facts from sessions by a writer agent. AGPL-3.0-or-later ([README](crates/axo-memory/README.md)) |
 | `axo-models` | Pinned local model files: verified download onto disk and a typed state (missing, downloading, ready, failed) |
+| `axo-pi` | [pi](https://github.com/earendil-works/pi) as a model provider: an axo Bun extension that loads pi's own library, so pi's logins, token refresh, request shaping and HTTP calls serve axo's requests ([README](crates/axo-pi/README.md)) |
 | `axo-predict` | Local predictive text for prompt editors: word completion from a personal n-gram engine, plus next-word suggestion with an optional on-device language model ([README](crates/axo-predict/README.md)) |
 
 ## Licences
@@ -20,7 +21,6 @@ axo speaks wire protocols; these crates sign in to a subscription and plug into 
 |---|---|---|
 | `axo-codex` | `openai-codex` | ChatGPT OAuth (browser + loopback on `127.0.0.1:1455`), the account's Codex model list priced from the catalog's `openai` rows (a fixed offline floor until the first listing), usage limits (`wham/usage`: plan, 5-hour and weekly windows, per-model meters, spend cap; `x-codex-*` headers on every response), and the Codex exchange over axo's OpenAI Responses adapter |
 | `axo-anthropic-auth` | `anthropic-auth` | claude.ai OAuth (pasted code), the account's Claude models (`/v1/models`, described by the catalog's first-party rows without API pricing; every first-party row while logged out), usage limits (`/api/oauth/usage` and `/api/oauth/profile`: plan, email, 5-hour, weekly and per-model weekly windows, extra usage; `anthropic-ratelimit-unified-*` headers on every response), and the subscription exchange over axo's Anthropic Messages adapter |
-| `axo-antigravity` | `google-antigravity` | Browser OAuth with PKCE and loopback, the account's curated chat model catalog, account quota from Cloud Code's `retrieveUserQuotaSummary`, and direct Cloud Code streaming over axo's Google adapter. OAuth only; no API-key fallback ([README](crates/axo-antigravity/README.md)) |
 
 ## Registering
 
@@ -33,24 +33,21 @@ Credentials live in the `registered/axo-extras/<id>` slots of the host's credent
 
 Usage limits are read through axo: `Models::usage(id)` returns what is known without a request, `Models::refresh_usage(id)` asks the account at most once every five minutes, and `Models::subscribe_usage()` signals changes.
 
-### Antigravity registration
+## pi bridge
 
-The host supplies an AGY-enabled Google desktop OAuth registration that accepts `http://127.0.0.1:51121/oauth-callback`, its registered scopes, and any required installed-client secret, plus the public Antigravity CLI build version and positive changelist. The crate ships neither OAuth credentials nor a default CLI build, and does not use an API key, native client, or native credential file. The host's `reqwest::ClientBuilder` carries its client settings; the crate finalizes it with redirects and retries disabled:
+`axo-pi` is not a `Provider` passed to `models.register`. It is an axo Bun extension, shipped inside the crate, that serves one provider, `pi`, whose models are named `pi/<pi provider>/<pi model>`. The host writes the package into one of its extension roots and enables it like any other extension:
 
 ```rust
-let client = axo_antigravity::DesktopOAuthClient::new(client_id, client_secret, scopes)?;
-let identity = axo_antigravity::CliClientIdentity::new(cli_version, cli_changelist)?;
-models.register(
-    "axo-extras",
-    axo_antigravity::provider(reqwest::Client::builder(), client, identity)?,
-)?;
+let changed = axo_pi::write_extension(&extensions_root, &axo_pi::Options::default())?;
+// with `axo_pi::EXTENSION_ID` among the enabled extensions:
+extensions.configure(&enabled).await?;
 ```
 
-Login, discovery, catalog routing, quota and failure handling are in the [crate README](crates/axo-antigravity/README.md).
+It needs the host's Bun, and the network the first time: axo's extension manager installs the pinned pi release from npm. Credential modes, login, the runner environment and the limits are in the [crate README](crates/axo-pi/README.md).
 
 ## Versioning
 
-`axo`, `axo-agent` and `axo-ai` are pinned by one git rev in `Cargo.toml`. It must equal the host's axo rev, or Cargo builds two copies of each and `Provider`, `Scheme` and `Tool` do not type-check. Bump both together. Crates without an axo dependency (`axo-models`, `axo-predict`) are exempt from this rule.
+`axo`, `axo-agent`, `axo-ai` and `axo-extensions` are pinned by one git rev in `Cargo.toml`. It must equal the host's axo rev, or Cargo builds two copies of each and `Provider`, `Scheme` and `Tool` do not type-check. Bump both together. Crates without an axo dependency (`axo-models`, `axo-predict`, and `axo-pi` outside its tests) are exempt from this rule, but `axo-pi`'s extension is written against one axo extension SDK version (`sdk` in its `extension.json`).
 
 `axo-memory` depends on `rusqlite` with bundled SQLite; its version must equal the host's, because two bundled SQLite copies do not link.
 
@@ -63,6 +60,7 @@ To develop against a local axo checkout, add an untracked `.cargo/config.toml`:
 axo = { path = "../axo/crates/axo" }
 axo-agent = { path = "../axo/crates/axo-agent" }
 axo-ai = { path = "../axo/crates/axo-ai" }
+axo-extensions = { path = "../axo/crates/axo-extensions" }
 ```
 
 ## Checks
@@ -72,6 +70,9 @@ nix develop -c cargo nextest run --workspace   # fast parallel runner (or `cargo
 nix develop -c cargo check --workspace --all-targets
 nix develop -c cargo clippy --workspace --all-targets -- -D warnings
 nix develop -c cargo fmt --check
+nix develop -c bun test crates/axo-pi/extension                                # axo-pi's TypeScript
+AXO_TEST_BUN=<absolute bun> nix develop -c cargo nextest run -E 'package(axo-pi)'   # real Bun and pi; installs pi from npm once
+cargo run -p axo-pi --example smoke -- <absolute bun> [pi/<provider>/<model>]  # live, with your pi logins
 cargo run -p axo-codex --example login -- --dir <dir> openai-codex            # login, then print usage
 cargo run -p axo-codex --example login -- --dir <dir> anthropic-auth --usage   # usage only
 ```

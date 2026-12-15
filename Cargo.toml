@@ -9,15 +9,15 @@ rust-version = "1.89"
 repository = "https://git.ryot.foo/toph/Axo-Extras"
 
 [workspace.dependencies]
-# The rev of `axo`, `axo-agent` and `axo-ai` must equal the host's axo rev, or Cargo builds
-# two copies of each.
-axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "1ff7741397cf0a8c18b7935640df0e442fac4baa" }
-axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "1ff7741397cf0a8c18b7935640df0e442fac4baa" }
-axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "1ff7741397cf0a8c18b7935640df0e442fac4baa" }
+# The rev of `axo`, `axo-agent`, `axo-ai` and `axo-extensions` must equal the host's axo rev,
+# or Cargo builds two copies of each.
+axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
+axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
+axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
+axo-extensions = { git = "https://git.ryot.foo/toph/axo.git", rev = "e372fd0b98304dcf6ef47d71417961ad813f54a3" }
 # Versions and features match axo's `[workspace.dependencies]`.
 async-trait = "0.1.92"
 base64 = "0.23.1"
-bytes = "1.12.1"
 futures = "0.3.34"
 jiff = "0.2.38"
 rand = "0.10.3"
@@ -36,7 +36,6 @@ unicode-normalization = "0.1.26"
 url = "2.5.8"
 # Not in axo.
 anyhow = "1.0"
-percent-encoding = "2.3.2"
 # candle and tokenizers match the host's, or the host builds two of each.
 candle-core = "0.11"
 candle-nn = "0.11"

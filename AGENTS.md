@@ -1,6 +1,6 @@
 # Axo-Extras
 
-Optional, host-agnostic capabilities for axo hosts that stay out of axo's core: subscription providers, local model files, predictive text, and long-term memory.
+Optional, host-agnostic capabilities for axo hosts that stay out of axo's core: subscription providers, pi as a model provider, local model files, predictive text, and long-term memory.
 
 ## The Axo Family
 
@@ -35,7 +35,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 ## Living Documentation
 
 - **README.md**: the crate table, provider registration, versioning, and checks. Update it with every crate, API, or behavior change.
-- **crates/<crate>/README.md**: the reference for a crate that needs more than a table row (currently axo-predict, axo-memory and axo-antigravity).
+- **crates/<crate>/README.md**: the reference for a crate that needs more than a table row (currently axo-predict, axo-memory and axo-pi).
 
 ## Versioning
 
@@ -50,6 +50,9 @@ cargo check --workspace --all-targets
 cargo nextest run --workspace   # or `cargo test --workspace`
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
+bun test crates/axo-pi/extension   # the TypeScript half of axo-pi
 ```
+
+`axo-pi` is a Bun extension shipped by a Rust crate: its TypeScript lives in `crates/axo-pi/extension/`. Its acceptance test runs only with `$AXO_TEST_BUN` set to an absolute Bun path and installs pi from npm the first time; without it the test prints a skip.
 
 The dev shell compiles workspace crates incrementally and takes dependencies from `sccache`. While iterating, run the clippy command instead of the check command: clippy reports everything check does and the two share no work, so running both costs about twice as much.

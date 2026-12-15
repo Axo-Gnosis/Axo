@@ -38,6 +38,7 @@ pub fn provider() -> Result<axo_ai::Provider, Error> {
         })),
         list_models: Some(Arc::new(models::AnthropicAuthModels { http: http.clone() })),
         usage: Some(Arc::new(usage::AnthropicAuthUsage { http })),
+        stream: None,
     })
 }
 

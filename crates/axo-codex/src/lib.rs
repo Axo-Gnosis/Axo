@@ -29,5 +29,6 @@ pub fn provider(http: reqwest::Client) -> axo_ai::Provider {
         transport: Some(Arc::new(transport::CodexTransport { http: http.clone() })),
         list_models: Some(Arc::new(models::CodexModels { http: http.clone() })),
         usage: Some(Arc::new(usage::CodexUsage { http })),
+        stream: None,
     }
 }

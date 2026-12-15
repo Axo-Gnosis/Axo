@@ -313,6 +313,10 @@ fn codex_model(row: CodexRow, catalog: &[std::sync::Arc<Model>], extended_contex
         context_window: row.context_window,
         max_tokens: MAX_TOKENS,
         provider_options: None,
+        prompt_cache: None,
+        tool_changes: None,
+        rank: None,
+        label: None,
         // The prompt goes out as a leading developer item; later prompt changes follow in place.
         compat: Compat {
             supports_mid_convo_system_messages: Some(true),
