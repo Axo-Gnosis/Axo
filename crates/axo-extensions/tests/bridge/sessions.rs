@@ -1911,7 +1911,7 @@ async fn extension_model_policy_follows_manifest_runtime_and_enablement() {
         &json!({
             "id": "proj", "entry": "index.ts",
             "commands": [{"name": "probe", "description": "Probe"}],
-            "modelPolicy": {"block": ["other"]},
+            "modelPolicy": {"block": [{"literal": "other"}]},
         })
         .to_string(),
     );
@@ -1953,22 +1953,47 @@ async fn extension_model_policy_follows_manifest_runtime_and_enablement() {
     };
 
     // Runtime rules replace the manifest's; `null` restores them; invalid rules change nothing.
-    set(json!({"block": ["test/*"]})).await.unwrap();
+    set(json!({"block": [{"regex": "^test/"}]})).await.unwrap();
     assert!(models.find("other/m").is_some());
     assert!(models.find("test/m").is_none());
-    let (code, _) = set(json!({"block": [""]})).await.unwrap_err();
-    assert_eq!(code, "invalid_arguments");
-    assert!(models.find("test/m").is_none());
+    // The discarded bare-string shape and well-shaped but invalid patterns are both refused.
+    for bad in [
+        json!({"block": ["test"]}),
+        json!({"block": [{"literal": ""}]}),
+        json!({"block": [{"regex": "("}]}),
+    ] {
+        let (code, _) = set(bad.clone()).await.unwrap_err();
+        assert_eq!(code, "invalid_arguments", "{bad}");
+        assert!(models.find("test/m").is_none() && models.find("other/m").is_some());
+    }
     set(Value::Null).await.unwrap();
     assert!(models.find("test/m").is_some());
     assert_eq!(blocked(), Some(vec!["extension proj".to_owned()]));
     set(json!({"allow": []})).await.unwrap();
     assert!(models.all().is_empty());
+    set(Value::Null).await.unwrap();
+
+    // A rescan whose manifest became invalid keeps the last accepted rules.
+    let invalid = json!({
+        "id": "proj", "entry": "index.ts",
+        "commands": [{"name": "probe", "description": "Probe"}],
+        "modelPolicy": {"block": ["other"]},
+    })
+    .to_string();
+    host.write_package("folder-root", "proj", &invalid);
+    scope.configure(&enabled(&[("proj", None)])).await.unwrap();
+    assert!(models.find("other/m").is_none());
+    assert_eq!(blocked(), Some(vec!["extension proj".to_owned()]));
 
     // Disabling the extension drops its layer, runtime rules included.
     session.shutdown().await;
     scope.configure(&enabled(&[])).await.unwrap();
     assert!(models.find("other/m").is_some() && models.find("test/m").is_some());
+    assert_eq!(blocked(), None);
+
+    // An extension whose manifest was never valid is never admitted, so it adds no layer.
+    scope.configure(&enabled(&[("proj", None)])).await.unwrap();
+    assert!(models.find("other/m").is_some());
     assert_eq!(blocked(), None);
     extensions.shutdown().await;
 }

@@ -51,8 +51,8 @@ pub use model::{
 };
 pub use models::config::ModelsConfig;
 pub use models::{
-    AuthMethodInfo, BlockedModel, ModelPolicyLayer, ModelRules, Models, ModelsOptions,
-    ProviderInfo, ProviderLayer, ProviderOrigin,
+    AuthMethodInfo, BlockedModel, ModelFilter, ModelPattern, ModelPolicyLayer, ModelRules, Models,
+    ModelsOptions, ModelsSnapshot, ProviderInfo, ProviderLayer, ProviderOrigin, ProviderRules,
 };
 pub use overflow::{is_context_overflow, is_overflow_diagnostic, is_recoverable_length};
 pub use retry::{is_fatal_error, is_retryable_error};

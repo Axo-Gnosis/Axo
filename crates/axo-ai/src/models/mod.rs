@@ -35,11 +35,23 @@ use crate::api::google::GoogleApi;
 use crate::api::openai_responses::ResponsesApi;
 use crate::auth::CredentialStore;
 use crate::auth::provider::KeyAuth;
+use crate::model::Model;
 
 use self::config::ModelsConfig;
 use self::feeds::Inputs;
-pub use self::policy::{BlockedModel, ModelPolicyLayer, ModelRules};
+pub use self::policy::{
+    BlockedModel, ModelFilter, ModelPattern, ModelPolicyLayer, ModelRules, ProviderRules,
+};
 use self::registry::{Scope, State, View};
+
+/// The admitted and blocked models of one publication, from `Models::snapshot`.
+#[derive(Debug, Clone)]
+pub struct ModelsSnapshot {
+    /// What `Models::all` returns.
+    pub admitted: Arc<[Arc<Model>]>,
+    /// What `Models::blocked` returns.
+    pub blocked: Vec<BlockedModel>,
+}
 
 /// Public provider metadata without credential values.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]

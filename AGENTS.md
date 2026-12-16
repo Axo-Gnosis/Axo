@@ -46,6 +46,12 @@ For every feature or architectural change, evaluate it from the host's side:
 
 Validate the host-facing path, not just the internal mechanism. If the architecture prevents a legitimate intended integration, treat that as a design gap rather than leaving the host to work around it.
 
+## Backward Compatibility
+
+**No backward compatibility during active development.** Choose the correct long-term design over preserving old APIs, configuration, wire protocols, or storage formats. Make a clean cutover: update affected callers, tests, and docs, and remove the superseded path. Do not add or retain aliases, shims, legacy readers, dual formats, mixed-version support, or automatic migrations solely for compatibility unless Toph explicitly asks for it.
+
+**Breaking a format is not permission to delete data.** Call out what will stop working or become unreadable. If existing user data needs to carry forward, prefer a one-off migration over permanent compatibility code. Don’t silently wipe it.
+
 ## Living Documentation (Paramount)
 
 Architecture, active plans, and runtime reference docs live in dedicated files—do not duplicate them here, and **never let them drift**:

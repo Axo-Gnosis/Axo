@@ -1358,10 +1358,23 @@ mod tests {
             "duplicate toolPolicy hook",
         )
         .await;
+        // A bare string is the discarded pattern format: the manifest does not parse.
         not_admitted(
-            "empty-model-pattern",
+            "bare-model-pattern",
             json!({ "modelPolicy": { "block": ["/m"] } }),
-            "modelPolicy:",
+            "unknown variant",
+        )
+        .await;
+        not_admitted(
+            "invalid-model-literal",
+            json!({ "modelPolicy": { "block": [{ "literal": "/m" }] } }),
+            "modelPolicy: invalid model policy literal",
+        )
+        .await;
+        not_admitted(
+            "invalid-model-regex",
+            json!({ "modelPolicy": { "providers": { "p": { "allow": [{ "regex": "(" }] } } } }),
+            "modelPolicy: invalid model policy regex",
         )
         .await;
         std::fs::write(root.join("rules.md"), "outside").unwrap();

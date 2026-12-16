@@ -6,7 +6,7 @@ use crate::common;
 use axo::{Command, Error, SessionOptions};
 use axo_agent::RunOutcome;
 use axo_ai::testing::reply_text;
-use axo_ai::{ModelRules, ScriptedTurn};
+use axo_ai::{ModelPattern, ModelRules, ScriptedTurn};
 use common::{options, within};
 use serde_json::json;
 
@@ -17,7 +17,8 @@ fn models() -> serde_json::Value {
 fn block(pattern: &str) -> ModelRules {
     ModelRules {
         allow: None,
-        block: vec![pattern.into()],
+        block: vec![ModelPattern::Literal(pattern.into())],
+        ..Default::default()
     }
 }
 

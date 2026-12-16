@@ -3166,6 +3166,18 @@ export type ModelAuth_Serialize = {
 	credentialMetadata?: { [key in string]: string },
 };
 
+/**
+ *  One model policy pattern; in JSON `{"literal": ".."}` or `{"regex": ".."}`.
+ * 
+ *  A global `Literal` is a provider id (the whole provider) or an exact `provider/model`
+ *  selector split at its first `/`, both halves non-empty. A per-provider `Literal` is an
+ *  exact, non-empty model id, which may itself contain `/`. Literals match only themselves:
+ *  `*` is an ordinary character. A `Regex` (non-empty, Rust `regex` syntax) is searched
+ *  anywhere in the full `provider/model` selector (global) or the model id (per-provider);
+ *  anchor it with `^` and `$` to match the whole text.
+ */
+export type ModelPattern = ({ literal: string }) & { regex?: never } | ({ regex: string }) & { literal?: never };
+
 /**  Prompt-cache lifetimes in seconds per retention tier; an unset tier is unknown. */
 export type ModelPromptCache = ModelPromptCache_Serialize | ModelPromptCache_Deserialize;
 
@@ -3196,29 +3208,39 @@ export type ModelPromptCache_Serialize = {
 };
 
 /**
- *  Which models a policy layer admits. Patterns: `provider` (the whole provider) or
- *  `provider/model`; `*` matches any run of characters in either half.
+ *  Which models a policy layer admits. Global `allow` and `block` patterns match a model's
+ *  provider and `provider/model` selector; `providers` adds per-provider rules whose patterns
+ *  match only that provider's model ids. A model passes when the global rules and its
+ *  provider's rules both admit it; in each, a matching `block` pattern wins over `allow`.
  */
 export type ModelRules = ModelRules_Serialize | ModelRules_Deserialize;
 
 /**
- *  Which models a policy layer admits. Patterns: `provider` (the whole provider) or
- *  `provider/model`; `*` matches any run of characters in either half.
+ *  Which models a policy layer admits. Global `allow` and `block` patterns match a model's
+ *  provider and `provider/model` selector; `providers` adds per-provider rules whose patterns
+ *  match only that provider's model ids. A model passes when the global rules and its
+ *  provider's rules both admit it; in each, a matching `block` pattern wins over `allow`.
  */
 export type ModelRules_Deserialize = {
 	/**  `None`: no allow restriction. `Some(list)`: only matching models; an empty list admits none. */
-	allow?: string[] | null,
-	block?: string[],
+	allow?: ModelPattern[] | null,
+	block?: ModelPattern[],
+	/**  Per-provider rules; each entry restricts only that provider's models. */
+	providers?: { [key in string]: ProviderRules_Deserialize },
 };
 
 /**
- *  Which models a policy layer admits. Patterns: `provider` (the whole provider) or
- *  `provider/model`; `*` matches any run of characters in either half.
+ *  Which models a policy layer admits. Global `allow` and `block` patterns match a model's
+ *  provider and `provider/model` selector; `providers` adds per-provider rules whose patterns
+ *  match only that provider's model ids. A model passes when the global rules and its
+ *  provider's rules both admit it; in each, a matching `block` pattern wins over `allow`.
  */
 export type ModelRules_Serialize = {
 	/**  `None`: no allow restriction. `Some(list)`: only matching models; an empty list admits none. */
-	allow: string[] | null,
-	block: string[],
+	allow: ModelPattern[] | null,
+	block: ModelPattern[],
+	/**  Per-provider rules; each entry restricts only that provider's models. */
+	providers?: { [key in string]: ProviderRules_Serialize },
 };
 
 export type Model_Deserialize = {
@@ -3818,6 +3840,29 @@ export type ProviderOrigin =
 "registered" | 
 /**  The loaded catalog (models.dev and `models.jsonc`). */
 "loaded";
+
+/**  Per-provider model rules: patterns match that provider's model ids only. */
+export type ProviderRules = ProviderRules_Serialize | ProviderRules_Deserialize;
+
+/**  Per-provider model rules: patterns match that provider's model ids only. */
+export type ProviderRules_Deserialize = {
+	/**
+	 *  `None`: no allow restriction for this provider. `Some(list)`: only matching model ids;
+	 *  an empty list admits none.
+	 */
+	allow?: ModelPattern[] | null,
+	block?: ModelPattern[],
+};
+
+/**  Per-provider model rules: patterns match that provider's model ids only. */
+export type ProviderRules_Serialize = {
+	/**
+	 *  `None`: no allow restriction for this provider. `Some(list)`: only matching model ids;
+	 *  an empty list admits none.
+	 */
+	allow: ModelPattern[] | null,
+	block: ModelPattern[],
+};
 
 /**
  *  What a host needs to render one provider's sign-in row. Says what is configured, never

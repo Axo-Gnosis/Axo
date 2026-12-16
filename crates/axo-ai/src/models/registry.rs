@@ -17,10 +17,10 @@ use crate::error::Error;
 use crate::model::{ApiKind, Model};
 
 use super::build::Loaded;
-use super::policy::{
-    BlockedModel, ModelPolicyLayer, ModelRules, Policy, admits_model, blocks_provider, origins,
+use super::policy::{BlockedModel, ModelPolicyLayer, ModelRules, Policy, origins};
+use super::{
+    AuthMethodInfo, Models, ModelsSnapshot, ProviderInfo, ProviderLayer, ProviderOrigin, Shared,
 };
-use super::{AuthMethodInfo, Models, ProviderInfo, ProviderLayer, ProviderOrigin, Shared};
 
 /// A scoped overlay above `Shared`'s base state: its own `register`/`ProviderLayer`s win over
 /// base providers for callers using the scoped `Models`, without affecting base or other scopes.
@@ -110,8 +110,8 @@ impl Published {
                     .unwrap_or(&registered.models)
             }))
             .filter(|model| {
-                let by = origins(policies.iter().copied(), |rules| {
-                    !admits_model(rules, &model.provider, &model.id)
+                let by = origins(policies.iter().copied(), |filter| {
+                    !filter.admits(&model.provider, &model.id)
                 });
                 if by.is_empty() {
                     return true;
@@ -157,8 +157,8 @@ impl Published {
                     .chain(info.login.as_ref().map(|_| AuthMethodInfo::Login))
                     .chain(info.external.as_ref().map(|_| AuthMethodInfo::External))
                     .collect(),
-                blocked_by: origins(policies.iter().copied(), |rules| {
-                    blocks_provider(rules, &info.id)
+                blocked_by: origins(policies.iter().copied(), |filter| {
+                    filter.blocks_provider(&info.id)
                 }),
                 usage,
                 origin,
@@ -377,7 +377,7 @@ impl View {
             .policies
             .values()
             .chain(scope.into_iter().flat_map(|scope| scope.policies.values()))
-            .any(|(_, rules)| blocks_provider(rules, id))
+            .any(|policy| policy.filter.blocks_provider(id))
     }
 
     fn runtime<'a>(
@@ -778,6 +778,15 @@ impl Models {
     pub fn blocked(&self) -> Vec<BlockedModel> {
         self.view
             .with_published(|published| published.blocked.clone())
+    }
+
+    /// `all()` and `blocked()` from one publication, so no model is missing from both or
+    /// listed in both when a change lands between two separate reads.
+    pub fn snapshot(&self) -> ModelsSnapshot {
+        self.view.with_published(|published| ModelsSnapshot {
+            admitted: Arc::clone(&published.snapshot),
+            blocked: published.blocked.clone(),
+        })
     }
 
     /// The origins of the policy layers blocking `provider/id` in this view; `None` when the
@@ -1206,15 +1215,23 @@ impl ModelPolicyLayer {
     /// previous rules stay. Equal rules change nothing. Providers the change unblocks are
     /// listed if they have no list yet.
     pub fn replace(&self, rules: ModelRules) -> Result<(), Error> {
-        rules.validate()?;
+        let filter = rules.compile()?;
         self.view.edit_policies(|policies| {
             if policies
                 .get(&self.ordinal)
-                .is_some_and(|(_, current)| *current == rules)
+                .is_some_and(|current| current.rules == rules)
             {
                 return false;
             }
-            policies.insert(self.ordinal, (Arc::clone(&self.origin), rules));
+            let origin = Arc::clone(&self.origin);
+            policies.insert(
+                self.ordinal,
+                Policy {
+                    origin,
+                    rules,
+                    filter,
+                },
+            );
             true
         });
         Ok(())
