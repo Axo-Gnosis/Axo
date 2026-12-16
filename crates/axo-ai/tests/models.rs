@@ -2,18 +2,22 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use axo_ai::testing::fixture_provider;
+use axo_ai::testing::{fixture_model, fixture_provider};
 use axo_ai::thinking::supported_levels;
 use axo_ai::{
-    ApiKind, Error, FileCredentialStore, Models, ModelsConfig, ModelsOptions, Provider,
-    ThinkingLevel, TranscriptToolSupport,
+    ApiKind, AssistantEvent, Error, FileCredentialStore, Message, Model, ModelRules, Models,
+    ModelsConfig, ModelsOptions, ModelsRequest, Provider, ProviderModels, SimpleStreamOptions,
+    Streamer, SystemMessage, TextBlock, ThinkingLevel, Transcript, TranscriptToolSupport,
+    is_retryable_error,
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 /// A loopback HTTP server answering each request path (query ignored) with the status and
 /// JSON body set for it, 404 otherwise, and recording every request head.
@@ -860,4 +864,263 @@ async fn unknown_vs_free_cost_in_catalog_and_usage() {
     };
     total += &unpriced;
     assert_eq!(total.cost, None);
+}
+
+/// An offline registry without catalog or config, for runtime providers only.
+async fn empty_registry(dir: &Path) -> Models {
+    Models::load(ModelsOptions {
+        cache_dir: None,
+        extended_context: false,
+        config: ModelsConfig::default(),
+        credentials: Arc::new(FileCredentialStore::new(dir.join("auth.json"))),
+        http_client: None,
+        websocket_client: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// A keyless provider `id` with one Chat Completions model per id.
+fn policy_provider(id: &str, models: &[&str]) -> Provider {
+    fixture_provider(
+        id,
+        models
+            .iter()
+            .map(|model| {
+                fixture_model(
+                    id,
+                    model,
+                    model,
+                    ApiKind::OpenAiCompletions,
+                    "http://127.0.0.1:1/v1".into(),
+                    8192,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn selectors(models: &Models) -> Vec<String> {
+    models
+        .all()
+        .iter()
+        .map(|model| format!("{}/{}", model.provider, model.id))
+        .collect()
+}
+
+fn strings(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn block(patterns: &[&str]) -> ModelRules {
+    ModelRules {
+        allow: None,
+        block: strings(patterns),
+    }
+}
+
+fn allow(patterns: &[&str]) -> ModelRules {
+    ModelRules {
+        allow: Some(strings(patterns)),
+        block: Vec::new(),
+    }
+}
+
+fn blocked_by(models: &Models, provider: &str) -> Vec<String> {
+    models
+        .providers()
+        .into_iter()
+        .find(|info| info.id == provider)
+        .unwrap()
+        .blocked_by
+}
+
+#[tokio::test]
+async fn policy_layers_admit_intersect_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = empty_registry(dir.path()).await;
+    models
+        .register("host", policy_provider("p", &["a", "b", "gpt-1"]))
+        .unwrap();
+    models
+        .register("host", policy_provider("q", &["x"]))
+        .unwrap();
+    let everything = ["p/a", "p/b", "p/gpt-1", "q/x"];
+    assert_eq!(selectors(&models), everything);
+
+    let one = models.policy_layer("one");
+    one.replace(block(&["p/a", "p/gpt-*"])).unwrap();
+    assert_eq!(selectors(&models), ["p/b", "q/x"]);
+    // Equal rules publish nothing.
+    let mut changes = models.subscribe();
+    let _ = *changes.borrow_and_update();
+    one.replace(block(&["p/a", "p/gpt-*"])).unwrap();
+    assert!(!changes.has_changed().unwrap());
+    assert!(models.find("p/a").is_none());
+    assert_eq!(models.blocked_by("p", "a"), Some(vec!["one".to_owned()]));
+    assert_eq!(models.blocked_by("p", "b"), None);
+    assert_eq!(
+        models
+            .blocked()
+            .iter()
+            .map(|blocked| blocked.model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "gpt-1"]
+    );
+    assert!(blocked_by(&models, "p").is_empty());
+
+    // An empty allow list admits nothing and blocks every provider.
+    one.replace(allow(&[])).unwrap();
+    assert!(selectors(&models).is_empty());
+    assert_eq!(blocked_by(&models, "q"), ["one"]);
+
+    // An invalid pattern leaves the previous rules in place.
+    assert!(matches!(one.replace(block(&["p/"])), Err(Error::Config(_))));
+    assert!(selectors(&models).is_empty());
+
+    // Two layers: a model must pass both; dropping one restores what only it blocked.
+    one.replace(block(&["p/a"])).unwrap();
+    let two = models.policy_layer("two");
+    two.replace(allow(&["p/*"])).unwrap();
+    assert_eq!(selectors(&models), ["p/b", "p/gpt-1"]);
+    assert_eq!(models.blocked_by("q", "x"), Some(vec!["two".to_owned()]));
+    assert_eq!(blocked_by(&models, "q"), ["two"]);
+    assert!(blocked_by(&models, "p").is_empty());
+    drop(one);
+    assert_eq!(selectors(&models), ["p/a", "p/b", "p/gpt-1"]);
+    drop(two);
+    assert_eq!(selectors(&models), everything);
+    assert!(models.blocked().is_empty());
+}
+
+#[tokio::test]
+async fn policy_layers_follow_their_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = empty_registry(dir.path()).await;
+    base.register("host", policy_provider("p", &["a"])).unwrap();
+    let scope_a = base.scoped();
+    let scope_b = base.scoped();
+    let acme = scope_a.provider_layer();
+    acme.replace(vec![(
+        "scope".into(),
+        policy_provider("acme", &["m"]),
+        None,
+    )])
+    .unwrap();
+
+    // A scope's layer stays in that scope.
+    let local = scope_a.policy_layer("local");
+    local.replace(block(&["p"])).unwrap();
+    assert_eq!(selectors(&scope_a), ["acme/m"]);
+    assert_eq!(selectors(&base), ["p/a"]);
+    assert_eq!(selectors(&scope_b), ["p/a"]);
+
+    // A base layer reaches every scope, even for a provider only a scope has.
+    let mut sub_a = scope_a.subscribe();
+    let _ = *sub_a.borrow_and_update();
+    let global = base.policy_layer("global");
+    global.replace(block(&["acme"])).unwrap();
+    assert!(sub_a.has_changed().unwrap());
+    assert!(selectors(&scope_a).is_empty());
+    assert_eq!(
+        scope_a.blocked_by("acme", "m"),
+        Some(vec!["global".to_owned()])
+    );
+    assert_eq!(base.blocked_by("acme", "m"), None);
+    drop(local);
+    assert_eq!(selectors(&scope_a), ["p/a"]);
+    drop(global);
+    assert_eq!(selectors(&scope_a), ["acme/m", "p/a"]);
+}
+
+#[tokio::test]
+async fn blocked_requests_fail_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = empty_registry(dir.path()).await;
+    models
+        .register("host", policy_provider("p", &["a"]))
+        .unwrap();
+    let model = models.find("p/a").unwrap();
+    let layer = models.policy_layer("host policy");
+    layer.replace(block(&["p/a"])).unwrap();
+
+    assert!(matches!(
+        models.auth(&model).await,
+        Err(Error::ModelBlocked { provider, model, by })
+            if provider == "p" && model == "a" && by == ["host policy"]
+    ));
+    let transcript = Transcript::new(vec![Message::System(SystemMessage {
+        content: vec![TextBlock {
+            text: "test".into(),
+        }],
+        ..Default::default()
+    })]);
+    let events: Vec<AssistantEvent> = Streamer::stream(
+        &models,
+        &model,
+        transcript,
+        SimpleStreamOptions::default(),
+        CancellationToken::new(),
+    )
+    .collect()
+    .await;
+    let [AssistantEvent::Error { message, .. }] = events.as_slice() else {
+        panic!("expected one error event, got {events:?}");
+    };
+    let failure = message.failure.as_ref().unwrap();
+    assert_eq!(failure.code.as_deref(), Some("model_blocked"));
+    assert_eq!(failure.should_retry, Some(false));
+    assert!(!is_retryable_error(message));
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("Model p/a is blocked by host policy")
+    );
+}
+
+/// Counts listings and lists one model of whichever provider asks.
+struct CountedListing(AtomicUsize);
+
+#[async_trait::async_trait]
+impl ProviderModels for CountedListing {
+    async fn list(&self, _: ModelsRequest) -> Result<Vec<Model>, Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(policy_provider("listed", &["fresh"]).models)
+    }
+}
+
+#[tokio::test]
+async fn blocked_providers_are_not_listed_until_unblocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = empty_registry(dir.path()).await;
+    let scope = base.scoped();
+    let listing = Arc::new(CountedListing(AtomicUsize::new(0)));
+    let lister = || Provider {
+        list_models: Some(listing.clone()),
+        ..policy_provider("listed", &["static"])
+    };
+    let layer = base.policy_layer("host");
+    layer.replace(block(&["listed"])).unwrap();
+    base.register("host", lister()).unwrap();
+    let scoped = scope.provider_layer();
+    scoped
+        .replace(vec![("scope".into(), lister(), None)])
+        .unwrap();
+    base.refresh().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(listing.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        base.blocked_by("listed", "static"),
+        Some(vec!["host".to_owned()])
+    );
+
+    // Dropping the base layer lists both slots: the base's and the scope's own.
+    drop(layer);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while selectors(&base) != ["listed/fresh"] || selectors(&scope) != ["listed/fresh"] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("unblocked providers are listed");
+    assert_eq!(listing.0.load(Ordering::SeqCst), 2);
 }

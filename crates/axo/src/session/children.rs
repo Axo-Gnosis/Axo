@@ -374,7 +374,7 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
     let settings = &seed.inherited.config.settings;
     let selector = projection.model.as_deref().unwrap_or_default();
     let model = settings
-        .resolve_model(&seed.inherited.models, selector)?
+        .recorded_model(&seed.inherited.models, selector)?
         .model
         .ok_or_else(|| Error::ModelNotFound(selector.to_owned()))?;
     let thinking = clamp_level(

@@ -61,6 +61,7 @@ fn bindings() -> String {
         .flat_map(|block| &block.entries)
         .copied()
         .chain(axo_extensions::lifecycle_methods())
+        .chain(axo_extensions::policy_methods())
         .fold(specta::Types::default(), |types, meta| {
             (meta.register)(types)
         })
@@ -121,6 +122,11 @@ fn bindings() -> String {
     }
     output.push_str("\nexport interface HostLifecycle {\n");
     for meta in axo_extensions::lifecycle_methods() {
+        method(&mut output, meta, &phase);
+    }
+    output.push_str("}\n");
+    output.push_str("\nexport interface HostPolicy {\n");
+    for meta in axo_extensions::policy_methods() {
         method(&mut output, meta, &phase);
     }
     output.push_str("}\n");

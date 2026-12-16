@@ -17,7 +17,9 @@ use axo::{ExtensionListError, valid_extension_id};
 use axo_agent::{ExecutionMode, Replay};
 use std::sync::Arc;
 
-use axo_ai::{AuthMethod, ExternalAuth, ExternalStatus, KeyAuth, Model, Provider, ProviderLogin};
+use axo_ai::{
+    AuthMethod, ExternalAuth, ExternalStatus, KeyAuth, Model, ModelRules, Provider, ProviderLogin,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -40,6 +42,8 @@ pub struct Member {
     pub providers: Vec<ProviderDecl>,
     /// What the runner binds handlers for; sent with `activate`.
     pub session: SessionDecl,
+    /// The manifest's model policy, applied while the extension is enabled.
+    pub model_policy: Option<ModelRules>,
 }
 
 /// One provider an extension declares in its `extension.json`.
@@ -258,6 +262,8 @@ struct Manifest {
     spawn_hook: bool,
     #[serde(default)]
     events: bool,
+    #[serde(default)]
+    model_policy: Option<ModelRules>,
 }
 
 /// An admitted package. Sections and definitions never reach the runner, so they stay
@@ -278,6 +284,8 @@ pub struct ExtensionPackage {
     pub package: PathBuf,
     pub providers: Vec<ProviderDecl>,
     pub session: SessionDecl,
+    /// Which models this extension admits in its manager's view while enabled.
+    pub model_policy: Option<ModelRules>,
     /// `(name, body)` in declaration order.
     pub sections: Vec<(String, String)>,
     pub definitions: Definitions,
@@ -473,6 +481,11 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
     )
     .map_err(fail)?;
     validate_session(&manifest).map_err(fail)?;
+    if let Some(rules) = &manifest.model_policy {
+        rules
+            .validate()
+            .map_err(|error| fail(format!("modelPolicy: {error}")))?;
+    }
 
     let mut sections = Vec::with_capacity(manifest.sections.len());
     for section in &manifest.sections {
@@ -556,6 +569,7 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
                 spawn_hook: manifest.spawn_hook,
                 events: manifest.events,
             },
+            model_policy: manifest.model_policy,
             entry_error,
             diagnostics,
             sections,
@@ -1342,6 +1356,12 @@ mod tests {
             "dup-policy",
             json!({ "toolPolicy": ["after", "after"] }),
             "duplicate toolPolicy hook",
+        )
+        .await;
+        not_admitted(
+            "empty-model-pattern",
+            json!({ "modelPolicy": { "block": ["/m"] } }),
+            "modelPolicy:",
         )
         .await;
         std::fs::write(root.join("rules.md"), "outside").unwrap();

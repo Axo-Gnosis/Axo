@@ -209,8 +209,9 @@ impl SessionHooks {
     /// Adopts the registry's definition of the selected model when it changed since this
     /// session last selected one, so limits, prices and thinking levels from a reload or
     /// refresh apply from the next request. A copy the host set stays while the registry is
-    /// unchanged, and so does a model the registry no longer has (its request then fails with
-    /// `UnknownModel`). Callers hold `selection_order`.
+    /// unchanged, and so does a model the registry no longer has or a policy layer now blocks
+    /// (its request then fails with `UnknownModel` or `ModelBlocked`). Callers hold
+    /// `selection_order`.
     pub(super) async fn follow_registry_locked(&self) -> Result<(), Error> {
         let current = self.selection();
         let Some(now) = self.registry_definition(&current.model) else {

@@ -2058,7 +2058,7 @@ export type Entry_Serialize =
 } & EntryBase_Serialize | RawEntry;
 
 /**  Machine-readable category of an [`Error`]. */
-export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "scheme" | "no_model" | "model_not_found" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
+export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
 
 /**  Expected current disk state before restoring, for drift detection. */
 export type ExpectedDisk = 
@@ -2399,6 +2399,16 @@ export type HostParseModeResult = HostParseModeResult_Serialize | HostParseModeR
 export type HostParseModeResult_Deserialize = [ModeSpec_Deserialize | null, Diagnostic_Deserialize[]];
 
 export type HostParseModeResult_Serialize = [ModeSpec_Serialize | null, Diagnostic_Serialize[]];
+
+export type HostPolicySetModelPolicyArgs = HostPolicySetModelPolicyArgs_Serialize | HostPolicySetModelPolicyArgs_Deserialize;
+
+export type HostPolicySetModelPolicyArgs_Deserialize = {
+	rules?: ModelRules_Deserialize | null,
+};
+
+export type HostPolicySetModelPolicyArgs_Serialize = {
+	rules: ModelRules_Serialize | null,
+};
 
 export type HostProjectArgs = HostProjectArgs_Serialize | HostProjectArgs_Deserialize;
 
@@ -3185,6 +3195,32 @@ export type ModelPromptCache_Serialize = {
 	warm?: boolean,
 };
 
+/**
+ *  Which models a policy layer admits. Patterns: `provider` (the whole provider) or
+ *  `provider/model`; `*` matches any run of characters in either half.
+ */
+export type ModelRules = ModelRules_Serialize | ModelRules_Deserialize;
+
+/**
+ *  Which models a policy layer admits. Patterns: `provider` (the whole provider) or
+ *  `provider/model`; `*` matches any run of characters in either half.
+ */
+export type ModelRules_Deserialize = {
+	/**  `None`: no allow restriction. `Some(list)`: only matching models; an empty list admits none. */
+	allow?: string[] | null,
+	block?: string[],
+};
+
+/**
+ *  Which models a policy layer admits. Patterns: `provider` (the whole provider) or
+ *  `provider/model`; `*` matches any run of characters in either half.
+ */
+export type ModelRules_Serialize = {
+	/**  `None`: no allow restriction. `Some(list)`: only matching models; an empty list admits none. */
+	allow: string[] | null,
+	block: string[],
+};
+
 export type Model_Deserialize = {
 	id: string,
 	name: string,
@@ -3746,6 +3782,11 @@ export type ProviderInfo_Deserialize = {
 	usage: boolean,
 	/**  The winning contributor of this id. */
 	origin: ProviderOrigin,
+	/**
+	 *  Origins of the `ModelPolicyLayer`s that block this whole provider in this view: none
+	 *  of its models are usable and axo does not list or discover them.
+	 */
+	blockedBy: string[],
 };
 
 /**  Public provider metadata without credential values. */
@@ -3762,6 +3803,11 @@ export type ProviderInfo_Serialize = {
 	usage: boolean,
 	/**  The winning contributor of this id. */
 	origin: ProviderOrigin,
+	/**
+	 *  Origins of the `ModelPolicyLayer`s that block this whole provider in this view: none
+	 *  of its models are usable and axo does not list or discover them.
+	 */
+	blockedBy: string[],
 };
 
 /**  Where a provider comes from: see [`ProviderInfo::origin`] and [`ProviderLayer::hidden`]. */
@@ -7322,4 +7368,12 @@ export interface HostLifecycle {
    * then detaches it.
    */
   closeSession(sessionId: HostLifecycleCloseSessionArgs["sessionId"], signal?: AbortSignal): Promise<void>;
+}
+
+export interface HostPolicy {
+  /**
+   * Replaces this extension's model policy in its manager's view; `null` restores the
+   * manifest's. The rules last until the extension is disabled or the manager shuts down.
+   */
+  setModelPolicy(rules?: HostPolicySetModelPolicyArgs_Deserialize["rules"], signal?: AbortSignal): Promise<void>;
 }

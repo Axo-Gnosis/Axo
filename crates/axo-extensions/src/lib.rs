@@ -12,6 +12,7 @@ mod manifest;
 mod origin;
 mod peer;
 mod placement;
+mod policy;
 mod process;
 mod proxy;
 mod reconcile;
@@ -34,6 +35,7 @@ pub use manifest::{
     SchemeDecl, SessionDecl, ToolDecl, inspect_package,
 };
 pub use origin::ExtensionOrigin;
+pub use policy::policy_methods;
 pub use remote::Failure;
 pub use store::{InstallError, InstalledCopy, InstalledExtension};
 

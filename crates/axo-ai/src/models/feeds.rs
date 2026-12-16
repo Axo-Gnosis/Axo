@@ -182,7 +182,7 @@ impl Models {
             &shared.credentials,
             &shared.http,
             &|id| shared.loaded_ids(id),
-            &|id| shared.is_base_visible(id),
+            &|id| shared.discovers(id),
             None,
         )
         .await?;
@@ -270,7 +270,7 @@ impl Shared {
         let pending = gather(&self.http, self.cache_dir.as_deref(), &inputs.config).await;
         let published = self
             .publish(&mut inputs, pending, &|id| {
-                !skip.is_some_and(|set| set.contains(id)) && self.is_base_visible(id)
+                !skip.is_some_and(|set| set.contains(id)) && self.discovers(id)
             })
             .await;
         drop(inputs);

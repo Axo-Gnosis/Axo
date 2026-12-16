@@ -19,6 +19,7 @@ mod jobs;
 mod jobs_lifecycle;
 mod journal;
 mod live_host;
+mod model_policy;
 mod modes;
 mod nested_calls;
 mod prompt_parts;

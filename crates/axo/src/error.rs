@@ -39,6 +39,13 @@ pub enum Error {
     NoModel,
     #[error("Model not found: {0}")]
     ModelNotFound(String),
+    /// A `ModelPolicyLayer` blocks the selected model; `role` is set when an `@role` named it.
+    #[error("{}Model {model} is blocked by {}", role.as_ref().map(|role| format!("@{role}: ")).unwrap_or_default(), by.join(", "))]
+    ModelBlocked {
+        model: String,
+        role: Option<String>,
+        by: Vec<String>,
+    },
     #[error("Completion failed: {message}")]
     Completion {
         message: String,
@@ -130,6 +137,7 @@ pub enum ErrorCode {
     Scheme,
     NoModel,
     ModelNotFound,
+    ModelBlocked,
     Completion,
     ModeNotFound,
     SkillNotFound,
@@ -185,6 +193,7 @@ impl Error {
             Self::Scheme(_) => ErrorCode::Scheme,
             Self::NoModel => ErrorCode::NoModel,
             Self::ModelNotFound(_) => ErrorCode::ModelNotFound,
+            Self::ModelBlocked { .. } => ErrorCode::ModelBlocked,
             Self::Completion { .. } => ErrorCode::Completion,
             Self::ModeNotFound(_) => ErrorCode::ModeNotFound,
             Self::SkillNotFound(_) => ErrorCode::SkillNotFound,

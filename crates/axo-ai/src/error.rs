@@ -35,15 +35,28 @@ pub enum Error {
     /// login, refresh or rewrite callback was interrupted). Never retried automatically.
     #[error("provider {provider}: {reason}")]
     ProviderUnavailable { provider: String, reason: String },
+    /// A `ModelPolicyLayer` blocks the model in this view. Never retried automatically.
+    #[error("Model {provider}/{model} is blocked by {}", by.join(", "))]
+    ModelBlocked {
+        provider: String,
+        model: String,
+        by: Vec<String>,
+    },
 }
 
 impl Error {
     /// The structured failure a terminal message carries for this error: only
-    /// `ProviderUnavailable` has one, coded `provider_unavailable` and not retryable, so its
-    /// text never reaches the transient-error patterns.
+    /// `ProviderUnavailable` (coded `provider_unavailable`) and `ModelBlocked` (coded
+    /// `model_blocked`) have one, not retryable, so their text never reaches the
+    /// transient-error patterns.
     pub fn provider_failure(&self) -> Option<ProviderFailure> {
-        matches!(self, Error::ProviderUnavailable { .. }).then(|| ProviderFailure {
-            code: Some("provider_unavailable".into()),
+        let code = match self {
+            Error::ProviderUnavailable { .. } => "provider_unavailable",
+            Error::ModelBlocked { .. } => "model_blocked",
+            _ => return None,
+        };
+        Some(ProviderFailure {
+            code: Some(code.into()),
             should_retry: Some(false),
             ..ProviderFailure::default()
         })

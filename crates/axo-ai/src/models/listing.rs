@@ -52,6 +52,29 @@ impl View {
         });
     }
 
+    /// After a policy edit: lists every unlisted lister this edit can affect, so a provider it
+    /// unblocked gets its models. A base edit reaches every live scope too, since base rules
+    /// apply there; a slot winning in several views is listed once.
+    pub(super) fn spawn_unlisted(&self) {
+        let views: Vec<View> = match &self.scope {
+            Some(_) => vec![self.clone()],
+            None => std::iter::once(self.clone())
+                .chain(self.shared.live_scopes().into_iter().map(|scope| View {
+                    shared: Arc::clone(&self.shared),
+                    scope: Some(scope),
+                }))
+                .collect(),
+        };
+        let mut seen = HashSet::new();
+        for view in &views {
+            for (provider, _) in view.listers() {
+                if seen.insert(provider.slot.clone()) {
+                    view.spawn_listing(&provider.id, true);
+                }
+            }
+        }
+    }
+
     /// One listing: resolve the credential, list, validate, and publish when the same slot
     /// still wins. Failures log and keep the previous list.
     async fn list(&self, target: Lister, catalog: Arc<[Arc<Model>]>, extended_context: bool) {

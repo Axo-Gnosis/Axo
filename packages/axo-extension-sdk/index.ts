@@ -36,7 +36,7 @@
 
 import type {
   AfterToolCall, AssistantEvent, AssistantEventInput, BeforeToolCall, CompletionDetails, CompletionRequest,
-  CredentialInput, CredentialOutput, DeviceCodeInput, Host, HostErrorCode, HostLifecycle, LoginPromptInput,
+  CredentialInput, CredentialOutput, DeviceCodeInput, Host, HostErrorCode, HostLifecycle, HostPolicy, LoginPromptInput,
   LoginSelectInput, Message_Serialize, Model, ModelAuth_Deserialize, ModelAuth_Serialize, Models, PolicyBlockInput, PolicyOverrideInput, RequestContext,
   SchemeResolutionInput, SeqEntry, Session, SessionEvent, SessionEventKind, SimpleStreamOptions_Serialize, SpawnContext,
   SpawnReplyInput, ToolCall, ToolResultInput, ToolScope, Tools, UserBlock, Value,
@@ -254,7 +254,7 @@ export type CommandHandler = (args: string, session: SessionHandle, signal: Abor
 
 // ---- The default export ----
 
-export type HostHandle = Host & HostLifecycle;
+export type HostHandle = Host & HostLifecycle & HostPolicy;
 
 export type CompletionStreamEvent = AssistantEvent | { type: "closed"; value: null };
 

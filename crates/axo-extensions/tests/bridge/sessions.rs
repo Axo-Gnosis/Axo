@@ -51,6 +51,7 @@ pub const CASES: &[Case] = &[
     case!(failures_reach_the_host_typed),
     case!(tool_reservations_follow_session_modes),
     case!(extension_scopes_isolate_same_id_packages_providers_and_lifecycle),
+    case!(extension_model_policy_follows_manifest_runtime_and_enablement),
 ];
 
 const LAB: &str = "lab";
@@ -1897,5 +1898,77 @@ async fn extension_scopes_isolate_same_id_packages_providers_and_lifecycle() {
     session_u.shutdown().await;
     session_a.shutdown().await;
     session_b.shutdown().await;
+    extensions.shutdown().await;
+}
+
+async fn extension_model_policy_follows_manifest_runtime_and_enablement() {
+    let host = Host::new().await;
+    crate::register_native(&host.models, "other", "http://127.0.0.1:9/v1");
+    host.script("proj", "command", "invoke");
+    host.write_package(
+        "folder-root",
+        "proj",
+        &json!({
+            "id": "proj", "entry": "index.ts",
+            "commands": [{"name": "probe", "description": "Probe"}],
+            "modelPolicy": {"block": ["other"]},
+        })
+        .to_string(),
+    );
+    let extensions = host.manager();
+    extensions.configure(&enabled(&[])).await.unwrap();
+    let scope = extensions
+        .scope(ScopeOptions {
+            key: "folder".into(),
+            roots: vec![host.path("folder-root")],
+            data_root: host.path("data-folder"),
+            auto_install: false,
+        })
+        .unwrap();
+    scope.configure(&enabled(&[("proj", None)])).await.unwrap();
+    let models = scope.models();
+    let blocked = || models.blocked_by("other", "m");
+
+    // The manifest's rules block in the scope's view only, before the runner ever starts.
+    assert!(host.axo.models().find("other/m").is_some());
+    assert!(models.find("other/m").is_none());
+    assert_eq!(blocked(), Some(vec!["extension proj".to_owned()]));
+    assert!(models.find("test/m").is_some());
+
+    let session = Arc::new(
+        host.axo
+            .create_session(scope.compose(options(&host)))
+            .await
+            .unwrap(),
+    );
+    scope.attach(&session).await;
+    let set = async |rules: Value| -> Result<Value, (String, String)> {
+        let request = json!({"object": "host", "method": "setModelPolicy", "args": [rules]});
+        let command = session
+            .parse_command(&format!("/probe {request}"))
+            .unwrap()
+            .unwrap();
+        session.run_command(command).await.unwrap();
+        serde_json::from_slice(&std::fs::read(host.path("ctl/proj/reply")).unwrap()).unwrap()
+    };
+
+    // Runtime rules replace the manifest's; `null` restores them; invalid rules change nothing.
+    set(json!({"block": ["test/*"]})).await.unwrap();
+    assert!(models.find("other/m").is_some());
+    assert!(models.find("test/m").is_none());
+    let (code, _) = set(json!({"block": [""]})).await.unwrap_err();
+    assert_eq!(code, "invalid_arguments");
+    assert!(models.find("test/m").is_none());
+    set(Value::Null).await.unwrap();
+    assert!(models.find("test/m").is_some());
+    assert_eq!(blocked(), Some(vec!["extension proj".to_owned()]));
+    set(json!({"allow": []})).await.unwrap();
+    assert!(models.all().is_empty());
+
+    // Disabling the extension drops its layer, runtime rules included.
+    session.shutdown().await;
+    scope.configure(&enabled(&[])).await.unwrap();
+    assert!(models.find("other/m").is_some() && models.find("test/m").is_some());
+    assert_eq!(blocked(), None);
     extensions.shutdown().await;
 }

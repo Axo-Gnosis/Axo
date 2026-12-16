@@ -535,18 +535,27 @@ impl Axo {
         };
         let settings = &config.settings;
 
-        let cascade = settings.first_model(
-            &models,
-            [
-                model.as_deref(),
-                projection.model.as_deref(),
-                agent.as_ref().and_then(|spec| spec.model.as_deref()),
-            ],
-        )?;
-        let selected_model = cascade.model;
+        // The recorded model resolves with `recorded_model`, so a session whose model a
+        // policy layer now blocks still opens; its next request fails instead.
+        let mut cascade = settings.first_model(&models, [model.as_deref()])?;
+        if cascade.model.is_none()
+            && let Some(selector) = projection.model.as_deref()
+        {
+            let choice = settings.recorded_model(&models, selector)?;
+            cascade.model = choice.model;
+            cascade.thinking = cascade.thinking.or(choice.thinking);
+            cascade.tier = cascade.tier.or(choice.tier);
+        }
+        if cascade.model.is_none() {
+            let agent_model = agent.as_ref().and_then(|spec| spec.model.as_deref());
+            let choice = settings.first_model(&models, [agent_model])?;
+            cascade.model = choice.model;
+            cascade.thinking = cascade.thinking.or(choice.thinking);
+            cascade.tier = cascade.tier.or(choice.tier);
+        }
         let mut suffix = cascade.thinking;
         let mut tier_suffix = cascade.tier;
-        let model = match selected_model {
+        let model = match cascade.model {
             Some(model) => model,
             None => {
                 let selector = config.default_model()?.ok_or(Error::NoModel)?;

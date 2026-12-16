@@ -250,6 +250,15 @@ These are methods of the host handle, typed as `HostLifecycle` in the SDK bindin
 | forkSession | sessionId, entryId | Forks a session at an entry, attaches the fork to the source session's owner, and returns its id with any editable prompt parts. |
 | closeSession | sessionId | Closes a session this extension has attached (NoSession otherwise) through the host, then detaches it. |
 
+
+## hostPolicy
+
+These are methods of the host handle, typed as `HostPolicy` in the SDK bindings. They change the calling extension's model policy in its manager's view.
+
+| Method | Parameters | Summary |
+| --- | --- | --- |
+| setModelPolicy | rules? | Replaces this extension's model policy in its manager's view; null restores the manifest's. The rules last until the extension is disabled or the manager shuts down. |
+
 ## Served by the extension bridge
 
 - session: subscribe.

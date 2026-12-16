@@ -17,6 +17,9 @@ use crate::error::Error;
 use crate::model::{ApiKind, Model};
 
 use super::build::Loaded;
+use super::policy::{
+    BlockedModel, ModelPolicyLayer, ModelRules, Policy, admits_model, blocks_provider, origins,
+};
 use super::{AuthMethodInfo, Models, ProviderInfo, ProviderLayer, ProviderOrigin, Shared};
 
 /// A scoped overlay above `Shared`'s base state: its own `register`/`ProviderLayer`s win over
@@ -71,15 +74,20 @@ struct Overlay {
     registered: BTreeMap<String, Registered>,
     /// Non-empty layers by ordinal; the newest containing an id beats the registration.
     layers: BTreeMap<u64, BTreeMap<String, Layered>>,
+    /// Model policy layers by ordinal: origin and rules.
+    policies: BTreeMap<u64, Policy>,
     published: Published,
 }
 
 #[derive(Default)]
 struct Published {
-    /// Loaded models of providers that are not replaced, then the runtime winners' rows.
+    /// Admitted loaded models of providers that are not replaced, then the runtime winners'
+    /// admitted rows.
     snapshot: Arc<[Arc<Model>]>,
     by_id: Vec<usize>,
     providers: Vec<ProviderInfo>,
+    /// Rows a policy layer rejects, sorted by provider and id.
+    blocked: Vec<BlockedModel>,
 }
 
 impl Published {
@@ -87,7 +95,9 @@ impl Published {
         loaded: &Loaded,
         listed: &Listed,
         winners: &BTreeMap<&str, (&Registered, ProviderOrigin)>,
+        policies: &[&Policy],
     ) -> Self {
+        let mut blocked = Vec::new();
         let snapshot: Arc<[Arc<Model>]> = loaded
             .models
             .iter()
@@ -99,8 +109,24 @@ impl Published {
                     .and_then(|_| listed.get(&registered.auth.slot))
                     .unwrap_or(&registered.models)
             }))
+            .filter(|model| {
+                let by = origins(policies.iter().copied(), |rules| {
+                    !admits_model(rules, &model.provider, &model.id)
+                });
+                if by.is_empty() {
+                    return true;
+                }
+                blocked.push(BlockedModel {
+                    model: Arc::clone(model),
+                    by,
+                });
+                false
+            })
             .cloned()
             .collect();
+        blocked.sort_by(|a, b| {
+            (&a.model.provider, &a.model.id).cmp(&(&b.model.provider, &b.model.id))
+        });
         let mut by_id: Vec<usize> = (0..snapshot.len()).collect();
         by_id.sort_unstable_by_key(|&i| (&snapshot[i].provider, &snapshot[i].id, i));
         let mut providers: BTreeMap<&str, (&ProviderAuth, bool, ProviderOrigin)> = loaded
@@ -131,6 +157,9 @@ impl Published {
                     .chain(info.login.as_ref().map(|_| AuthMethodInfo::Login))
                     .chain(info.external.as_ref().map(|_| AuthMethodInfo::External))
                     .collect(),
+                blocked_by: origins(policies.iter().copied(), |rules| {
+                    blocks_provider(rules, &info.id)
+                }),
                 usage,
                 origin,
             })
@@ -139,7 +168,17 @@ impl Published {
             snapshot,
             by_id,
             providers,
+            blocked,
         }
+    }
+
+    fn blocked(&self, provider: &str, id: &str) -> Option<&BlockedModel> {
+        self.blocked
+            .binary_search_by(|row| {
+                (row.model.provider.as_str(), row.model.id.as_str()).cmp(&(provider, id))
+            })
+            .ok()
+            .map(|at| &self.blocked[at])
     }
 
     fn lookup(&self, provider: &str, id: &str) -> Option<&Arc<Model>> {
@@ -157,6 +196,7 @@ impl Overlay {
         let mut overlay = Self {
             registered: BTreeMap::new(),
             layers: BTreeMap::new(),
+            policies: BTreeMap::new(),
             published: Published::default(),
         };
         overlay.rebuild(loaded, listed, lower);
@@ -192,9 +232,15 @@ impl Overlay {
     }
 
     fn rebuild(&mut self, loaded: &Loaded, listed: &Listed, lower: Option<&Overlay>) -> bool {
-        let published = Published::build(loaded, listed, &self.winners(lower));
+        let policies: Vec<&Policy> = lower
+            .into_iter()
+            .flat_map(|lower| lower.policies.values())
+            .chain(self.policies.values())
+            .collect();
+        let published = Published::build(loaded, listed, &self.winners(lower), &policies);
         let changed = self.published.snapshot != published.snapshot
-            || self.published.providers != published.providers;
+            || self.published.providers != published.providers
+            || self.published.blocked != published.blocked;
         self.published = published;
         changed
     }
@@ -288,6 +334,52 @@ impl View {
         read(&base, scope.as_deref())
     }
 
+    /// Changes this view's policy layers; `edit` returns whether it changed anything. A base
+    /// change also rebuilds every live scope even when the base itself is unchanged: base
+    /// rules apply to providers only a scope has. Lists unlisted providers only when some
+    /// view's publication changed, so a no-op edit costs no rebuild and no listing.
+    fn edit_policies(&self, edit: impl FnOnce(&mut BTreeMap<u64, Policy>) -> bool) {
+        let changed = match &self.scope {
+            Some(scope) => {
+                // Same base-then-scope lock order as `edit`.
+                let base = self.shared.read();
+                let mut overlay = scope.write();
+                let changed = edit(&mut overlay.policies)
+                    && overlay.rebuild(&base.loaded, &base.listed, Some(&base.overlay));
+                drop(overlay);
+                drop(base);
+                scope.notify(changed);
+                changed
+            }
+            None => {
+                let (touched, changed) = {
+                    let mut state = self.shared.write();
+                    let touched = edit(&mut state.overlay.policies);
+                    (touched, touched && state.rebuild())
+                };
+                if !touched {
+                    return;
+                }
+                if changed {
+                    self.shared.changes.send_modify(|g| *g += 1);
+                }
+                self.shared.rebuild_scopes() || changed
+            }
+        };
+        if changed {
+            self.spawn_unlisted();
+        }
+    }
+
+    /// Whether a policy layer of this view (the base's, then the scope's) blocks provider `id`.
+    fn provider_blocked(base: &State, scope: Option<&Overlay>, id: &str) -> bool {
+        base.overlay
+            .policies
+            .values()
+            .chain(scope.into_iter().flat_map(|scope| scope.policies.values()))
+            .any(|(_, rules)| blocks_provider(rules, id))
+    }
+
     fn runtime<'a>(
         base: &'a State,
         scope: Option<&'a Overlay>,
@@ -318,9 +410,15 @@ impl View {
         }
     }
 
-    /// `id`'s winning runtime provider in this view, when it is available and lists models.
+    /// `id`'s winning runtime provider in this view, when it is available, lists models, and
+    /// no policy layer of the view blocks it.
     pub(super) fn lister(&self, id: &str) -> Option<Lister> {
-        self.with_registry(|base, scope| lister(Self::runtime(base, scope, id)?))
+        self.with_registry(|base, scope| {
+            if Self::provider_blocked(base, scope, id) {
+                return None;
+            }
+            lister(Self::runtime(base, scope, id)?)
+        })
     }
 
     /// `id`'s winning runtime provider in this view, when it is available and reports usage.
@@ -335,7 +433,8 @@ impl View {
         })
     }
 
-    /// Every available winning runtime provider of this view that lists models.
+    /// Every available winning runtime provider of this view that lists models and that no
+    /// policy layer of the view blocks.
     pub(super) fn listers(&self) -> Vec<Lister> {
         self.with_registry(|base, scope| {
             let winners = match scope {
@@ -344,6 +443,7 @@ impl View {
             };
             winners
                 .keys()
+                .filter(|id| !Self::provider_blocked(base, scope, id))
                 .filter_map(|id| lister(Self::runtime(base, scope, id)?))
                 .collect()
         })
@@ -615,9 +715,10 @@ impl Models {
     }
 
     /// Subscribes to changes in the published model list or provider metadata. The generation
-    /// number increases whenever `all()` or `providers()` actually changes (from `reload`,
-    /// `refresh`, timer refreshes, runtime model listings, `register`/`unregister`, `ProviderLayer`,
-    /// or `logout`). An unchanged refresh does not bump the counter.
+    /// number increases whenever `all()`, `providers()` or `blocked()` actually changes (from
+    /// `reload`, `refresh`, timer refreshes, runtime model listings, `register`/`unregister`,
+    /// `ProviderLayer`, `ModelPolicyLayer`, or `logout`). An unchanged refresh does not bump
+    /// the counter.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         match &self.view.scope {
             Some(scope) => scope.changes.subscribe(),
@@ -660,27 +761,59 @@ impl Models {
         }
     }
 
-    /// Look up `provider/model-id` (the model id may itself contain `/`).
+    /// A new model policy layer of this view, admitting everything until
+    /// `ModelPolicyLayer::replace` fills it. A layer on a scoped `Models` applies to that scope
+    /// only; one on the base applies to the base and every scope. `origin` names the layer's
+    /// owner in `BlockedModel::by`, `ProviderInfo::blocked_by` and `Error::ModelBlocked`.
+    /// Dropping the layer removes its rules.
+    pub fn policy_layer(&self, origin: impl Into<String>) -> ModelPolicyLayer {
+        ModelPolicyLayer {
+            view: self.view.clone(),
+            ordinal: self.view.shared.next_layer.fetch_add(1, Ordering::Relaxed),
+            origin: Arc::from(origin.into()),
+        }
+    }
+
+    /// Every model a policy layer of this view blocks, sorted by provider and id.
+    pub fn blocked(&self) -> Vec<BlockedModel> {
+        self.view
+            .with_published(|published| published.blocked.clone())
+    }
+
+    /// The origins of the policy layers blocking `provider/id` in this view; `None` when the
+    /// model is admitted or unknown.
+    pub fn blocked_by(&self, provider: &str, id: &str) -> Option<Vec<String>> {
+        self.view.with_published(|published| {
+            published
+                .blocked(provider, id)
+                .map(|blocked| blocked.by.clone())
+        })
+    }
+
+    /// Look up an admitted `provider/model-id` (the model id may itself contain `/`).
     pub fn find(&self, selector: &str) -> Option<Model> {
         let (provider, id) = selector.split_once('/')?;
         self.lookup(provider, id)
             .map(|model| model.as_ref().clone())
     }
 
-    /// The current model definition, including a reserved but unavailable winner.
+    /// The current definition of an admitted model, including a reserved but unavailable
+    /// winner; `None` for a blocked one (see `blocked_by`).
     pub fn lookup(&self, provider: &str, id: &str) -> Option<Arc<Model>> {
         self.view
             .with_published(|published| published.lookup(provider, id).cloned())
     }
 
-    /// Every model: loaded models of providers that are not replaced, then the winning
-    /// registered and layered ones (unavailable providers included).
+    /// Every admitted model: loaded models of providers that are not replaced, then the
+    /// winning registered and layered ones (unavailable providers included). Models a policy
+    /// layer blocks are in `blocked` instead.
     pub fn all(&self) -> Arc<[Arc<Model>]> {
         self.view
             .with_published(|published| Arc::clone(&published.snapshot))
     }
 
-    /// Every known provider, loaded and winning registered or layered, sorted by id.
+    /// Every known provider, loaded and winning registered or layered, sorted by id. Blocked
+    /// providers are included, with `ProviderInfo::blocked_by` set.
     pub fn providers(&self) -> Vec<ProviderInfo> {
         self.view
             .with_published(|published| published.providers.clone())
@@ -855,18 +988,25 @@ impl Models {
     }
 
     /// What a request to `model` runs with now: the registry's current definition of that
-    /// provider/id and its provider. `UnknownModel` when the registry no longer has it,
-    /// `ProviderUnavailable` when its provider is reserved but cannot run.
+    /// provider/id and its provider. `ModelBlocked` when a policy layer of this view blocks
+    /// it, `UnknownModel` when the registry no longer has it, `ProviderUnavailable` when its
+    /// provider is reserved but cannot run.
     pub(super) fn request(&self, model: &Model) -> Result<Request, Error> {
         self.view.with_registry(|base, scope| {
-            let model = scope
-                .unwrap_or(&base.overlay)
-                .published
-                .lookup(&model.provider, &model.id)
-                .ok_or_else(|| Error::UnknownModel {
-                    provider: model.provider.clone(),
-                    model: model.id.clone(),
-                })?;
+            let published = &scope.unwrap_or(&base.overlay).published;
+            let Some(model) = published.lookup(&model.provider, &model.id) else {
+                return Err(match published.blocked(&model.provider, &model.id) {
+                    Some(blocked) => Error::ModelBlocked {
+                        provider: model.provider.clone(),
+                        model: model.id.clone(),
+                        by: blocked.by.clone(),
+                    },
+                    None => Error::UnknownModel {
+                        provider: model.provider.clone(),
+                        model: model.id.clone(),
+                    },
+                });
+            };
             if let Some((registered, unavailability)) = View::runtime(base, scope, &model.provider)
             {
                 if let Some(reason) = unavailability {
@@ -904,8 +1044,11 @@ impl Shared {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn is_base_visible(&self, id: &str) -> bool {
-        self.read().overlay.runtime(id).is_none()
+    /// Whether loaded provider `id` may be discovered: no runtime provider replaces it in the
+    /// base and no base policy layer blocks it.
+    pub(super) fn discovers(&self, id: &str) -> bool {
+        let state = self.read();
+        state.overlay.runtime(id).is_none() && !View::provider_blocked(&state, None, id)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, State> {
@@ -937,7 +1080,8 @@ impl Shared {
 
     fn notify_base_changed(&self, base_changed: bool) {
         // A scope's snapshot and providers derive from the base's published ones plus its own
-        // overlays, so an unchanged base leaves every scope unchanged.
+        // overlays, so an unchanged base leaves every scope unchanged. Base policy edits are
+        // the exception and rebuild scopes themselves (`View::edit_policies`).
         if !base_changed {
             return;
         }
@@ -952,10 +1096,11 @@ impl Shared {
         scopes.iter().filter_map(Weak::upgrade).collect()
     }
 
-    fn rebuild_scopes(&self) {
+    /// Rebuilds every live scope from the base; returns whether any changed.
+    pub(super) fn rebuild_scopes(&self) -> bool {
         let mut live = self.live_scopes();
         if live.is_empty() {
-            return;
+            return false;
         }
         let base = self.read();
         live.retain(|scope| {
@@ -964,9 +1109,11 @@ impl Shared {
                 .rebuild(&base.loaded, &base.listed, Some(&base.overlay))
         });
         drop(base);
+        let changed = !live.is_empty();
         for scope in live {
             scope.notify(true);
         }
+        changed
     }
 
     /// Ids of the loaded models of `provider`, kept when its discovery fails.
@@ -1051,6 +1198,33 @@ impl Drop for ProviderLayer {
         self.view.edit(true, |overlay| {
             ((), overlay.replace_layer(self.ordinal, BTreeMap::new()))
         });
+    }
+}
+
+impl ModelPolicyLayer {
+    /// Validates `rules` (`ModelRules::validate`), then swaps this layer's rules; on `Err` the
+    /// previous rules stay. Equal rules change nothing. Providers the change unblocks are
+    /// listed if they have no list yet.
+    pub fn replace(&self, rules: ModelRules) -> Result<(), Error> {
+        rules.validate()?;
+        self.view.edit_policies(|policies| {
+            if policies
+                .get(&self.ordinal)
+                .is_some_and(|(_, current)| *current == rules)
+            {
+                return false;
+            }
+            policies.insert(self.ordinal, (Arc::clone(&self.origin), rules));
+            true
+        });
+        Ok(())
+    }
+}
+
+impl Drop for ModelPolicyLayer {
+    fn drop(&mut self) {
+        self.view
+            .edit_policies(|policies| policies.remove(&self.ordinal).is_some());
     }
 }
 

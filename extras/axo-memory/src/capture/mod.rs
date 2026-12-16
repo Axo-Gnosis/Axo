@@ -132,6 +132,7 @@ impl Memory {
             Some(Error::Axo(
                 axo::Error::UnknownModelRole(_)
                     | axo::Error::ModelNotFound(_)
+                    | axo::Error::ModelBlocked { .. }
                     | axo::Error::NoModel
             ))
         );

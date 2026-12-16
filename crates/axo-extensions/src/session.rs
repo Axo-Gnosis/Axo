@@ -45,7 +45,11 @@ pub(crate) fn methods() -> &'static BTreeMap<&'static str, Vec<&'static str>> {
                     .map(|meta| meta.name)
                     .collect();
                 if object.name == "host" {
-                    names.extend(crate::lifecycle_methods().map(|method| method.name));
+                    names.extend(
+                        crate::lifecycle_methods()
+                            .chain(crate::policy_methods())
+                            .map(|method| method.name),
+                    );
                 }
                 (object.name, names)
             })
@@ -885,6 +889,11 @@ impl Actions for Dispatch {
                 "host" => {
                     if invoke.target.is_some() {
                         return Err(Refusal::invalid_arguments());
+                    }
+                    if let Some(call) = crate::policy::lookup(&invoke.method) {
+                        return crate::run(call.invoke(inner, caller, invoke.args))
+                            .await
+                            .unwrap_or_else(|| Err(unavailable()));
                     }
                     if let Some(call) = crate::lifecycle::lookup(&invoke.method) {
                         return crate::run(call.invoke(inner, caller, invoke.args))

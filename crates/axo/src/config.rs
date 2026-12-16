@@ -359,10 +359,45 @@ impl Settings {
                 message: format!("model role \"{name}\" names another role"),
             });
         }
-        let mut choice = plain(models, value)?;
+        let mut choice = plain(models, value).map_err(|error| match error {
+            Error::ModelBlocked { model, by, .. } => Error::ModelBlocked {
+                model,
+                role: Some(name.to_owned()),
+                by,
+            },
+            error => error,
+        })?;
         choice.thinking = suffixes.thinking.or(choice.thinking);
         choice.tier = suffixes.tier.or(choice.tier);
         Ok(choice)
+    }
+
+    /// Resolves a session's recorded model like `resolve_model`, but keeps a model a policy
+    /// layer now blocks, so the session still opens and its next request fails with
+    /// `Error::ModelBlocked`.
+    pub(crate) fn recorded_model(
+        &self,
+        models: &Models,
+        selector: &str,
+    ) -> Result<ModelChoice, Error> {
+        match self.resolve_model(models, selector) {
+            Err(Error::ModelBlocked { model, role, by }) => {
+                let found = models.blocked().into_iter().find(|blocked| {
+                    model.split_once('/').is_some_and(|(provider, id)| {
+                        blocked.model.provider == provider && blocked.model.id == id
+                    })
+                });
+                match found {
+                    Some(blocked) => Ok(ModelChoice {
+                        model: Some(blocked.model.as_ref().clone()),
+                        thinking: None,
+                        tier: None,
+                    }),
+                    None => Err(Error::ModelBlocked { model, role, by }),
+                }
+            }
+            result => result,
+        }
     }
 }
 
@@ -413,32 +448,45 @@ fn plain(models: &Models, selector: &str) -> Result<ModelChoice, Error> {
             tier: suffixes.tier,
         });
     }
-    if let Some(model) = models.find(selector) {
+    if let Some((model, suffixes)) = candidates(selector, |candidate| models.find(candidate)) {
         return Ok(ModelChoice {
             model: Some(model),
-            thinking: None,
-            tier: None,
+            thinking: suffixes.thinking,
+            tier: suffixes.tier,
         });
+    }
+    let blocked = candidates(selector, |candidate| {
+        let (provider, id) = candidate.split_once('/')?;
+        let by = models.blocked_by(provider, id)?;
+        Some((candidate.to_owned(), by))
+    });
+    if let Some(((model, by), _)) = blocked {
+        return Err(Error::ModelBlocked {
+            model,
+            role: None,
+            by,
+        });
+    }
+    Err(Error::ModelNotFound(selector.to_owned()))
+}
+
+/// Tries `find` on the whole selector, then with one and with two `:` suffixes stripped,
+/// returning the first hit with the suffixes it stripped.
+fn candidates<T>(selector: &str, mut find: impl FnMut(&str) -> Option<T>) -> Option<(T, Suffixes)> {
+    if let Some(found) = find(selector) {
+        return Some((found, Suffixes::default()));
     }
     let mut remaining = selector;
     let mut suffixes = Suffixes::default();
     for _ in 0..2 {
-        let Some((prefix, segment)) = remaining.rsplit_once(':') else {
-            break;
-        };
-        if suffixes.push(segment).is_err() {
-            break;
-        }
-        if let Some(model) = models.find(prefix) {
-            return Ok(ModelChoice {
-                model: Some(model),
-                thinking: suffixes.thinking,
-                tier: suffixes.tier,
-            });
+        let (prefix, segment) = remaining.rsplit_once(':')?;
+        suffixes.push(segment).ok()?;
+        if let Some(found) = find(prefix) {
+            return Some((found, suffixes));
         }
         remaining = prefix;
     }
-    Err(Error::ModelNotFound(selector.to_owned()))
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, specta::Type)]

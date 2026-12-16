@@ -147,7 +147,7 @@ axo/
 │   │   ├── examples/               # `drive` (CLI session driver) and `memory` (PSS benchmark); their own config layout under `--dir`
 │   │   └── docs/                   # Bundled implementation reference for the `<docs>` system-prompt section
 │   │       ├── README.md           # Documentation index
-│   │       ├── configuration.md    # ConfigSource and EffectiveConfig, settings, extensions list, models, provider layers, project access, dev shells, supervision
+│   │       ├── configuration.md    # ConfigSource and EffectiveConfig, settings, extensions list, models, provider and model policy layers, project access, dev shells, supervision
 │   │       ├── prompts-and-context.md     # Prompt sections, overrides, context files, skills, agents/teams, background jobs, prompt parts
 │   │       ├── sessions-and-compaction.md # JsonlStore, projection, recovery, attach, /shake, and compaction
 │   │       ├── extending.md        # Declarative files, Rust embedding, and Bun extensions

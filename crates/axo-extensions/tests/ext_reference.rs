@@ -86,6 +86,12 @@ fn reference() -> String {
     );
     callable_table(&mut output, axo_extensions::lifecycle_methods());
     output.push_str(
+        "\n## hostPolicy\n\n\
+         These are methods of the host handle, typed as `HostPolicy` in the SDK bindings. \
+         They change the calling extension's model policy in its manager's view.\n\n",
+    );
+    callable_table(&mut output, axo_extensions::policy_methods());
+    output.push_str(
         "## Served by the extension bridge\n\n\
          - session: subscribe.\n\
          - models: stream.\n",

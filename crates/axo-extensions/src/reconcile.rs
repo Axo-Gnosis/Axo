@@ -17,7 +17,7 @@ use crate::{
     BridgeError, EnabledExtension, ExtensionDiagnostic, ExtensionEvent, ExtensionOrigin,
     ExtensionPackage, ExtensionPhase, ExtensionProblem, ExtensionProvider, ExtensionSet,
     ExtensionStatus, Hidden, Inner, ProblemKind, ProviderCollision, ProviderDecl, Role,
-    RunnerMemory, deps, manifest, placement, problem, proxy, run, session,
+    RunnerMemory, deps, manifest, placement, policy, problem, proxy, run, session,
 };
 
 #[derive(Default)]
@@ -45,6 +45,8 @@ pub(super) struct State {
     pub(super) installing: HashSet<String>,
     /// Authored extensions whose last dependency install failed, with the reason.
     pub(super) install_failed: HashMap<String, ExtensionProblem>,
+    /// Each enabled extension's model policy layer, present while it has rules.
+    pub(super) policies: HashMap<String, policy::ExtensionPolicy>,
 }
 
 impl State {
@@ -480,6 +482,7 @@ impl Inner {
                         package,
                         providers,
                         session,
+                        model_policy,
                         sections,
                         mut definitions,
                         entry_error,
@@ -492,6 +495,7 @@ impl Inner {
                         entry,
                         providers,
                         session,
+                        model_policy,
                     };
                     diagnostics.extend(found_diagnostics.into_iter().map(|message| {
                         ExtensionDiagnostic {
@@ -830,6 +834,7 @@ impl Inner {
                         .collect(),
                 )?;
             }
+            self.sync_policies(&mut state.policies, &accepted_next)?;
             let retired: Vec<Arc<Placement>> = state
                 .placements
                 .iter()

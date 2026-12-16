@@ -11,6 +11,7 @@ mod build;
 mod feeds;
 mod guard;
 mod listing;
+mod policy;
 mod registry;
 mod stream;
 mod usage;
@@ -37,6 +38,7 @@ use crate::auth::provider::KeyAuth;
 
 use self::config::ModelsConfig;
 use self::feeds::Inputs;
+pub use self::policy::{BlockedModel, ModelPolicyLayer, ModelRules};
 use self::registry::{Scope, State, View};
 
 /// Public provider metadata without credential values.
@@ -54,6 +56,9 @@ pub struct ProviderInfo {
     pub usage: bool,
     /// The winning contributor of this id.
     pub origin: ProviderOrigin,
+    /// Origins of the `ModelPolicyLayer`s that block this whole provider in this view: none
+    /// of its models are usable and axo does not list or discover them.
+    pub blocked_by: Vec<String>,
 }
 
 /// One sign-in method of a provider, without its callbacks.
@@ -90,8 +95,10 @@ pub struct ModelsOptions {
 /// catalog in place from new configuration, `refresh` (also run on a timer, see
 /// `ModelsConfig::refresh_interval`) from fresh catalog data, and
 /// `register`/`unregister` add and remove runtime providers. Owned `ProviderLayer`s
-/// (`provider_layer`) sit above runtime registrations. Each request resolves the current
-/// model and provider by provider/id; a missing model fails with `Error::UnknownModel`.
+/// (`provider_layer`) sit above runtime registrations, and `ModelPolicyLayer`s
+/// (`policy_layer`) hide the models they block. Each request resolves the current model and
+/// provider by provider/id; a blocked model fails with `Error::ModelBlocked`, a missing one
+/// with `Error::UnknownModel`.
 pub struct Models {
     view: View,
     anthropic: Arc<AnthropicApi>,
@@ -132,7 +139,7 @@ struct Shared {
     cache_dir: Option<PathBuf>,
     credentials: Arc<dyn CredentialStore>,
     http: reqwest::Client,
-    /// The next `ProviderLayer` ordinal.
+    /// The next `ProviderLayer` or `ModelPolicyLayer` ordinal.
     next_layer: AtomicU64,
     /// Generation counter bumped whenever the base published snapshot or provider list changes.
     changes: watch::Sender<u64>,
