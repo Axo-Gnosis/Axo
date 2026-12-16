@@ -11,7 +11,7 @@ use crate::auth::provider::{
     AuthMethod, ExternalAuth, KeyAuth, LoginInteraction, Provider, ProviderLogin, ProviderModels,
     ProviderUsage,
 };
-use crate::auth::resolve::{ProviderAuth, resolve_auth, status};
+use crate::auth::resolve::{ProviderAuth, resolve_auth, status, stored_status};
 use crate::auth::{Credential, ModelAuth, ProviderStatus};
 use crate::error::Error;
 use crate::model::{ApiKind, Model};
@@ -296,6 +296,26 @@ impl View {
         scope
             .and_then(|scope| scope.runtime(id))
             .or_else(|| base.overlay.runtime(id))
+    }
+
+    /// `id`'s winning registered or layered provider, else the loaded one. With `run`, an
+    /// unavailable provider is `Error::ProviderUnavailable`.
+    fn provider_auth(
+        base: &State,
+        scope: Option<&Overlay>,
+        id: &str,
+        run: bool,
+    ) -> Result<Arc<ProviderAuth>, Error> {
+        match Self::runtime(base, scope, id) {
+            Some((_, Some(reason))) if run => Err(unavailable(id, reason)),
+            Some((registered, _)) => Ok(Arc::clone(&registered.auth)),
+            None => base
+                .loaded
+                .providers
+                .get(id)
+                .cloned()
+                .ok_or_else(|| Error::Config(format!("unknown provider: {id}"))),
+        }
     }
 
     /// `id`'s winning runtime provider in this view, when it is available and lists models.
@@ -682,6 +702,42 @@ impl Models {
         .await
     }
 
+    /// `providers()` with each provider's `status`, reading the credential store once through
+    /// `CredentialStore::get_many`. Unavailable and model-less providers are included. The
+    /// provider list and the stored credentials are each read as one snapshot, not one
+    /// snapshot together; external sign-ins are still asked per provider. Fails as a whole
+    /// when the store read fails.
+    pub async fn providers_with_status(
+        &self,
+    ) -> Result<Vec<(ProviderInfo, ProviderStatus)>, Error> {
+        let providers = self.view.with_registry(|base, scope| {
+            scope
+                .unwrap_or(&base.overlay)
+                .published
+                .providers
+                .iter()
+                .map(|info| {
+                    let auth = View::provider_auth(base, scope, &info.id, false)?;
+                    Ok((info.clone(), auth))
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        })?;
+        let slots: Vec<&str> = providers
+            .iter()
+            .map(|(_, auth)| auth.slot.as_str())
+            .collect();
+        let stored = self.view.shared.credentials.get_many(&slots).await?;
+        let mut statuses = Vec::with_capacity(providers.len());
+        for (info, auth) in providers {
+            let status = stored_status(&auth, stored.get(&auth.slot), |name| {
+                std::env::var(name).ok()
+            })
+            .await;
+            statuses.push((info, status));
+        }
+        Ok(statuses)
+    }
+
     /// Stores an API key in the winning provider's slot. A provider without a key method
     /// fails with `Error::Auth`.
     pub async fn set_api_key(&self, provider: &str, key: String) -> Result<(), Error> {
@@ -795,16 +851,7 @@ impl Models {
     /// an unavailable provider is `Error::ProviderUnavailable`.
     pub(super) fn provider(&self, id: &str, run: bool) -> Result<Arc<ProviderAuth>, Error> {
         self.view
-            .with_registry(|base, scope| match View::runtime(base, scope, id) {
-                Some((_, Some(reason))) if run => Err(unavailable(id, reason)),
-                Some((registered, _)) => Ok(Arc::clone(&registered.auth)),
-                None => base
-                    .loaded
-                    .providers
-                    .get(id)
-                    .cloned()
-                    .ok_or_else(|| Error::Config(format!("unknown provider: {id}"))),
-            })
+            .with_registry(|base, scope| View::provider_auth(base, scope, id, run))
     }
 
     /// What a request to `model` runs with now: the registry's current definition of that
@@ -1012,7 +1059,11 @@ mod tests {
     use std::sync::Barrier;
     use std::time::Duration;
 
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+    use crate::auth::provider::ExternalStatus;
+    use crate::auth::{AuthState, CredentialSource, CredentialStore, CredentialUpdate};
     use crate::models::ModelsOptions;
     use crate::testing::fixture_provider;
 
@@ -1073,5 +1124,289 @@ mod tests {
         })
         .await
         .expect("base propagation and scoped edits must not deadlock");
+    }
+
+    /// A file store that counts single and batch reads.
+    struct Counted {
+        file: crate::FileCredentialStore,
+        gets: AtomicUsize,
+        batches: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialStore for Counted {
+        async fn get(&self, slot: &str) -> Result<Option<Credential>, Error> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.file.get(slot).await
+        }
+
+        async fn get_many(&self, slots: &[&str]) -> Result<BTreeMap<String, Credential>, Error> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            self.file.get_many(slots).await
+        }
+
+        async fn set(&self, slot: &str, credential: Credential) -> Result<(), Error> {
+            self.file.set(slot, credential).await
+        }
+
+        async fn remove(&self, slot: &str) -> Result<(), Error> {
+            self.file.remove(slot).await
+        }
+
+        async fn update(
+            &self,
+            slot: &str,
+            update: CredentialUpdate,
+        ) -> Result<Option<Credential>, Error> {
+            self.file.update(slot, update).await
+        }
+    }
+
+    /// A store that keeps the default `get_many`.
+    struct Plain(Arc<Counted>);
+
+    #[async_trait::async_trait]
+    impl CredentialStore for Plain {
+        async fn get(&self, slot: &str) -> Result<Option<Credential>, Error> {
+            self.0.get(slot).await
+        }
+
+        async fn set(&self, slot: &str, credential: Credential) -> Result<(), Error> {
+            self.0.set(slot, credential).await
+        }
+
+        async fn remove(&self, slot: &str) -> Result<(), Error> {
+            self.0.remove(slot).await
+        }
+
+        async fn update(
+            &self,
+            slot: &str,
+            update: CredentialUpdate,
+        ) -> Result<Option<Credential>, Error> {
+            self.0.update(slot, update).await
+        }
+    }
+
+    struct NoLogin;
+
+    #[async_trait::async_trait]
+    impl ProviderLogin for NoLogin {
+        async fn login(&self, _: &dyn LoginInteraction) -> Result<Credential, Error> {
+            unreachable!("status never logs in")
+        }
+
+        async fn refresh(&self, _: Credential) -> Result<Credential, Error> {
+            unreachable!("status never refreshes")
+        }
+    }
+
+    struct Keychain;
+
+    #[async_trait::async_trait]
+    impl ExternalAuth for Keychain {
+        async fn status(&self) -> ExternalStatus {
+            ExternalStatus {
+                signed_in: true,
+                label: "keychain".into(),
+                can_login: true,
+                can_logout: false,
+            }
+        }
+
+        async fn resolve(&self) -> Result<Option<ModelAuth>, Error> {
+            unreachable!("status never resolves")
+        }
+    }
+
+    async fn load_with(credentials: Arc<dyn CredentialStore>) -> Models {
+        Models::load(ModelsOptions {
+            cache_dir: None,
+            extended_context: false,
+            config: crate::ModelsConfig::parse_jsonc(
+                r#"{"providers":{
+                    "keyed":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9","apiKey":"literal","models":[{"id":"m"}]},
+                    "lab":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9","models":[{"id":"m"}]},
+                    "empty":{}
+                }}"#,
+            )
+            .unwrap(),
+            credentials,
+            http_client: None,
+            websocket_client: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Asserts `providers_with_status` is `providers` paired with each `status`, from one batch
+    /// read and no single reads, and returns the statuses by id.
+    async fn batch_matches_singles(
+        models: &Models,
+        counted: &Counted,
+        path: &std::path::Path,
+    ) -> BTreeMap<String, ProviderStatus> {
+        let gets = counted.gets.load(Ordering::SeqCst);
+        let batches = counted.batches.load(Ordering::SeqCst);
+        let reads = crate::auth::store::reads::count(path);
+        let batch = models.providers_with_status().await.unwrap();
+        assert_eq!(crate::auth::store::reads::count(path), reads + 1);
+        assert_eq!(counted.batches.load(Ordering::SeqCst), batches + 1);
+        assert_eq!(counted.gets.load(Ordering::SeqCst), gets);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|(info, _)| info.clone())
+                .collect::<Vec<_>>(),
+            models.providers()
+        );
+        for (info, status) in &batch {
+            assert_eq!(
+                *status,
+                models.status(&info.id).await.unwrap(),
+                "{}",
+                info.id
+            );
+        }
+        batch
+            .into_iter()
+            .map(|(info, status)| (info.id, status))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn providers_with_status_matches_status_in_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        // An unrelated malformed slot never fails the batch.
+        std::fs::write(&path, r#"{"unrelated":{"type":"nope"}}"#).unwrap();
+        let counted = Arc::new(Counted {
+            file: crate::FileCredentialStore::new(path.clone()),
+            gets: AtomicUsize::new(0),
+            batches: AtomicUsize::new(0),
+        });
+        let models = load_with(counted.clone()).await;
+        let key = |value: &str| Credential::ApiKey { key: value.into() };
+        let oauth = Credential::Oauth {
+            access: "access".into(),
+            refresh: "refresh".into(),
+            expires: 0,
+            headers: BTreeMap::new(),
+            base_url: None,
+            extra: Default::default(),
+        };
+        // Zero models, external sign-in beside a key method.
+        models
+            .register(
+                "host",
+                Provider {
+                    auth: vec![
+                        AuthMethod::External(Arc::new(Keychain)),
+                        AuthMethod::Key(KeyAuth::default()),
+                    ],
+                    ..fixture_provider("ext", Vec::new())
+                },
+            )
+            .unwrap();
+        // A stored key the login-only provider cannot use: signed out, but removable.
+        models
+            .register(
+                "host",
+                Provider {
+                    auth: vec![AuthMethod::Login(Arc::new(NoLogin))],
+                    ..fixture_provider("login-only", Vec::new())
+                },
+            )
+            .unwrap();
+        counted
+            .set(&models.credential_slot("login-only").unwrap(), key("k"))
+            .await
+            .unwrap();
+        // An unavailable layered winner keeps its stored login.
+        let layer = models.provider_layer();
+        layer
+            .replace(vec![(
+                "extension/gone".into(),
+                Provider {
+                    auth: vec![AuthMethod::Login(Arc::new(NoLogin))],
+                    ..fixture_provider("gone", Vec::new())
+                },
+                Some("stopped".into()),
+            )])
+            .unwrap();
+        counted
+            .set(&models.credential_slot("gone").unwrap(), oauth)
+            .await
+            .unwrap();
+        // A scoped registration overrides the loaded `lab` with its own slot.
+        let scope = models.scoped();
+        scope
+            .register(
+                "host",
+                Provider {
+                    auth: vec![AuthMethod::Key(KeyAuth::default())],
+                    ..fixture_provider("lab", Vec::new())
+                },
+            )
+            .unwrap();
+        let scoped_lab = scope.credential_slot("lab").unwrap();
+        counted.set(&scoped_lab, key("scoped")).await.unwrap();
+
+        let base = batch_matches_singles(&models, &counted, &path).await;
+        let source =
+            |statuses: &BTreeMap<String, ProviderStatus>, id: &str| statuses[id].source.clone();
+        assert_eq!(source(&base, "keyed"), Some(CredentialSource::Config));
+        assert_eq!(base["empty"].state, AuthState::NotNeeded);
+        assert_eq!(
+            source(&base, "ext"),
+            Some(CredentialSource::External("keychain".into()))
+        );
+        assert_eq!(base["login-only"].state, AuthState::SignedOut);
+        assert!(base["login-only"].actions.logout);
+        assert_eq!(source(&base, "gone"), Some(CredentialSource::Oauth));
+        assert_eq!(source(&base, "lab"), None);
+        let scoped = batch_matches_singles(&scope, &counted, &path).await;
+        assert_eq!(source(&scoped, "lab"), Some(CredentialSource::ApiKey));
+
+        // A later batch reads the file again.
+        counted.remove(&scoped_lab).await.unwrap();
+        let scoped = batch_matches_singles(&scope, &counted, &path).await;
+        assert_eq!(scoped["lab"].state, AuthState::SignedOut);
+
+        // A malformed requested slot fails the whole call.
+        let mut data: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        data.insert(scoped_lab, serde_json::json!({"type": "nope"}));
+        std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
+        assert!(matches!(
+            scope.providers_with_status().await,
+            Err(Error::Auth(message)) if message.contains("Invalid auth.json credential")
+        ));
+        assert_eq!(base, batch_matches_singles(&models, &counted, &path).await);
+
+        // A store without a batch read falls back to one `get` per distinct slot.
+        let plain = load_with(Arc::new(Plain(counted.clone()))).await;
+        plain
+            .register(
+                "host",
+                Provider {
+                    auth: vec![AuthMethod::Login(Arc::new(NoLogin))],
+                    ..fixture_provider("login-only", Vec::new())
+                },
+            )
+            .unwrap();
+        let gets = counted.gets.load(Ordering::SeqCst);
+        let batches = counted.batches.load(Ordering::SeqCst);
+        let slots: HashSet<String> = plain
+            .providers()
+            .iter()
+            .map(|info| plain.credential_slot(&info.id).unwrap())
+            .collect();
+        let statuses = plain.providers_with_status().await.unwrap();
+        assert_eq!(counted.gets.load(Ordering::SeqCst), gets + slots.len());
+        assert_eq!(counted.batches.load(Ordering::SeqCst), batches);
+        assert!(statuses.iter().any(|(info, status)| info.id == "login-only"
+            && status.actions.logout
+            && status.state == AuthState::SignedOut));
     }
 }

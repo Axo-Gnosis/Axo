@@ -4,7 +4,7 @@ pub mod provider;
 pub mod resolve;
 pub mod store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -122,6 +122,18 @@ pub type CredentialUpdate = Box<
 #[async_trait]
 pub trait CredentialStore: Send + Sync {
     async fn get(&self, slot: &str) -> Result<Option<Credential>, Error>;
+    /// The stored credentials of `slots`, keyed by slot; a slot with no credential is absent.
+    /// Duplicate slots are read once. The default calls `get` per distinct slot, so it is no
+    /// atomic snapshot; a store that can read every slot at once should override it.
+    async fn get_many(&self, slots: &[&str]) -> Result<BTreeMap<String, Credential>, Error> {
+        let mut found = BTreeMap::new();
+        for slot in slots.iter().copied().collect::<BTreeSet<_>>() {
+            if let Some(credential) = self.get(slot).await? {
+                found.insert(slot.to_owned(), credential);
+            }
+        }
+        Ok(found)
+    }
     async fn set(&self, slot: &str, credential: Credential) -> Result<(), Error>;
     async fn remove(&self, slot: &str) -> Result<(), Error>;
     /// Runs `update` on `slot`'s credential while holding the store's exclusive lock

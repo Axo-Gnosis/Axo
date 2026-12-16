@@ -1,6 +1,7 @@
 //! `auth.json`: a JSON object `{ "<slot>": Credential }`, only ever replaced by rename and
 //! written under an OS file lock on its `auth.json.lock` sidecar.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -59,6 +60,8 @@ fn lock_writers(path: &Path) -> Result<File, Error> {
 
 /// Reads the file as a JSON object; a missing or empty file is an empty object.
 fn read(path: &Path) -> Result<Map<String, Value>, Error> {
+    #[cfg(test)]
+    reads::record(path);
     match std::fs::read_to_string(path) {
         Ok(text) => read_object(&text),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Map::new()),
@@ -107,6 +110,27 @@ fn write(path: &Path, data: &Map<String, Value>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Test-only count of `read` calls per path, so tests can prove how often a file was read.
+#[cfg(test)]
+pub(crate) mod reads {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static READS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn record(path: &Path) {
+        let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.entry(path.to_owned()).or_default() += 1;
+    }
+
+    /// How many times `path` has been read in this process.
+    pub(crate) fn count(path: &Path) -> usize {
+        let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.get(path).copied().unwrap_or(0)
+    }
+}
+
 /// Runs blocking file work off the async workers.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
@@ -122,6 +146,27 @@ impl CredentialStore for FileCredentialStore {
         let path = self.path.clone();
         let slot = slot.to_owned();
         blocking(move || parse_credential(&slot, read(&path)?.remove(&slot))).await
+    }
+
+    /// One read of the file for every requested slot; only those slots are parsed, so a
+    /// malformed unrelated slot does not fail the batch.
+    async fn get_many(&self, slots: &[&str]) -> Result<BTreeMap<String, Credential>, Error> {
+        if slots.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let path = self.path.clone();
+        let slots: BTreeSet<String> = slots.iter().map(|&slot| slot.to_owned()).collect();
+        blocking(move || {
+            let mut data = read(&path)?;
+            let mut found = BTreeMap::new();
+            for slot in slots {
+                if let Some(credential) = parse_credential(&slot, data.remove(&slot))? {
+                    found.insert(slot, credential);
+                }
+            }
+            Ok(found)
+        })
+        .await
     }
 
     async fn set(&self, slot: &str, credential: Credential) -> Result<(), Error> {
@@ -172,5 +217,59 @@ impl CredentialStore for FileCredentialStore {
         })
         .await?;
         Ok(Some(next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(value: &str) -> Credential {
+        Credential::ApiKey { key: value.into() }
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_requested_slots_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let store = FileCredentialStore::new(path.clone());
+
+        // Empty input does no I/O; a missing or empty file has no credentials.
+        assert!(store.get_many(&[]).await.unwrap().is_empty());
+        assert_eq!(reads::count(&path), 0);
+        assert!(store.get_many(&["a"]).await.unwrap().is_empty());
+        std::fs::write(&path, " \n").unwrap();
+        assert!(store.get_many(&["a"]).await.unwrap().is_empty());
+
+        // Unrelated malformed slots are ignored; requested ones fail the batch.
+        std::fs::write(
+            &path,
+            r#"{"a":{"type":"api_key","key":"one"},"b":{"type":"api_key","key":"two"},"bad":{"type":"nope"}}"#,
+        )
+        .unwrap();
+        let before = reads::count(&path);
+        assert_eq!(
+            store.get_many(&["a", "missing", "a", "b"]).await.unwrap(),
+            BTreeMap::from([("a".into(), key("one")), ("b".into(), key("two"))])
+        );
+        assert_eq!(reads::count(&path), before + 1);
+        assert!(matches!(
+            store.get_many(&["a", "bad"]).await,
+            Err(Error::Auth(message)) if message.contains("\"bad\"")
+        ));
+
+        // Each call reads the file again, so a replaced file is seen.
+        let next = dir.path().join("next.json");
+        std::fs::write(&next, r#"{"a":{"type":"api_key","key":"rotated"}}"#).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(
+            store.get_many(&["a", "b"]).await.unwrap(),
+            BTreeMap::from([("a".into(), key("rotated"))])
+        );
+
+        std::fs::write(&path, "[]").unwrap();
+        assert!(matches!(store.get_many(&["a"]).await, Err(Error::Auth(_))));
+        std::fs::write(&path, "{").unwrap();
+        assert!(matches!(store.get_many(&["a"]).await, Err(Error::Auth(_))));
     }
 }

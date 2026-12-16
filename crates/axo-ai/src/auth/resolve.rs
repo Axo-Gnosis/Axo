@@ -160,6 +160,16 @@ pub(crate) async fn status(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<ProviderStatus, Error> {
     let stored = store.get(&info.slot).await?;
+    Ok(stored_status(info, stored.as_ref(), env).await)
+}
+
+/// `status` given `info`'s already-read stored credential: config key, then a compatible
+/// stored credential, then the external sign-in (asked here), then the key's environment.
+pub(crate) async fn stored_status(
+    info: &ProviderAuth,
+    stored: Option<&Credential>,
+    env: impl Fn(&str) -> Option<String>,
+) -> ProviderStatus {
     let external = match &info.external {
         Some(external) => Some(external.status().await),
         None => None,
@@ -167,9 +177,7 @@ pub(crate) async fn status(
     let source = if info.key.is_some() && info.config_api_key.is_some() {
         Some(CredentialSource::Config)
     } else {
-        stored
-            .as_ref()
-            .and_then(|credential| stored_source(info, credential))
+        stored.and_then(|credential| stored_source(info, credential))
     }
     .or_else(|| {
         external
@@ -187,7 +195,7 @@ pub(crate) async fn status(
         (None, false) => AuthState::SignedOut,
     };
     let external = external.as_ref();
-    Ok(ProviderStatus {
+    ProviderStatus {
         state,
         source,
         actions: AuthActions {
@@ -195,7 +203,7 @@ pub(crate) async fn status(
             login: info.login.is_some() || external.is_some_and(|e| e.can_login),
             logout: stored.is_some() || external.is_some_and(|e| e.signed_in && e.can_logout),
         },
-    })
+    }
 }
 
 /// Merges a sign-in method's auth into `auth`: its key, metadata and base URL (unless
