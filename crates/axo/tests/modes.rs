@@ -997,235 +997,144 @@ fn only_result(lines: &[Value], call_id: &str) -> Value {
     lines[index]["message"].clone()
 }
 
-#[tokio::test]
-async fn pending_review_survives_reopening_and_records_its_outcome() {
-    for revise in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let host = common::host(
-            dir.path(),
-            vec![
-                ScriptedTurn::Reply(reply_tool_calls(&[(
-                    "final",
-                    "call",
-                    json!({"tool":"yield", "args":{"plan":"ready"}}),
-                )])),
-                ScriptedTurn::Reply(reply_text("revising")),
-            ],
-        )
-        .await;
-        let session = Arc::new(
-            host.axo
-                .create_session(result_options(dir.path(), true, None))
-                .await
-                .unwrap(),
-        );
-        session.set_mode(Some("plan")).await.unwrap();
-        let mut events = session.attach(None).await.events;
-        let run = tokio::spawn({
-            let session = session.clone();
-            async move { session.prompt("Plan only.").await }
-        });
-        assert_eq!(next_mode_result(&mut events).await.0, "final");
-        let path = session.path().to_path_buf();
-        session.shutdown().await;
-        result_resolved(&mut events, "final", ResultResolution::Withdrawn).await;
-        let _ = within(run).await.unwrap();
-        assert!(
-            !journal(&session)
-                .iter()
-                .any(|line| line["message"]["toolCallId"] == "final"),
-            "shutdown must leave the yield unanswered for recovery"
-        );
-        drop(session);
+/// A `yield` call to the plan mode's result.
+fn yield_call(id: &str, plan: &str) -> ScriptedTurn {
+    ScriptedTurn::Reply(reply_tool_calls(&[(
+        id,
+        "call",
+        json!({"tool":"yield", "args":{"plan":plan}}),
+    )]))
+}
 
-        let mut opts = result_options(dir.path(), true, None);
-        opts.recovery = axo::RecoveryPolicy::Resume;
-        let reopened = host.axo.open_session(&path, opts).await.unwrap();
-        let mut attached = reopened.attach(None).await;
-        if attached.live.pending_results.is_empty() {
-            next_mode_result(&mut attached.events).await;
-            attached = reopened.attach(None).await;
+/// A session in reviewed plan mode streaming from `turns`, with a `probe` host tool.
+async fn reviewed_session(
+    dir: &Path,
+    then: Option<&str>,
+    turns: Vec<ScriptedTurn>,
+) -> (common::Host, Arc<axo::Session>) {
+    let host = common::host(dir, turns).await;
+    let mut opts = result_options(dir, true, then);
+    let factory: ToolFactory =
+        Arc::new(|_: &Arc<SessionTools>| -> Arc<dyn Tool> { Arc::new(Probe("probe")) });
+    opts.host.tools = vec![HostTool::direct(factory)];
+    let session = Arc::new(host.axo.create_session(opts).await.unwrap());
+    session.set_mode(Some("plan")).await.unwrap();
+    (host, session)
+}
+
+async fn pending_call(session: &axo::Session) -> Option<String> {
+    session
+        .attach(None)
+        .await
+        .live
+        .pending_result
+        .map(|pending| pending.call_id)
+}
+
+/// The `ModeResultResolved` events already received.
+fn resolutions(
+    events: &mut tokio::sync::broadcast::Receiver<Arc<SessionEvent>>,
+) -> Vec<(String, ResultResolution)> {
+    let mut found = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::ModeResultResolved { call_id, outcome } = &*event {
+            found.push((call_id.clone(), *outcome));
         }
-        assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
-        assert_eq!(attached.live.pending_results.len(), 1);
-        assert_eq!(attached.live.pending_results[0].call_id, "final");
-        assert_eq!(
-            attached.live.pending_results[0].result,
-            json!({"plan":"ready"})
-        );
-        let mut events = attached.events;
-        let (outcome, resolution) = if revise {
-            reopened
-                .revise_result("final", "Add tests.".into())
-                .unwrap();
-            ("revised", ResultResolution::Revised)
-        } else {
-            reopened
-                .accept_result("final", AcceptResultOptions::default())
-                .unwrap();
-            ("accepted", ResultResolution::Accepted)
-        };
-        result_resolved(&mut events, "final", resolution).await;
-        common::entry(&reopened, |entry| matches!(entry, Entry::RunEnd { .. })).await;
-        assert_eq!(reopened.mode().is_some(), revise);
-        let result = only_result(&journal(&reopened), "final");
-        assert_eq!(result["isError"], false);
-        let expected = if revise {
-            json!({"mode":"plan","outcome":outcome,"result":{"plan":"ready"}})
-        } else {
-            json!({
-                "mode": "plan",
-                "outcome": outcome,
-                "result": {"plan":"ready"},
-                "originalResult": {"plan":"ready"},
-                "acceptedResult": {"plan":"ready"},
-            })
-        };
-        assert_eq!(result["details"], expected);
-        reopened.shutdown().await;
     }
+    found
 }
 
 #[tokio::test]
-async fn reviewed_result_can_be_revised_then_accepted_with_a_continuation() {
+async fn reviewed_yield_ends_the_run_and_survives_reopening() {
     let dir = tempfile::tempdir().unwrap();
-    let host = common::host(
-        dir.path(),
-        vec![
-            ScriptedTurn::Reply(reply_tool_calls(&[(
-                "draft",
-                "call",
-                json!({"tool":"yield", "args":{"plan":"first draft"}}),
-            )])),
-            ScriptedTurn::Reply(reply_tool_calls(&[(
-                "revised",
-                "call",
-                json!({"tool":"yield", "args":{"plan":"revised draft"}}),
-            )])),
-            ScriptedTurn::Reply(reply_text("executed")),
-        ],
-    )
-    .await;
-    let session = Arc::new(
-        host.axo
-            .create_session(result_options(dir.path(), true, None))
-            .await
-            .unwrap(),
-    );
-    session.set_mode(Some("plan")).await.unwrap();
-    let mut events = session.attach(None).await.events;
-    let run = tokio::spawn({
-        let session = session.clone();
-        async move { session.prompt("Propose a plan.").await }
-    });
+    let (host, session) =
+        reviewed_session(dir.path(), None, vec![yield_call("final", "ready")]).await;
     assert_eq!(
-        next_mode_result(&mut events).await,
-        (
-            "draft".into(),
-            "plan".into(),
-            json!({"plan":"first draft"}),
-            true
-        )
+        within(session.prompt("Plan only.")).await.unwrap(),
+        axo_agent::RunOutcome::Done
     );
-    let attached = session.attach(None).await;
-    assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
-    assert_eq!(attached.live.pending_results.len(), 1);
-    let pending = &attached.live.pending_results[0];
-    assert_eq!(pending.call_id, "draft");
-    assert_eq!(pending.mode, "plan");
-    assert_eq!(pending.result, json!({"plan":"first draft"}));
-    session
-        .revise_result("draft", "Include rollback.".into())
-        .unwrap();
-    result_resolved(&mut events, "draft", ResultResolution::Revised).await;
+    assert_eq!(host.api.requests().len(), 1);
+    let result = only_result(&journal(&session), "final");
+    assert_eq!(result["isError"], false);
     assert_eq!(
-        next_mode_result(&mut events).await,
-        (
-            "revised".into(),
-            "plan".into(),
-            json!({"plan":"revised draft"}),
-            true
-        )
+        result["details"],
+        json!({"mode":"plan","outcome":"submitted","result":{"plan":"ready"}})
     );
-    assert_eq!(session.mode().unwrap().name, "plan");
-    let attached = session.attach(None).await;
-    assert_eq!(attached.live.pending_results.len(), 1);
-    assert_eq!(attached.live.pending_results[0].call_id, "revised");
-    assert_eq!(
-        attached.live.pending_results[0].result,
-        json!({"plan":"revised draft"})
-    );
-    assert!(common::tool_text(&attached.missed, "draft").contains("Include rollback."));
-    assert!(
-        session
-            .accept_result(
-                "revised",
-                AcceptResultOptions {
-                    replacement: Some(json!({"plan": 123})),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-    );
-    assert_eq!(session.attach(None).await.live.pending_results.len(), 1);
-    let null = serde_json::from_value(json!({"replacement":null})).unwrap();
-    assert!(matches!(
-        session.accept_result("revised", null),
-        Err(axo::Error::InvalidInput(message)) if message.starts_with("Invalid mode result:")
-    ));
-    assert_eq!(
-        session.attach(None).await.live.pending_results[0].call_id,
-        "revised"
-    );
-    session
-        .accept_result(
-            "revised",
-            AcceptResultOptions {
-                replacement: Some(json!({"plan": "host edited plan"})),
-                message: Some("Go implement it.".into()),
-            },
-        )
-        .unwrap();
-    result_resolved(&mut events, "revised", ResultResolution::Accepted).await;
-    within(run).await.unwrap().unwrap();
-    assert!(session.mode().is_none());
-    assert!(
-        journal(&session)
-            .iter()
-            .any(|entry| entry["type"] == "mode_change" && entry["mode"].is_null())
-    );
-    let attached = session.attach(None).await;
-    assert!(attached.live.pending_results.is_empty());
-    assert!(common::tool_text(&attached.missed, "revised").contains("Go implement it."));
-    let result = only_result(&journal(&session), "revised");
-    let expected = json!({
-        "mode": "plan",
-        "outcome": "accepted",
-        "result": {"plan":"host edited plan"},
-        "originalResult": {"plan":"revised draft"},
-        "acceptedResult": {"plan":"host edited plan"},
-    });
-    assert_eq!(result["details"], expected);
-    assert!(common::tool_text(&attached.missed, "revised").contains("host edited plan"));
-    let requests = host.api.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests[2]
-            .transcript
-            .iter()
-            .any(|message| { user_text(message).contains("Mode \"plan\" has ended") })
-    );
-    session.shutdown().await;
+    let pending = session.attach(None).await.live.pending_result.unwrap();
+    assert_eq!(pending.call_id, "final");
+    assert_eq!(pending.result, json!({"plan":"ready"}));
+
     let path = session.path().to_path_buf();
+    session.shutdown().await;
     drop(session);
     let reopened = host
         .axo
         .open_session(&path, result_options(dir.path(), true, None))
         .await
         .unwrap();
-    let recorded = only_result(&journal(&reopened), "revised");
-    assert_eq!(recorded["details"], expected);
+    let attached = reopened.attach(None).await;
+    assert_eq!(attached.live.setup.selected.mode.as_deref(), Some("plan"));
+    assert!(!attached.live.running);
+    assert_eq!(
+        attached
+            .live
+            .pending_result
+            .map(|pending| pending.call_id)
+            .as_deref(),
+        Some("final")
+    );
+    let mut events = attached.events;
+    reopened
+        .accept_result("final", AcceptResultOptions::default())
+        .await
+        .unwrap();
+    result_resolved(&mut events, "final", ResultResolution::Accepted).await;
+    assert!(reopened.mode().is_none());
+    let lines = journal(&reopened);
+    let change = lines
+        .iter()
+        .rfind(|line| line["type"] == "mode_change")
+        .unwrap();
+    assert_eq!(change["result"], json!({"plan":"ready"}));
+    assert_eq!(change["cause"]["callId"], "final");
+    assert_eq!(pending_call(&reopened).await, None);
+    assert!(!reopened.is_running());
+    assert_eq!(host.api.requests().len(), 1);
     reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn yield_runs_last_and_skips_later_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, session) = reviewed_session(
+        dir.path(),
+        None,
+        vec![ScriptedTurn::Reply(reply_tool_calls(&[
+            ("before", "probe", json!({})),
+            (
+                "final",
+                "call",
+                json!({"tool":"yield", "args":{"plan":"ready"}}),
+            ),
+            ("after", "probe", json!({})),
+        ]))],
+    )
+    .await;
+    assert_eq!(
+        within(session.prompt("Plan only.")).await.unwrap(),
+        axo_agent::RunOutcome::Done
+    );
+    let lines = journal(&session);
+    assert_eq!(only_result(&lines, "before")["isError"], false);
+    let after = only_result(&lines, "after");
+    assert_eq!(after["isError"], true);
+    assert_eq!(
+        after["content"][0]["text"],
+        "Not run: an earlier call in this step ended the run."
+    );
+    assert_eq!(host.api.requests().len(), 1);
+    assert_eq!(pending_call(&session).await.as_deref(), Some("final"));
+    session.shutdown().await;
 }
 
 #[tokio::test]
@@ -1236,56 +1145,297 @@ async fn review_replacement_distinguishes_missing_from_null() {
     assert_eq!(null.replacement, Some(Value::Null));
 
     let dir = tempfile::tempdir().unwrap();
-    let host = common::host(
-        dir.path(),
-        vec![ScriptedTurn::Reply(reply_tool_calls(&[(
-            "nullable",
-            "call",
-            json!({"tool":"yield","args":{"result":"proposal"}}),
-        )]))],
-    )
-    .await;
-    let mut opts = result_options(dir.path(), true, None);
-    opts.host.definitions.modes[0]
-        .result
-        .as_mut()
-        .unwrap()
-        .schema = json!({"type":["string","null"]});
-    let session = Arc::new(host.axo.create_session(opts).await.unwrap());
-    session.set_mode(Some("plan")).await.unwrap();
-    let mut events = session.attach(None).await.events;
-    let run = tokio::spawn({
-        let session = session.clone();
-        async move { session.prompt("Propose a value.").await }
-    });
-    assert_eq!(
-        next_mode_result(&mut events).await,
-        ("nullable".into(), "plan".into(), json!("proposal"), true)
-    );
-    session.accept_result("nullable", null).unwrap();
-    result_resolved(&mut events, "nullable", ResultResolution::Accepted).await;
-    within(run).await.unwrap().unwrap();
-    let result = only_result(&journal(&session), "nullable");
-    assert_eq!(result["details"]["originalResult"], "proposal");
-    assert_eq!(result["details"].get("acceptedResult"), Some(&Value::Null));
+    let (_host, session) =
+        reviewed_session(dir.path(), None, vec![yield_call("final", "ready")]).await;
+    within(session.prompt("Plan only.")).await.unwrap();
+    let invalid = AcceptResultOptions {
+        replacement: Some(json!({"plan": 123})),
+        ..Default::default()
+    };
+    assert!(matches!(
+        session.accept_result("final", invalid).await,
+        Err(axo::Error::InvalidInput(message)) if message.starts_with("Invalid mode result:")
+    ));
+    assert!(matches!(
+        session.accept_result("final", null).await,
+        Err(axo::Error::InvalidInput(_))
+    ));
+    assert_eq!(pending_call(&session).await.as_deref(), Some("final"));
+    assert_eq!(session.mode().unwrap().name, "plan");
+    session
+        .accept_result(
+            "final",
+            AcceptResultOptions {
+                replacement: Some(json!({"plan": "host edited plan"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let lines = journal(&session);
+    let change = lines
+        .iter()
+        .rfind(|line| line["type"] == "mode_change")
+        .unwrap();
+    assert_eq!(change["result"], json!({"plan":"host edited plan"}));
     session.shutdown().await;
 }
 
 #[tokio::test]
-async fn accepting_without_a_continuation_ends_the_run() {
+async fn accepted_null_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let host = common::host(
         dir.path(),
         vec![
             ScriptedTurn::Reply(reply_tool_calls(&[(
-                "final-plan",
+                "final",
                 "call",
-                json!({"tool":"yield", "args":{"plan":"ready"}}),
+                json!({"tool":"yield", "args":{"result":"draft"}}),
             )])),
-            ScriptedTurn::Reply(reply_text("done")),
+            ScriptedTurn::Reply(reply_text("next")),
         ],
     )
     .await;
+    let options = || {
+        let mut opts = result_options(dir.path(), true, None);
+        opts.host.definitions.modes[0]
+            .result
+            .as_mut()
+            .unwrap()
+            .schema = json!({"type":["string", "null"]});
+        opts
+    };
+    let session = host.axo.create_session(options()).await.unwrap();
+    session.set_mode(Some("plan")).await.unwrap();
+    within(session.prompt("Plan only.")).await.unwrap();
+    session
+        .accept_result(
+            "final",
+            AcceptResultOptions {
+                replacement: Some(Value::Null),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let lines = journal(&session);
+    let change = lines
+        .iter()
+        .rfind(|line| line["type"] == "mode_change")
+        .unwrap();
+    assert_eq!(change.get("result"), Some(&Value::Null));
+    let reopened = common::reopen(&host.axo, session, options).await;
+    within(reopened.prompt("Go on.")).await.unwrap();
+    let requests = host.api.requests();
+    let notice = "the user accepted its result. The accepted value is:\nnull";
+    assert!(
+        requests[1]
+            .transcript
+            .iter()
+            .any(|message| user_text(message).contains(notice))
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepted_result_stays_settled_across_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, session) =
+        reviewed_session(dir.path(), None, vec![yield_call("final", "ready")]).await;
+    within(session.prompt("Plan only.")).await.unwrap();
+    let marker = session.append_custom("after-yield", None).await.unwrap();
+    session
+        .accept_result("final", AcceptResultOptions::default())
+        .await
+        .unwrap();
+    let mut events = session.attach(None).await.events;
+    let marker = EntryId(marker.entry.id().unwrap().to_owned());
+    within(session.navigate(Some(marker), Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(session.mode().unwrap().name, "plan");
+    assert_eq!(pending_call(&session).await, None);
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(&*event, SessionEvent::ModeResult { call_id, .. } if call_id == "final"),
+            "an accepted result was announced again"
+        );
+    }
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_continuation_starts_a_run() {
+    for (message, then) in [
+        (Some("Go implement it."), None),
+        (None, Some("Go implement it.")),
+        (None, None),
+        (Some(" "), Some("Go implement it.")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, session) = reviewed_session(
+            dir.path(),
+            then,
+            vec![
+                yield_call("final", "ready"),
+                ScriptedTurn::Reply(reply_text("implemented")),
+            ],
+        )
+        .await;
+        within(session.prompt("Plan only.")).await.unwrap();
+        session
+            .accept_result(
+                "final",
+                AcceptResultOptions {
+                    message: message.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // No continuation, or a blank message suppressing `then`: nothing runs.
+        if message.or(then).is_none_or(|text| text.trim().is_empty()) {
+            assert!(!session.is_running());
+            assert_eq!(common::run_ends(&session), 1);
+            assert_eq!(host.api.requests().len(), 1);
+            session.shutdown().await;
+            continue;
+        }
+        common::runs_ended(&session, 2).await;
+        let lines = journal(&session);
+        let submission = common::only(&lines, "follow-up", |line| {
+            line["type"] == "submission" && line["kind"] == "follow_up"
+        });
+        assert!(lines[submission].to_string().contains("Go implement it."));
+        let requests = host.api.requests();
+        assert_eq!(requests.len(), 2);
+        let notice = "Mode \"plan\" has ended: the user accepted its result. The accepted value is:\n{\"plan\":\"ready\"}";
+        assert!(
+            requests[1]
+                .transcript
+                .iter()
+                .any(|message| user_text(message).contains(notice))
+        );
+        assert!(
+            requests[1]
+                .transcript
+                .iter()
+                .any(|message| user_text(message).contains("Go implement it."))
+        );
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn message_while_pending_keeps_the_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, session) = reviewed_session(
+        dir.path(),
+        None,
+        vec![
+            yield_call("final", "ready"),
+            ScriptedTurn::Reply(reply_text("because")),
+        ],
+    )
+    .await;
+    within(session.prompt("Plan only.")).await.unwrap();
+    let mut events = session.attach(None).await.events;
+    within(session.prompt("why?")).await.unwrap();
+    assert_eq!(host.api.requests().len(), 2);
+    assert_eq!(pending_call(&session).await.as_deref(), Some("final"));
+    assert_eq!(resolutions(&mut events), []);
+    assert_eq!(session.mode().unwrap().name, "plan");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn newer_yield_and_mode_change_supersede() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, session) = reviewed_session(
+        dir.path(),
+        None,
+        vec![
+            yield_call("first", "draft"),
+            yield_call("second", "revised"),
+        ],
+    )
+    .await;
+    within(session.prompt("Plan only.")).await.unwrap();
+    let mut events = session.attach(None).await.events;
+    within(session.prompt("Add tests.")).await.unwrap();
+    result_resolved(&mut events, "first", ResultResolution::Superseded).await;
+    assert_eq!(
+        next_mode_result(&mut events).await,
+        (
+            "second".into(),
+            "plan".into(),
+            json!({"plan":"revised"}),
+            true
+        )
+    );
+    assert_eq!(pending_call(&session).await.as_deref(), Some("second"));
+    session.set_mode(None).await.unwrap();
+    result_resolved(&mut events, "second", ResultResolution::Superseded).await;
+    assert_eq!(pending_call(&session).await, None);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_while_running_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, session) = reviewed_session(
+        dir.path(),
+        None,
+        vec![yield_call("final", "ready"), ScriptedTurn::HangUntilCancel],
+    )
+    .await;
+    within(session.prompt("Plan only.")).await.unwrap();
+    common::start_hanging(session.prompt("why?"), || host.api.requests().len() == 2).await;
+    assert!(matches!(
+        session
+            .accept_result("final", AcceptResultOptions::default())
+            .await,
+        Err(axo::Error::Busy)
+    ));
+    session.abort();
+    common::runs_ended(&session, 2).await;
+    assert_eq!(pending_call(&session).await.as_deref(), Some("final"));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn navigating_before_the_yield_clears_the_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, session) =
+        reviewed_session(dir.path(), None, vec![yield_call("final", "ready")]).await;
+    let before = session.append_custom("before-yield", None).await.unwrap();
+    within(session.prompt("Plan only.")).await.unwrap();
+    let mut events = session.attach(None).await.events;
+    let before = EntryId(before.entry.id().unwrap().to_owned());
+    within(session.navigate(Some(before), Default::default()))
+        .await
+        .unwrap();
+    result_resolved(&mut events, "final", ResultResolution::Superseded).await;
+    assert_eq!(pending_call(&session).await, None);
+    assert_eq!(session.mode().unwrap().name, "plan");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn dismiss_does_not_know_reviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, session) =
+        reviewed_session(dir.path(), None, vec![yield_call("final", "ready")]).await;
+    within(session.prompt("Plan only.")).await.unwrap();
+    assert!(session.dismiss("final").is_err());
+    assert_eq!(pending_call(&session).await.as_deref(), Some("final"));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepting_a_pinned_mode_after_a_catalog_change_ends_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(dir.path(), vec![yield_call("final-plan", "ready")]).await;
     let mut opts = result_options(dir.path(), true, None);
     let factory: ToolFactory =
         Arc::new(|_: &Arc<SessionTools>| -> Arc<dyn Tool> { Arc::new(Probe("yield")) });
@@ -1302,197 +1452,69 @@ async fn accepting_without_a_continuation_ends_the_run() {
         .set_definitions(Definitions::default())
         .await
         .unwrap();
+    within(session.prompt("Plan only.")).await.unwrap();
+    let tools = declared(&host.api.requests()[0]);
+    assert!(tools.iter().any(|name| name == "call"));
+    assert!(!tools.iter().any(|name| name == "yield"));
+    assert_eq!(pending_call(&session).await.as_deref(), Some("final-plan"));
+    session
+        .accept_result("final-plan", AcceptResultOptions::default())
+        .await
+        .unwrap();
+    assert!(session.mode().is_none());
+    assert_eq!(pending_call(&session).await, None);
+    assert_eq!(host.api.requests().len(), 1);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn configured_result_continuation_runs_after_an_unreviewed_yield() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(
+        dir.path(),
+        vec![
+            yield_call("final-plan", "ready"),
+            ScriptedTurn::Reply(reply_text("continued")),
+        ],
+    )
+    .await;
+    let session = Arc::new(
+        host.axo
+            .create_session(result_options(
+                dir.path(),
+                false,
+                Some("CONTINUE_SENTINEL: implement the plan."),
+            ))
+            .await
+            .unwrap(),
+    );
+    session.set_mode(Some("plan")).await.unwrap();
     let mut events = session.attach(None).await.events;
-    let run = tokio::spawn({
-        let session = session.clone();
-        async move { session.prompt("Plan only.").await }
-    });
+    within(session.prompt("Plan then implement."))
+        .await
+        .unwrap();
     assert_eq!(
         next_mode_result(&mut events).await,
         (
             "final-plan".into(),
             "plan".into(),
             json!({"plan":"ready"}),
-            true
+            false
         )
     );
-    let tools = declared(&host.api.requests()[0]);
-    assert!(tools.iter().any(|name| name == "call"));
-    assert!(!tools.iter().any(|name| name == "yield"));
-    session
-        .accept_result("final-plan", AcceptResultOptions::default())
-        .unwrap();
-    result_resolved(&mut events, "final-plan", ResultResolution::Accepted).await;
-    within(run).await.unwrap().unwrap();
     assert!(session.mode().is_none());
-    assert!(session.attach(None).await.live.pending_results.is_empty());
-    assert_eq!(host.api.requests().len(), 1);
-    within(session.prompt("List the tools after review."))
-        .await
-        .unwrap();
+    let attached = session.attach(None).await;
+    assert!(attached.live.pending_result.is_none());
+    assert!(common::tool_text(&attached.missed, "final-plan").contains("CONTINUE_SENTINEL"));
     let requests = host.api.requests();
     assert_eq!(requests.len(), 2);
-    let tools = declared(&requests[1]);
-    assert!(tools.iter().any(|name| name == "yield"));
-    assert!(!tools.iter().any(|name| name == "call"));
-    session.shutdown().await;
-}
-
-/// `Session::dismiss` settles the review and aborts the run at once: the yield must still
-/// journal its typed dismissal rather than losing it to the cancellation.
-#[tokio::test]
-async fn dismissing_a_reviewed_result_records_its_outcome_and_aborts() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = common::host(
-        dir.path(),
-        vec![ScriptedTurn::Reply(reply_tool_calls(&[(
-            "final-plan",
-            "call",
-            json!({"tool":"yield", "args":{"plan":"ready"}}),
-        )]))],
-    )
-    .await;
-    let session = Arc::new(
-        host.axo
-            .create_session(result_options(dir.path(), true, None))
-            .await
-            .unwrap(),
-    );
-    session.set_mode(Some("plan")).await.unwrap();
-    let mut events = session.attach(None).await.events;
-    let run = tokio::spawn({
-        let session = session.clone();
-        async move { session.prompt("Plan only.").await }
-    });
-    assert_eq!(next_mode_result(&mut events).await.0, "final-plan");
-    session.dismiss("final-plan").unwrap();
-    result_resolved(&mut events, "final-plan", ResultResolution::Dismissed).await;
-    let _ = within(run).await.unwrap();
-    assert_eq!(session.mode().unwrap().name, "plan");
-    assert!(session.attach(None).await.live.pending_results.is_empty());
-    let result = only_result(&journal(&session), "final-plan");
-    assert_eq!(result["isError"], true);
-    assert_eq!(
-        result["details"],
-        json!({"mode":"plan","outcome":"dismissed","result":{"plan":"ready"}})
-    );
-    assert_eq!(host.api.requests().len(), 1);
-    session.shutdown().await;
-}
-
-#[tokio::test]
-async fn steer_settles_a_pending_review() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = common::host(
-        dir.path(),
-        vec![
-            ScriptedTurn::Reply(reply_tool_calls(&[(
-                "final-plan",
-                "call",
-                json!({"tool":"yield", "args":{"plan":"ready"}}),
-            )])),
-            ScriptedTurn::Reply(reply_text("done")),
-        ],
-    )
-    .await;
-    let session = Arc::new(
-        host.axo
-            .create_session(result_options(dir.path(), true, None))
-            .await
-            .unwrap(),
-    );
-    session.set_mode(Some("plan")).await.unwrap();
-    let mut events = session.attach(None).await.events;
-    let run = tokio::spawn({
-        let session = session.clone();
-        async move { session.prompt("Plan only.").await }
-    });
-    assert_eq!(next_mode_result(&mut events).await.0, "final-plan");
-    session.steer("do x instead").await.unwrap();
-    result_resolved(&mut events, "final-plan", ResultResolution::Steered).await;
-    assert_eq!(
-        within(run).await.unwrap().unwrap(),
-        axo_agent::RunOutcome::Done
-    );
-    assert_eq!(session.mode().unwrap().name, "plan");
-    let live = session.attach(None).await.live;
-    assert!(live.pending_results.is_empty());
-    assert!(!live.auto_paused);
-    let result = only_result(&journal(&session), "final-plan");
-    assert_eq!(result["isError"], false);
-    assert_eq!(result["details"]["outcome"], "steered");
     assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("sent a message instead")
+        requests[1]
+            .transcript
+            .iter()
+            .any(|message| { user_text(message).contains("Mode \"plan\" has ended") })
     );
-    assert_eq!(host.api.requests().len(), 2);
     session.shutdown().await;
-}
-
-#[tokio::test]
-async fn configured_result_continuation_runs_after_reviewed_and_unreviewed_yields() {
-    for review in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let host = common::host(
-            dir.path(),
-            vec![
-                ScriptedTurn::Reply(reply_tool_calls(&[(
-                    "final-plan",
-                    "call",
-                    json!({"tool":"yield", "args":{"plan":"ready"}}),
-                )])),
-                ScriptedTurn::Reply(reply_text("continued")),
-            ],
-        )
-        .await;
-        let session = Arc::new(
-            host.axo
-                .create_session(result_options(
-                    dir.path(),
-                    review,
-                    Some("CONTINUE_SENTINEL: implement the plan."),
-                ))
-                .await
-                .unwrap(),
-        );
-        session.set_mode(Some("plan")).await.unwrap();
-        let mut events = session.attach(None).await.events;
-        let run = tokio::spawn({
-            let session = session.clone();
-            async move { session.prompt("Plan then implement.").await }
-        });
-        assert_eq!(
-            next_mode_result(&mut events).await,
-            (
-                "final-plan".into(),
-                "plan".into(),
-                json!({"plan":"ready"}),
-                review
-            )
-        );
-        if review {
-            session
-                .accept_result("final-plan", AcceptResultOptions::default())
-                .unwrap();
-            result_resolved(&mut events, "final-plan", ResultResolution::Accepted).await;
-        }
-        within(run).await.unwrap().unwrap();
-        assert!(session.mode().is_none());
-        let attached = session.attach(None).await;
-        assert!(attached.live.pending_results.is_empty());
-        assert!(common::tool_text(&attached.missed, "final-plan").contains("CONTINUE_SENTINEL"));
-        let requests = host.api.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(
-            requests[1]
-                .transcript
-                .iter()
-                .any(|message| { user_text(message).contains("Mode \"plan\" has ended") })
-        );
-        session.shutdown().await;
-    }
 }
 
 #[tokio::test]
@@ -1500,11 +1522,14 @@ async fn unreviewed_yield_without_a_continuation_exits_immediately() {
     let dir = tempfile::tempdir().unwrap();
     let host = common::host(
         dir.path(),
-        vec![ScriptedTurn::Reply(reply_tool_calls(&[(
-            "final-plan",
-            "call",
-            json!({"tool":"yield", "args":{"plan":"ready"}}),
-        )]))],
+        vec![ScriptedTurn::Reply(reply_tool_calls(&[
+            (
+                "final-plan",
+                "call",
+                json!({"tool":"yield", "args":{"plan":"ready"}}),
+            ),
+            ("sibling", "probe", json!({})),
+        ]))],
     )
     .await;
     let mut opts = result_options(dir.path(), false, None);
@@ -1512,6 +1537,9 @@ async fn unreviewed_yield_without_a_continuation_exits_immediately() {
         .tools
         .deny
         .push("yield".into());
+    let factory: ToolFactory =
+        Arc::new(|_: &Arc<SessionTools>| -> Arc<dyn Tool> { Arc::new(Probe("probe")) });
+    opts.host.tools = vec![HostTool::direct(factory)];
     let session = host.axo.create_session(opts).await.unwrap();
     session.set_mode(Some("plan")).await.unwrap();
     let mut events = session.attach(None).await.events;
@@ -1527,8 +1555,9 @@ async fn unreviewed_yield_without_a_continuation_exits_immediately() {
     );
     assert!(session.mode().is_none());
     let attached = session.attach(None).await;
-    assert!(attached.live.pending_results.is_empty());
+    assert!(attached.live.pending_result.is_none());
     common::tool_text(&attached.missed, "final-plan");
+    assert_eq!(only_result(&journal(&session), "sibling")["isError"], true);
     assert_eq!(host.api.requests().len(), 1);
     session.shutdown().await;
 }
@@ -1559,7 +1588,7 @@ async fn invalid_yield_arguments_leave_the_mode_active() {
         .await
         .unwrap();
     assert_eq!(session.mode().unwrap().name, "plan");
-    assert!(session.attach(None).await.live.pending_results.is_empty());
+    assert!(session.attach(None).await.live.pending_result.is_none());
     let requests = host.api.requests();
     assert_eq!(requests.len(), 2);
     let result = requests[1]

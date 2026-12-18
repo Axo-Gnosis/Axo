@@ -71,7 +71,7 @@ pub enum SessionEvent {
     },
     /// The selected or effective setup changed.
     Setup(SetupSnapshot),
-    /// A mode result, optionally waiting for host review.
+    /// A mode result. With `awaiting_review` it stays pending until `ModeResultResolved`.
     ModeResult {
         call_id: String,
         mode: String,
@@ -161,16 +161,8 @@ impl SessionEvent {
 pub enum ResultResolution {
     /// `Session::accept_result`.
     Accepted,
-    /// `Session::revise_result`.
-    Revised,
-    /// `Session::dismiss`.
-    Dismissed,
-    /// A steer arrived while the review was pending.
-    Steered,
-    /// A mode change ended the mode before review.
+    /// A newer result, a mode change or navigation replaced it.
     Superseded,
-    /// The `yield` call was cancelled while waiting.
-    Withdrawn,
 }
 
 /// Estimated context size and effective compaction limits, in tokens.
@@ -221,8 +213,8 @@ pub struct LiveSnapshot {
     /// Unanswered `ask` calls by tool-call id. A question raised while attaching can
     /// also arrive as a `QuestionPending` event (duplicated, never missed).
     pub pending_questions: Vec<(String, Vec<AskBlock>)>,
-    /// Mode results currently waiting for host review.
-    pub pending_results: Vec<PendingResult>,
+    /// The mode result waiting for host review, if any.
+    pub pending_result: Option<PendingResult>,
     /// The background jobs, as [`Session::jobs`] returns them.
     pub jobs: Vec<JobInfo>,
     /// Recorded spend, including maintenance and failed assistant requests, without run/job rollups.
@@ -278,6 +270,8 @@ impl Session {
         let activity = self.hooks.activity.borrow();
         let sides = self.hooks.sides.borrow();
         self.hooks.journal.read(|view| {
+            // Before the setup lock below, which deriving the review also takes.
+            let pending_result = self.hooks.pending_result_in(view);
             let live = self.hooks.live();
             let setup = self.hooks.setup();
             let queued = queued_inputs(&view.entries, self.agent.queued_ids());
@@ -323,7 +317,7 @@ impl Session {
                     queued,
                     messages: view.projection.messages.clone(),
                     pending_questions: self.hooks.questions.pending(),
-                    pending_results: self.hooks.results.snapshot(),
+                    pending_result,
                     jobs,
                     usage: entries_usage(&view.entries),
                     tree_usage,

@@ -71,6 +71,8 @@ pub(crate) struct ToolResult {
     is_error: Option<bool>,
     #[serde(default)]
     terminate: Option<bool>,
+    #[serde(default)]
+    end_run: Option<bool>,
 }
 
 /// One declared tool bound to one session.
@@ -151,6 +153,7 @@ impl Tool for RemoteTool {
                 structured_content: None,
                 is_error: output.is_error.unwrap_or(false),
                 terminate: output.terminate.unwrap_or(false),
+                end_run: output.end_run.unwrap_or(false),
             })
         });
         access.finish(result).await
@@ -276,6 +279,8 @@ pub(crate) struct PolicyOverride {
     is_error: Option<bool>,
     #[serde(default)]
     terminate: Option<bool>,
+    #[serde(default)]
+    end_run: Option<bool>,
 }
 
 #[async_trait]
@@ -359,6 +364,7 @@ impl ToolPolicy for RemotePolicy {
                     structured_content: None,
                     is_error: result.is_error,
                     terminate: result.terminate,
+                    end_run: result.end_run,
                 };
                 &text_only
             }
@@ -400,6 +406,7 @@ impl ToolPolicy for RemotePolicy {
             details: reply.details,
             is_error: reply.is_error,
             terminate: reply.terminate,
+            end_run: reply.end_run,
         }))
     }
 

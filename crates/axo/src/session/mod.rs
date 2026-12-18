@@ -202,7 +202,8 @@ pub(crate) struct SessionHooks {
     /// Shared tool state, restored as the selected branch changes.
     tools: Arc<SessionTools>,
     questions: Arc<PendingQuestions>,
-    results: modes::PendingResults,
+    /// The pending review last announced by `ModeResult`.
+    announced_result: Mutex<Option<PendingResult>>,
     shutdown: AtomicBool,
     /// Owns the session file: every entry is appended through it, and every reader takes
     /// its snapshots.
@@ -417,6 +418,16 @@ impl SessionHooks {
         }
         if appended.iter().any(|seq| entry_has_file_change(&seq.entry)) {
             JobHost::tree_files_changed(self, &self.session_id);
+        }
+        if appended.iter().any(|seq| match &seq.entry {
+            Entry::ModeChange { .. } | Entry::Leaf { .. } | Entry::BranchSummary { .. } => true,
+            Entry::Message {
+                message: AgentMessage::Llm(Message::ToolResult(result)),
+                ..
+            } => result.tool_name == crate::tools::output::YIELD,
+            _ => false,
+        }) {
+            self.sync_pending_result();
         }
     }
 
@@ -999,19 +1010,11 @@ impl Session {
         self.hooks.questions.answer(call_id, answers)
     }
 
-    /// Dismisses a pending question or mode result. A dismissed question returns a result
-    /// telling the model to continue without answers. A dismissed mode result cancels the run.
+    /// Dismisses a pending question; its call returns a result telling the model to continue
+    /// without answers.
     #[ext]
     pub fn dismiss(&self, call_id: &str) -> Result<(), Error> {
-        let Err(error) = self.hooks.questions.dismiss(call_id) else {
-            return Ok(());
-        };
-        self.hooks
-            .results
-            .settle(call_id, modes::ResultOutcome::Dismissed)
-            .map_err(|_| error)?;
-        self.abort();
-        Ok(())
+        self.hooks.questions.dismiss(call_id)
     }
 }
 

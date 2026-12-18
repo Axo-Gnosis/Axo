@@ -35,7 +35,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | abort |  | Stops the active run (CancelReason::User). Stopping an active run holds queued input and job results until the user's next input or resume_wakes; input sent after the Stop starts the next run once this one settles. An idle Stop changes nothing. |
 | setAgent | name? | Switches the root persona, applying its model selector when present: from the next request, immediately when no run is active. Changing the system prompt and tools is cache-heavy on models without mid-conversation system-message and tool changes. |
 | answer | callId, answers | Settles the pending question of tool call call_id. A submission that does not fit the document returns Error::InvalidInput and leaves the question pending. |
-| dismiss | callId | Dismisses a pending question or mode result. A dismissed question returns a result telling the model to continue without answers. A dismissed mode result cancels the run. |
+| dismiss | callId | Dismisses a pending question; its call returns a result telling the model to continue without answers. |
 | model |  | The selected model. |
 | thinking |  | The thinking level applied to the selected model. |
 | serviceTier |  | The chosen service tier; it applies only on models that support it. |
@@ -71,8 +71,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | setMode | name? | Selects a root-session mode; its instructions, limits and model apply from the next request, immediately when no run is active. |
 | mode |  | The selected mode, including a selection waiting for the next request boundary. |
 | setup |  | The selected setup and the one requests run with. |
-| acceptResult | callId, options | Accepts a review, optionally replacing its value and continuation. Invalid replacements leave the review pending. |
-| reviseResult | callId, feedback | Keeps the mode active and asks the model to revise its result. |
+| acceptResult | callId, options | Accepts the pending review: the mode ends and the accepted value is recorded on its mode_change. options.message, else the mode's result.then, is then submitted as a follow-up, which starts a run; a blank message submits nothing. Error::Busy while a run or maintenance is active; an invalid replacement leaves the review pending. An error after the mode change was written (a failed setup latch or follow-up) leaves the result accepted: check [LiveSnapshot::pending_result](super::LiveSnapshot::pending_result) to tell the two apart. |
 | renderSkill | name, args | Renders a discovered skill with command arguments, including skills hidden from the model. |
 | inspectPrompt |  | Inspects local builder and recorded prompt state without rebuilding or I/O. |
 | contextFiles |  | Inspects loaded startup files and recorded nested blocks, never rereading disk. This is not the set of files guaranteed to appear in a provider request. |

@@ -1,22 +1,21 @@
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
-use axo_agent::{Replay, Tool, ToolContext, ToolError, ToolOutput};
-use axo_ai::{ToolCall, UserBlock};
+use axo_agent::{AgentMessage, ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
+use axo_ai::{Message, ToolCall, UserBlock};
 use axo_macros::expose;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
 use tracing::warn;
 
+use super::delivery::Claim;
 use super::{
     ResultResolution, Selection, Session, SessionEvent, SessionHooks, SetupSnapshot, detached,
     journal,
 };
 use crate::context::modes::ModeSpec;
 use crate::error::Error;
-use crate::store::{ChangeCause, Entry, ModeRestore};
+use crate::store::{ChangeCause, Entry, ModeRestore, present};
 use crate::tools::output::{YIELD, tool_schema, wrapped, yielded_value};
-use crate::tools::pending::Pending;
 
 pub(crate) const MODE_NOTICE: &str = "mode_notice";
 
@@ -34,13 +33,21 @@ impl SessionHooks {
         }
     }
 
-    fn catalog_mode(&self, name: Option<&String>) -> Option<Arc<ModeSpec>> {
+    fn catalog_mode(&self, name: &str) -> Option<Arc<ModeSpec>> {
         self.definitions
             .get()
             .modes
             .iter()
-            .find(|spec| Some(&spec.name) == name)
+            .find(|spec| spec.name == name)
             .cloned()
+    }
+
+    /// The mode called `name`: the selected one, which may be pinned past a catalog change,
+    /// else the catalog's.
+    fn mode_named(&self, name: &str) -> Option<Arc<ModeSpec>> {
+        self.selected_mode()
+            .filter(|spec| spec.name == name)
+            .or_else(|| self.catalog_mode(name))
     }
 
     /// Follows the current position's mode after navigation. Crossing into or out of a mode
@@ -54,7 +61,7 @@ impl SessionHooks {
             left.as_ref()
                 .filter(|spec| Some(&spec.name) == name)
                 .cloned()
-                .or_else(|| self.catalog_mode(name))
+                .or_else(|| name.and_then(|name| self.catalog_mode(name)))
         };
         let crossed =
             target.as_ref().map(|spec| &spec.name) != left.as_ref().map(|spec| &spec.name);
@@ -89,6 +96,7 @@ impl SessionHooks {
                     mode: Some(spec.name.clone()),
                     restore,
                     cause: Some(ChangeCause::Navigation),
+                    result: None,
                 }])
                 .await?;
             }
@@ -103,7 +111,7 @@ impl SessionHooks {
         cause: Option<ChangeCause>,
     ) -> Result<(), Error> {
         let _order = self.selection_order.lock().await;
-        self.select_mode_locked(spec, cause).await
+        self.select_mode_locked(spec, cause, None).await
     }
 
     async fn leave_mode(
@@ -120,16 +128,18 @@ impl SessionHooks {
                 "yield is unavailable: its mode is no longer active".into(),
             ));
         }
-        self.select_mode_locked(None, cause)
+        self.select_mode_locked(None, cause, None)
             .await
             .map_err(|error| ToolError(error.to_string()))
     }
 
-    // Caller holds selection_order through the journal write and the selection.
+    // Caller holds selection_order through the journal write and the selection. `result` is
+    // the accepted value recorded on the `mode_change`.
     async fn select_mode_locked(
         &self,
         spec: Option<Arc<ModeSpec>>,
         cause: Option<ChangeCause>,
+        result: Option<Value>,
     ) -> Result<(), Error> {
         let name = spec.as_ref().map(|spec| spec.name.clone());
         let (restore, left) = {
@@ -158,14 +168,124 @@ impl SessionHooks {
             mode: name,
             restore,
             cause,
+            result,
         });
         self.append(entries).await?;
         let changed = self.select(|setup| {
             setup.selection = target;
             setup.mode = spec;
         });
-        self.results.supersede();
         self.latch_or_publish(changed).await
+    }
+
+    /// The reviewed result waiting at `view`'s position: the latest `yield` submitted since
+    /// the current mode was entered, unless that result was already accepted on any branch.
+    /// A change to another mode, or none, ends it.
+    pub(super) fn pending_result_in(&self, view: &journal::View) -> Option<PendingResult> {
+        let name = view.projection.mode.as_ref()?;
+        let spec = self.mode_named(name)?;
+        let review = spec.result.as_ref().filter(|result| result.review)?;
+        for &at in view.projection.path().iter().rev() {
+            match &view.entries[at].entry {
+                // A `mode_change` naming the same mode is navigation re-recording it.
+                Entry::ModeChange { mode, .. } if mode.as_ref() != Some(name) => return None,
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::ToolResult(result)),
+                    ..
+                } if result.tool_name == YIELD => {
+                    // A refused call submitted nothing, so it leaves an earlier review standing.
+                    if result.is_error {
+                        continue;
+                    }
+                    let details = result.details.as_ref()?;
+                    if details.get("outcome").and_then(Value::as_str) != Some("submitted")
+                        || details.get("mode").and_then(Value::as_str) != Some(name.as_str())
+                    {
+                        return None;
+                    }
+                    // Settled once accepted, even from a position before the acceptance.
+                    let accepted = view.entries.iter().any(|seq| {
+                        matches!(
+                            &seq.entry,
+                            Entry::ModeChange {
+                                result: Some(_),
+                                cause: Some(ChangeCause::Tool { call_id }),
+                                ..
+                            } if *call_id == result.tool_call_id
+                        )
+                    });
+                    if accepted {
+                        return None;
+                    }
+                    return Some(PendingResult {
+                        call_id: result.tool_call_id.clone(),
+                        mode: name.clone(),
+                        result: details.get("result").cloned().unwrap_or(Value::Null),
+                        schema: review.schema.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The call id and value of the accepted result that ended the mode at `view`'s position.
+    fn accepted_result_in(view: &journal::View) -> Option<(&str, &Value)> {
+        view.projection
+            .path()
+            .iter()
+            .rev()
+            .find_map(|&at| match &view.entries[at].entry {
+                Entry::ModeChange { result, cause, .. } => Some((result, cause)),
+                _ => None,
+            })
+            .and_then(|(result, cause)| match (result, cause) {
+                (Some(value), Some(ChangeCause::Tool { call_id })) => {
+                    Some((call_id.as_str(), value))
+                }
+                _ => None,
+            })
+    }
+
+    /// Announces a change of the pending review since the last announcement.
+    pub(super) fn sync_pending_result(&self) {
+        // Locked before reading so a later caller always announces a view at least as new.
+        let mut announced = self
+            .announced_result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let view = self.journal.view();
+        let current = self.pending_result_in(&view);
+        if *announced == current {
+            return;
+        }
+        if let Some(old) = announced.take()
+            && current
+                .as_ref()
+                .is_none_or(|new| new.call_id != old.call_id)
+        {
+            let outcome = if Self::accepted_result_in(&view)
+                .is_some_and(|(call_id, _)| call_id == old.call_id)
+            {
+                ResultResolution::Accepted
+            } else {
+                ResultResolution::Superseded
+            };
+            let _ = self.events.send(Arc::new(SessionEvent::ModeResultResolved {
+                call_id: old.call_id,
+                outcome,
+            }));
+        }
+        if let Some(new) = &current {
+            let _ = self.events.send(Arc::new(SessionEvent::ModeResult {
+                call_id: new.call_id.clone(),
+                mode: new.mode.clone(),
+                result: new.result.clone(),
+                awaiting_review: true,
+            }));
+        }
+        *announced = current;
     }
 
     /// The selection a mode change starts from: the one recorded on entering the left mode,
@@ -287,10 +407,15 @@ impl SessionHooks {
             });
             text
         } else {
-            format!(
-                "Mode \"{}\" has ended; its instructions and tool limits no longer apply.",
-                announced.as_deref().unwrap_or_default()
-            )
+            let announced = announced.as_deref().unwrap_or_default();
+            match Self::accepted_result_in(&self.journal.view()) {
+                Some((_, value)) => format!(
+                    "Mode \"{announced}\" has ended: the user accepted its result. The accepted value is:\n{value}\nIts instructions and tool limits no longer apply."
+                ),
+                None => format!(
+                    "Mode \"{announced}\" has ended; its instructions and tool limits no longer apply."
+                ),
+            }
         };
         Some(Entry::CustomMessage {
             base: journal::base(),
@@ -312,12 +437,7 @@ impl Session {
         let spec = name
             .map(|name| {
                 self.hooks
-                    .definitions
-                    .get()
-                    .modes
-                    .iter()
-                    .find(|spec| spec.name == name)
-                    .cloned()
+                    .catalog_mode(name)
                     .ok_or_else(|| Error::ModeNotFound(name.to_owned()))
             })
             .transpose()?;
@@ -337,53 +457,72 @@ impl Session {
         self.hooks.setup_snapshot()
     }
 
-    /// Accepts a review, optionally replacing its value and continuation.
-    /// Invalid replacements leave the review pending.
+    /// Accepts the pending review: the mode ends and the accepted value is recorded on its
+    /// `mode_change`. `options.message`, else the mode's `result.then`, is then submitted as
+    /// a follow-up, which starts a run; a blank message submits nothing. `Error::Busy` while
+    /// a run or maintenance is active; an invalid replacement leaves the review pending. An
+    /// error after the mode change was written (a failed setup latch or follow-up) leaves the
+    /// result accepted: check [`LiveSnapshot::pending_result`](super::LiveSnapshot::pending_result) to tell the two apart.
     #[ext]
-    pub fn accept_result(&self, call_id: &str, options: AcceptResultOptions) -> Result<(), Error> {
-        if let Some(value) = &options.replacement {
-            let pending = self
-                .hooks
-                .results
-                .snapshot()
-                .into_iter()
-                .find(|pending| pending.call_id == call_id)
-                .ok_or_else(|| Error::NoPendingResult(call_id.to_owned()))?;
-            let validator = jsonschema::validator_for(&pending.schema)
-                .map_err(|error| Error::InvalidInput(error.to_string()))?;
-            validator
-                .validate(value)
-                .map_err(|error| Error::InvalidInput(format!("Invalid mode result: {error}")))?;
+    pub async fn accept_result(
+        &self,
+        call_id: &str,
+        options: AcceptResultOptions,
+    ) -> Result<(), Error> {
+        self.reject_child()?;
+        let hooks = self.hooks.clone();
+        let call_id = call_id.to_owned();
+        let AcceptResultOptions {
+            replacement,
+            message,
+        } = options;
+        let then = detached(async move {
+            // Owns the session like a run, so no prompt starts while the mode ends.
+            hooks.claim_idle_live()?;
+            let _claim = Claim(&hooks);
+            let _order = hooks.selection_order.lock().await;
+            let pending = hooks
+                .pending_result_in(&hooks.journal.view())
+                .filter(|pending| pending.call_id == call_id)
+                .ok_or_else(|| Error::NoPendingResult(call_id.clone()))?;
+            if let Some(value) = &replacement {
+                let validator = jsonschema::validator_for(&pending.schema)
+                    .map_err(|error| Error::InvalidInput(error.to_string()))?;
+                validator.validate(value).map_err(|error| {
+                    Error::InvalidInput(format!("Invalid mode result: {error}"))
+                })?;
+            }
+            let accepted = replacement.unwrap_or(pending.result);
+            let then = hooks
+                .mode_named(&pending.mode)
+                .and_then(|spec| spec.result.as_ref().and_then(|result| result.then.clone()));
+            hooks
+                .select_mode_locked(None, Some(ChangeCause::Tool { call_id }), Some(accepted))
+                .await?;
+            Ok::<_, Error>(then)
+        })
+        .await?;
+        let next = match message {
+            Some(text) if text.trim().is_empty() => None,
+            Some(text) => Some(text),
+            None => then,
+        };
+        if let Some(next) = next {
+            self.follow_up(next).await?;
         }
-        self.hooks
-            .results
-            .settle(call_id, ResultOutcome::Accepted(options))
-    }
-
-    /// Keeps the mode active and asks the model to revise its result.
-    #[ext]
-    pub fn revise_result(&self, call_id: &str, feedback: String) -> Result<(), Error> {
-        if feedback.trim().is_empty() {
-            return Err(Error::InvalidInput("feedback must not be blank".into()));
-        }
-        self.hooks
-            .results
-            .settle(call_id, ResultOutcome::Revise(feedback))
+        Ok(())
     }
 }
 
-/// Host review edits; `None` preserves the model's original value or mode continuation.
+/// Host review edits. `replacement: None` keeps the model's value; `message: None` falls back
+/// to the mode's `result.then`, and a blank message starts no run.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AcceptResultOptions {
-    #[serde(default, deserialize_with = "present_replacement")]
+    #[serde(default, deserialize_with = "present")]
     #[specta(type = Option<Value>)]
     pub replacement: Option<Value>,
     pub message: Option<String>,
-}
-
-fn present_replacement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    <Value as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 /// A mode result waiting for the host's review.
@@ -395,92 +534,6 @@ pub struct PendingResult {
     pub result: Value,
     /// The original mode's result schema, used to validate host replacements.
     pub schema: Value,
-}
-
-pub(super) enum ResultOutcome {
-    Accepted(AcceptResultOptions),
-    Revise(String),
-    Dismissed,
-    Superseded,
-    Steered,
-}
-
-pub(super) struct PendingResults {
-    events: broadcast::Sender<Arc<SessionEvent>>,
-    pending: Pending<PendingResult, ResultOutcome>,
-}
-
-impl PendingResults {
-    pub(super) fn new(events: broadcast::Sender<Arc<SessionEvent>>) -> Self {
-        Self {
-            events,
-            pending: Pending::default(),
-        }
-    }
-
-    fn register(&self, result: PendingResult) -> oneshot::Receiver<ResultOutcome> {
-        let rx = self.pending.register(&result.call_id, result.clone());
-        let _ = self.events.send(Arc::new(SessionEvent::ModeResult {
-            call_id: result.call_id,
-            mode: result.mode,
-            result: result.result,
-            awaiting_review: true,
-        }));
-        rx
-    }
-
-    pub(super) fn snapshot(&self) -> Vec<PendingResult> {
-        self.pending
-            .snapshot()
-            .into_iter()
-            .map(|(_, result)| result)
-            .collect()
-    }
-
-    pub(super) fn settle(&self, call_id: &str, outcome: ResultOutcome) -> Result<(), Error> {
-        let resolution = match outcome {
-            ResultOutcome::Accepted(_) => ResultResolution::Accepted,
-            ResultOutcome::Revise(_) => ResultResolution::Revised,
-            ResultOutcome::Dismissed => ResultResolution::Dismissed,
-            ResultOutcome::Superseded => ResultResolution::Superseded,
-            ResultOutcome::Steered => ResultResolution::Steered,
-        };
-        if !self.pending.settle(call_id, outcome) {
-            return Err(Error::NoPendingResult(call_id.to_owned()));
-        }
-        self.resolved(call_id, resolution);
-        Ok(())
-    }
-
-    fn resolved(&self, call_id: &str, outcome: ResultResolution) {
-        let _ = self.events.send(Arc::new(SessionEvent::ModeResultResolved {
-            call_id: call_id.to_owned(),
-            outcome,
-        }));
-    }
-
-    fn withdraw(&self, call_id: &str) {
-        if self.pending.withdraw(call_id) {
-            self.resolved(call_id, ResultResolution::Withdrawn);
-        }
-    }
-
-    fn supersede(&self) {
-        for id in self.pending.ids() {
-            let _ = self.settle(&id, ResultOutcome::Superseded);
-        }
-    }
-}
-
-struct WithdrawResult<'a> {
-    registry: &'a PendingResults,
-    call_id: &'a str,
-}
-
-impl Drop for WithdrawResult<'_> {
-    fn drop(&mut self) {
-        self.registry.withdraw(self.call_id);
-    }
 }
 
 pub(super) struct ModeYield {
@@ -511,10 +564,20 @@ impl Tool for ModeYield {
     }
 
     fn description(&self) -> &str {
-        if wrapped(&self.mode.result.as_ref().expect("mode result").schema) {
-            "End the current mode by returning its result. The arguments must match the result schema; if they are rejected, fix the listed errors and call yield again. Put the result in \"result\"."
-        } else {
-            "End the current mode by returning its result. The arguments must match the result schema; if they are rejected, fix the listed errors and call yield again."
+        let spec = self.mode.result.as_ref().expect("mode result");
+        match (spec.review, wrapped(&spec.schema)) {
+            (true, true) => {
+                "Submit this mode's result for the user's review and end your turn. Call it last. The arguments must match the result schema; if they are rejected, fix the listed errors and call yield again. Put the result in \"result\"."
+            }
+            (true, false) => {
+                "Submit this mode's result for the user's review and end your turn. Call it last. The arguments must match the result schema; if they are rejected, fix the listed errors and call yield again."
+            }
+            (false, true) => {
+                "End the current mode by returning its result. The arguments must match the result schema; if they are rejected, fix the listed errors and call yield again. Put the result in \"result\"."
+            }
+            (false, false) => {
+                "End the current mode by returning its result. The arguments must match the result schema; if they are rejected, fix the listed errors and call yield again."
+            }
         }
     }
 
@@ -534,13 +597,16 @@ impl Tool for ModeYield {
         false
     }
 
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
+    }
+
     async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
         let hooks = self
             .hooks
             .upgrade()
             .ok_or_else(|| ToolError("Session closed".into()))?;
-        // Serialize the active-mode check and review registration with selection changes,
-        // so a replacement mode cannot supersede reviews before this one is registered.
+        // Serialize the active-mode check with selection changes.
         let order = hooks.selection_order.lock().await;
         let active = {
             let state = hooks.setup();
@@ -562,117 +628,42 @@ impl Tool for ModeYield {
         }
         let spec = self.mode.result.as_ref().expect("mode result");
         let result = yielded_value(&spec.schema, &cx.call.arguments);
-        let details = |outcome: &str| {
-            Some(json!({ "mode": self.mode.name, "outcome": outcome, "result": result }))
-        };
-        let failed = |outcome: &str, text: &str| ToolOutput {
-            content: vec![UserBlock::Text { text: text.into() }],
-            details: details(outcome),
-            is_error: true,
-            ..ToolOutput::default()
-        };
-        let steered = || {
-            ToolOutput {
-            content: vec![UserBlock::Text {
-                text: "The result was not reviewed: the user sent a message instead; it follows this result. The mode is still active; call yield again when the result is ready.".into(),
-            }],
-            details: details("steered"),
-            ..ToolOutput::default()
-        }
-        };
-        let mut accepted = result.clone();
-        let message = if spec.review {
-            if cx.steer.is_pending() {
-                drop(order);
-                return Ok(steered());
-            }
-            // The receiver must drop before this guard, including on cancellation.
-            let _withdraw = WithdrawResult {
-                registry: &hooks.results,
-                call_id: &cx.call.id,
-            };
-            let mut rx = hooks.results.register(PendingResult {
-                call_id: cx.call.id.clone(),
-                mode: self.mode.name.clone(),
-                result: result.clone(),
-                schema: spec.schema.clone(),
+        if spec.review {
+            drop(order);
+            // `ModeResult` is announced once the loop journals this result.
+            return Ok(ToolOutput {
+                content: vec![UserBlock::Text {
+                    text: "Result submitted for review. Your turn ends here. The mode stays active: the user will accept the result or reply with changes.".into(),
+                }],
+                details: Some(json!({ "mode": self.mode.name, "outcome": "submitted", "result": result })),
+                end_run: true,
+                ..ToolOutput::default()
             });
-            drop(order);
-            // A decision wins over cancellation: `Session::dismiss` settles the review and
-            // then cancels the run, so both are ready together; the decided outcome is still
-            // returned, and the loop's cooperative join journals it with its details.
-            let mut steer = cx.steer.clone();
-            let outcome = tokio::select! {
-                biased;
-                outcome = &mut rx => outcome,
-                _ = cx.cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
-                _ = steer.pending() => match hooks.results.settle(&cx.call.id, ResultOutcome::Steered) {
-                    Ok(()) => Ok(ResultOutcome::Steered),
-                    Err(_) => rx.await,
-                },
-            };
-            match outcome {
-                Ok(ResultOutcome::Accepted(options)) => {
-                    if let Some(replacement) = options.replacement {
-                        accepted = replacement;
-                    }
-                    options.message
-                }
-                Ok(ResultOutcome::Revise(feedback)) => {
-                    return Ok(ToolOutput {
-                        content: vec![UserBlock::Text {
-                            text: format!(
-                                "The result was not accepted. Revise it and call yield again.\n\n{feedback}"
-                            ),
-                        }],
-                        details: details("revised"),
-                        ..ToolOutput::default()
-                    });
-                }
-                Ok(ResultOutcome::Steered) => return Ok(steered()),
-                Ok(ResultOutcome::Dismissed) => {
-                    return Ok(failed("dismissed", "The result was dismissed by the user"));
-                }
-                Ok(ResultOutcome::Superseded) | Err(_) => {
-                    return Ok(failed(
-                        "superseded",
-                        "The mode ended before this result was reviewed.",
-                    ));
-                }
-            }
-        } else {
-            let _ = hooks.events.send(Arc::new(SessionEvent::ModeResult {
-                call_id: cx.call.id.clone(),
-                mode: self.mode.name.clone(),
-                result: result.clone(),
-                awaiting_review: false,
-            }));
-            drop(order);
-            None
-        };
+        }
+        let _ = hooks.events.send(Arc::new(SessionEvent::ModeResult {
+            call_id: cx.call.id.clone(),
+            mode: self.mode.name.clone(),
+            result: result.clone(),
+            awaiting_review: false,
+        }));
+        drop(order);
         let mode = self.mode.clone();
         let cause = Some(ChangeCause::Tool {
             call_id: cx.call.id.clone(),
         });
         detached(async move { hooks.leave_mode(&mode, cause).await }).await?;
-        let next = message.or_else(|| spec.then.clone());
+        let next = spec.then.clone();
         let mut text = format!("Result accepted. Mode \"{}\" has ended.", self.mode.name);
-        if accepted != result {
-            text.push_str(&format!(
-                "\nThe host edited your result. The accepted value is:\n{accepted}"
-            ));
-        }
         if let Some(next) = &next {
             text.push_str("\n\n");
             text.push_str(next);
         }
         Ok(ToolOutput {
             content: vec![UserBlock::Text { text }],
-            details: Some(json!({
-                "mode": self.mode.name, "outcome": "accepted",
-                "result": accepted, "originalResult": result, "acceptedResult": accepted
-            })),
-            terminate: next.is_none(),
+            details: Some(
+                json!({ "mode": self.mode.name, "outcome": "accepted", "result": result }),
+            ),
+            end_run: next.is_none(),
             ..ToolOutput::default()
         })
     }

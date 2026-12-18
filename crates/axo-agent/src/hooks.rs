@@ -113,6 +113,7 @@ pub struct AfterToolCallResult {
     pub details: Option<Value>,
     pub is_error: Option<bool>,
     pub terminate: Option<bool>,
+    pub end_run: Option<bool>,
 }
 
 /// The prompt-cache policy of one request.

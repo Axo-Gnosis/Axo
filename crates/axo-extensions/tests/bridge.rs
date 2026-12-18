@@ -553,9 +553,10 @@ mod fake {
     /// - `ctl/<ext>/tool`: `ok` (parented partial update, then echo) | `state` (unparented
     ///   appendCustom and custom, then report the stored value) | `reenter` (runs `/hello`,
     ///   returns `refused` once the host refuses it) | `resolve` (resolve a path only when
-    ///   the request has the tool call as parent) | `hang` | `exit` | `fail`.
+    ///   the request has the tool call as parent) | `end` (ends the run) | `hang` | `exit` |
+    ///   `fail`.
     /// - `ctl/<ext>/policyBefore` and `ctl/<ext>/spawn`: `ok` | `block` (reason "no";
-    ///   `spawn` also records its args in `blocked-spawn`). `policyAfter`: `record` logs `after`.
+    ///   `spawn` also records its args in `blocked-spawn`). `policyAfter`: `record` logs `after`; `end` ends the run.
     /// - `ctl/<ext>/command`: `ok` (posts a quiet `lab` message) | `subscribe` (records the
     ///   id in `subs`) | `unsubscribe` | `reenter` (runs itself, expects a refusal) | `prompt`
     ///   (prompts `go`) | `compact` (expects `busy`). `entry` records journal entry types in
@@ -928,6 +929,9 @@ mod fake {
                         other => Err(fail(format!("expected unsupported without a parent, got {other:?}"))),
                     }
                 }
+                "tool" if script == "end" => {
+                    Ok(json!({"content": [{"type": "text", "text": "ended"}], "endRun": true}))
+                }
                 "tool" if script == "reenter" => {
                     let command = json!({"type": "registered", "name": "hello", "args": ""});
                     match self.invoke(ext, &args["session"], "runCommand", json!([command])).await {
@@ -963,6 +967,7 @@ mod fake {
                     Ok(json!({"content": [{"type": "text", "text": text}]}))
                 }
                 "policyBefore" if script == "block" => Ok(json!({"block": true, "reason": "no"})),
+                "policyAfter" if script == "end" => Ok(json!({"endRun": true})),
                 "policyAfter" if script == "record" => {
                     append(&self.control.join(ext).join("after"), &args.to_string());
                     Ok(Value::Null)

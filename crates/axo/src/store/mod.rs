@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use axo_agent::AgentMessage;
 use axo_ai::{Message, Usage};
 
+pub(crate) use entry::present;
 pub use entry::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,
     Header, ModeRestore, NameSource, ReplySetup, RosterEntry, RunOutcome, SeqEntry, SessionInfo,

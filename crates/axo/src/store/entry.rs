@@ -307,7 +307,7 @@ pub enum ChangeCause {
     Registry,
     /// Re-recorded on the branch navigation moved to.
     Navigation,
-    /// A model tool call (`enter_mode`, an accepted `yield`). Only on `ModeChange`.
+    /// A model tool call: `enter_mode`, or the `yield` whose result ended the mode. Only on `ModeChange`.
     Tool { call_id: String },
 }
 
@@ -394,6 +394,15 @@ pub enum Entry {
         restore: Option<ModeRestore>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<ChangeCause>,
+        /// The reviewed result whose acceptance ended the mode; an accepted `null` is
+        /// `Some(Value::Null)`.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[specta(type = Option<Value>)]
+        result: Option<Value>,
     },
     /// Usage outside the transcript (e.g. `cache_warm`); never in context.
     Usage {
@@ -919,6 +928,12 @@ pub struct SessionInfo {
 enum CustomMessageContent {
     Text(String),
     Blocks(Vec<UserBlock>),
+}
+
+/// Reads a present field, `null` included, as `Some`; pair with `#[serde(default)]` so only
+/// a missing field is `None`.
+pub(crate) fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 /// pi stores `custom_message` content as a string or a block array.

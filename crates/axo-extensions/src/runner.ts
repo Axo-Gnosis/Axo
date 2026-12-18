@@ -29,10 +29,10 @@
 //   send {provider,model,request,context} -> null once the body is sent (context: SDK RequestContext)
 //   providerStream {provider,model,messages,options,auth} -> null once the reply is sent
 //   listModels {provider,auth} -> Model[]
-//   tool {tool,session,invocation,call:{id,name,arguments}} -> {content,details?,isError?,terminate?}
+//   tool {tool,session,invocation,call:{id,name,arguments}} -> {content,details?,isError?,terminate?,endRun?}
 //   policyBefore {scope,cx:{assistantMessage,toolCall}} -> null | {block:true,reason?,terminate?}
 //   policyAfter {scope,cx:{assistantMessage,toolCall,result}}
-//     -> null | {content?,details?,isError?,terminate?}
+//     -> null | {content?,details?,isError?,terminate?,endRun?}
 //   spawn {spawn} -> null | {block} | {replace}
 //   schemeResolve {scheme,path,session:{id,dir,cwd}} -> "virtual" | {file,writable}
 //   schemeRead {scheme,path,session} -> string; schemeWrite {scheme,path,session,content} -> string
@@ -471,6 +471,7 @@ const handlers: Record<string, Handler> = {
       details: "any?",
       isError: "boolean?",
       terminate: "boolean?",
+      endRun: "boolean?",
     });
   },
   async spawn(_id, call, args) {
@@ -711,6 +712,7 @@ async function tool(id: string, call: Call, handler: ToolHandler, args: ToolRunA
     details: "any?",
     isError: "boolean?",
     terminate: "boolean?",
+    endRun: "boolean?",
   });
   return (result ?? invalidReply()) as unknown as ToolResultInput;
 }

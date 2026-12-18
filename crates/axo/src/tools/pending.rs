@@ -73,13 +73,4 @@ impl<P, O> Pending<P, O> {
             .map(|(id, (payload, _))| (id.clone(), payload.clone()))
             .collect()
     }
-
-    pub(crate) fn ids(&self) -> Vec<String> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
-    }
 }

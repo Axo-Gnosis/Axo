@@ -207,6 +207,11 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Hint to stop after this batch; only honored when every result in the batch sets it.
     pub terminate: bool,
+    /// Ends the run after this call: later calls of the same assistant message that have not
+    /// started are not run, and the run stops whatever the other results ask. Calls already
+    /// running beside it in the same parallel batch finish, so a tool that ends the run
+    /// should be [`ExecutionMode::Sequential`].
+    pub end_run: bool,
 }
 
 /// A partial result streamed while a tool runs.

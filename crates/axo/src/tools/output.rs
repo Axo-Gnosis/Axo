@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use axo_agent::{Replay, Tool, ToolContext, ToolError, ToolOutput};
+use axo_agent::{ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::{ToolCall, UserBlock};
 use serde_json::{Map, Value, json};
 
@@ -134,13 +134,17 @@ impl Tool for YieldTool {
         false
     }
 
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
+    }
+
     async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
         self.state.set_yielded();
         Ok(ToolOutput {
             content: vec![UserBlock::Text {
                 text: "Result accepted.".into(),
             }],
-            terminate: true,
+            end_run: true,
             ..ToolOutput::default()
         })
     }

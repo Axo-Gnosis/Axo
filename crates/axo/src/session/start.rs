@@ -482,7 +482,7 @@ impl Session {
                 canonical_path,
                 tools: session_tools.clone(),
                 questions,
-                results: modes::PendingResults::new(events.clone()),
+                announced_result: Mutex::new(None),
                 shutdown: AtomicBool::new(false),
                 journal,
                 live: Mutex::new(LiveRun::default()),
@@ -557,6 +557,8 @@ impl Session {
         ));
         hooks.rebase_promoted();
         hooks.install_tools();
+        // The baseline later announcements compare against.
+        hooks.sync_pending_result();
         if hooks.child.is_some() {
             tokio::spawn(children::park_when_idle(
                 Arc::downgrade(&hooks),

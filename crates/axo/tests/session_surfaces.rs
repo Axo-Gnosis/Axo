@@ -184,25 +184,18 @@ async fn chained_follow_up_has_no_intermediate_idle_event() {
         dir.path(),
         vec![
             ScriptedTurn::Reply(axo_ai::testing::reply_tool_calls(&[(
-                "result",
-                "call",
-                json!({"tool":"yield","args":{"plan":"ready"}}),
+                "question",
+                "ask",
+                json!({"blocks":[{"type":"text","id":"why","question":"Why?"}]}),
             )])),
+            ScriptedTurn::Reply(reply_text("answered")),
             ScriptedTurn::Reply(reply_text("follow-up complete")),
         ],
     )
     .await;
     let mut opts = options(dir.path());
-    opts.host.definitions.modes.push(ModeSpec {
-        name: "plan".into(), body: "Produce a plan.".into(),
-        result: Some(axo::ModeResult {
-            schema: json!({"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}),
-            review: true, then: None,
-        }),
-        ..Default::default()
-    });
+    opts.ask_enabled = true;
     let session = Arc::new(host.axo.create_session(opts).await.unwrap());
-    session.set_mode(Some("plan")).await.unwrap();
     let mut events = session.attach(None).await.events;
     let run = tokio::spawn({
         let session = session.clone();
@@ -213,7 +206,7 @@ async fn chained_follow_up_has_no_intermediate_idle_event() {
         loop {
             match &*events.recv().await.unwrap() {
                 SessionEvent::Activity(state) => states.push(state.running),
-                SessionEvent::ModeResult { .. } => break,
+                SessionEvent::QuestionPending { .. } => break,
                 _ => {}
             }
         }
@@ -222,9 +215,7 @@ async fn chained_follow_up_has_no_intermediate_idle_event() {
     within(session.follow_up("continue afterwards"))
         .await
         .unwrap();
-    session
-        .accept_result("result", axo::AcceptResultOptions::default())
-        .unwrap();
+    session.dismiss("question").unwrap();
     within(run).await.unwrap().unwrap();
     within(async {
         let mut saw_follow_up_reply = false;
@@ -252,7 +243,7 @@ async fn chained_follow_up_has_no_intermediate_idle_event() {
     })
     .await;
     assert_eq!(states, [true, false]);
-    assert_eq!(host.api.requests().len(), 2);
+    assert_eq!(host.api.requests().len(), 3);
     assert!(!session.is_running());
     session.shutdown().await;
 }

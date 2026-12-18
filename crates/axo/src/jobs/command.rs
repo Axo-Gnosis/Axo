@@ -625,8 +625,7 @@ impl CommandRunner {
                                 job: Some(name),
                                 duration_ms: axo_ai::now_ms() - started_at,
                             }.into_value()),
-                            is_error: false,
-                            terminate: false,
+                            ..ToolOutput::default()
                         });
                     }
                 },
@@ -662,7 +661,7 @@ impl CommandRunner {
             details: end.details,
             structured_content: end.raw.map(CommandResult::into_value),
             is_error: end.is_error,
-            terminate: false,
+            ..ToolOutput::default()
         })
     }
 }

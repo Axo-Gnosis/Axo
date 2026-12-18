@@ -35,6 +35,7 @@ pub const CASES: &[Case] = &[
     case!(host_lifecycle_and_child_lookup),
     case!(command_reentry_is_refused),
     case!(command_reentry_through_a_turn_is_refused),
+    case!(extension_results_and_hooks_end_the_run),
     case!(compact_during_held_turn_is_refused),
     case!(filtered_session_subscription),
     case!(completion_stream_and_unsubscribe),
@@ -1995,5 +1996,57 @@ async fn extension_model_policy_follows_manifest_runtime_and_enablement() {
     scope.configure(&enabled(&[("proj", None)])).await.unwrap();
     assert!(models.find("other/m").is_some());
     assert_eq!(blocked(), None);
+    extensions.shutdown().await;
+}
+
+/// An extension tool's `endRun` and an extension `after` hook's `endRun` both end the run:
+/// the sequential `write` batched after them never runs and the model is not asked again.
+async fn extension_results_and_hooks_end_the_run() {
+    let batch = |first: &str, after: &str| {
+        ScriptedTurn::Reply(reply_tool_calls(&[
+            (first, "read", json!({"path": "a"})),
+            (after, "write", json!({"path": "b", "content": "x"})),
+        ]))
+    };
+    let host = Host::scripted(vec![
+        batch("ended", "skipped"),
+        batch("hooked", "skipped-too"),
+        ScriptedTurn::Reply(reply_text("never requested")),
+    ])
+    .await;
+    package(&host, false);
+    host.script(LAB, "tool", "end");
+    let extensions = host.manager();
+    extensions
+        .configure(&enabled(&[(LAB, None)]))
+        .await
+        .unwrap();
+    let session = attach(&host, &extensions).await;
+    let not_run = (
+        true,
+        "Not run: an earlier call in this step ended the run.".to_owned(),
+    );
+
+    session.prompt("end it").await.unwrap();
+    assert_eq!(result(&session, &["ended"]).await, (false, "ended".into()));
+    assert_eq!(result(&session, &["skipped"]).await, not_run);
+
+    host.script(LAB, "tool", "ok");
+    host.script(LAB, "policyAfter", "end");
+    session.prompt("end it from the hook").await.unwrap();
+    assert_eq!(result(&session, &["skipped-too"]).await, not_run);
+
+    assert!(!host.path("work/b").exists());
+    let replied = session.attach(None).await.missed.iter().any(|seq| {
+        matches!(&seq.entry, Entry::Message {
+            message: AgentMessage::Llm(Message::Assistant(message)),
+            ..
+        } if message.content.iter().any(|block| matches!(block, axo_ai::AssistantBlock::Text { text, .. } if text == "never requested")))
+    });
+    assert!(
+        !replied,
+        "the model must not be asked again after the run ended"
+    );
+    session.shutdown().await;
     extensions.shutdown().await;
 }

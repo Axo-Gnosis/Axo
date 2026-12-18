@@ -200,6 +200,7 @@ impl Outcome {
                 structured_content: None,
                 is_error: output.is_error,
                 terminate: output.terminate,
+                end_run: output.end_run,
             }
         } else {
             self.output.clone()
@@ -683,11 +684,14 @@ impl Run<'_> {
         if start < calls.len() {
             groups.push(start..calls.len());
         }
-        // The batch terminates only when every produced result asks for it.
+        // The batch terminates when every result asks for it, or one result ends the run.
         let mut terminates: Vec<bool> = Vec::with_capacity(calls.len());
+        // Set to the first call left unrun once a result ends the run.
+        let mut ended = None;
         let mut results = Vec::with_capacity(calls.len());
 
         for group in groups {
+            let end = group.end;
             let (calls, routed) = (&calls[group.clone()], &routed[group]);
             let mut slots: Vec<Option<Outcome>> = calls.iter().map(|_| None).collect();
             let mut ready = Vec::with_capacity(calls.len());
@@ -730,14 +734,34 @@ impl Run<'_> {
             // Result messages follow the order the model issued the calls.
             for outcome in slots.into_iter().flatten() {
                 terminates.push(outcome.output.terminate);
+                if outcome.output.end_run {
+                    ended = Some(end);
+                }
                 results.push(self.add_tool_result(&outcome).await?);
             }
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || ended.is_some() {
                 break;
             }
         }
+        // Calls in groups after one that ended the run have not started; they still get a
+        // result, in order. Calls running beside it in its own group have finished.
+        if let Some(from) = ended
+            && !self.cancel.is_cancelled()
+        {
+            for (call, routed) in calls[from..].iter().zip(&routed[from..]) {
+                let effective = routed.as_ref().map_or(call, |routed| routed.call.as_ref());
+                results.push(
+                    self.skip_call(
+                        effective,
+                        "Not run: an earlier call in this step ended the run.".into(),
+                    )
+                    .await?,
+                );
+            }
+        }
 
-        let terminate = !terminates.is_empty() && terminates.iter().all(|&terminate| terminate);
+        let terminate = ended.is_some()
+            || (!terminates.is_empty() && terminates.iter().all(|&terminate| terminate));
         Ok((results, terminate))
     }
 
@@ -917,23 +941,29 @@ impl Run<'_> {
     ) -> Result<Vec<ToolResultMessage>, Error> {
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            self.emit_start(call).await?;
-            let outcome = Outcome::synthetic(
-                call,
-                error_output(if truncated {
-                    format!(
-                        "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                        call.name
-                    )
-                } else {
-                    "Tool call was not executed because the model response could not be used."
-                        .into()
-                }),
-            );
-            self.emit_end(&outcome).await?;
-            results.push(self.add_tool_result(&outcome).await?);
+            let text = if truncated {
+                format!(
+                    "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                    call.name
+                )
+            } else {
+                "Tool call was not executed because the model response could not be used.".into()
+            };
+            results.push(self.skip_call(call, text).await?);
         }
         Ok(results)
+    }
+
+    /// Answers a call that is not executed with an error result explaining why.
+    async fn skip_call(
+        &mut self,
+        call: &ToolCall,
+        text: String,
+    ) -> Result<ToolResultMessage, Error> {
+        self.emit_start(call).await?;
+        let outcome = Outcome::synthetic(call, error_output(text));
+        self.emit_end(&outcome).await?;
+        self.add_tool_result(&outcome).await
     }
 
     /// User cancellation answers missing calls; shutdown leaves durable history open.
@@ -1143,6 +1173,9 @@ pub(crate) async fn after_tool_call(
                 }
                 if let Some(terminate) = overrides.terminate {
                     output.terminate = terminate;
+                }
+                if let Some(end_run) = overrides.end_run {
+                    output.end_run = end_run;
                 }
             }
             Ok(None) => {}

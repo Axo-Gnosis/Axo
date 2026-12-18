@@ -433,6 +433,40 @@ impl Tool for ProbeTool {
     }
 }
 
+/// Sequential tool whose result ends the run.
+struct StopTool {
+    schema: Value,
+}
+
+#[async_trait]
+impl Tool for StopTool {
+    fn name(&self) -> &str {
+        "stop"
+    }
+
+    fn description(&self) -> &str {
+        "Ends the run."
+    }
+
+    fn parameters(&self) -> &Value {
+        &self.schema
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
+    }
+
+    async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            content: vec![UserBlock::Text {
+                text: "stopped".into(),
+            }],
+            end_run: true,
+            ..ToolOutput::default()
+        })
+    }
+}
+
 struct Dispatcher {
     schema: Value,
 }
@@ -1000,6 +1034,38 @@ async fn sequential_tool_is_a_barrier_between_parallel_groups() {
             "exec-end:c4"
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_run_skips_later_calls_and_ends_the_run() {
+    let probe = Arc::new(Probe::default());
+    let h = setup(
+        vec![
+            turn(&[
+                ("a", "sleep", json!({})),
+                ("stop", "stop", json!({})),
+                ("b", "sleep", json!({})),
+            ]),
+            text("never requested"),
+        ],
+        vec![
+            probe_tool("sleep", ExecutionMode::Parallel, &probe),
+            Arc::new(StopTool {
+                schema: json!({ "type": "object" }),
+            }),
+        ],
+        |_| {},
+    );
+    assert_eq!(h.prompt("go").await, RunOutcome::Done);
+
+    assert_eq!(probe.started(), labels(&["a"]));
+    let skipped = h.rec.result("b");
+    assert!(skipped.is_error);
+    assert_eq!(
+        first_text(&skipped.content),
+        "Not run: an earlier call in this step ended the run."
+    );
+    assert_eq!(h.api.requests().len(), 1, "the model is requested once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
