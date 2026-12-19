@@ -162,7 +162,7 @@ Command output retains raw merged bytes in the `.log` artifact and stream labels
 
 ## Moving a session
 
-`Axo::pack_session(path, archive)` copies a root journal, all branches and existing descendant journals, and regular files in their side directories (including artifacts, local files and snapshots). It skips symlinks and missing child journals. It reads committed lines without locking the source and creates a new gzip tar, never overwriting an existing file. It does not copy the working directory or remove the original sessions.
+`Axo::pack_session(path, archive)` copies a root journal, all branches and existing descendant journals, and regular files in their side directories (including artifacts, local files and snapshots). It skips symlinks and missing child journals. It reads committed lines without locking the source and creates a new gzip tar, never overwriting an existing file. A root with no conversation yet (only a header or the seed system prompt) is refused. It does not copy the working directory or remove the original sessions.
 
 `Axo::unpack_session(archive, cwd)` installs the tree with fresh session ids and timestamps in the given absolute working directory. It drops fork ancestry, reconnects child paths, spawn links, team rosters, jobs and agent submissions, and rebases paths under each old working directory in file records, job directories, file prompt parts and spawn write scopes. It recomputes file change keys for rebased paths. Paths outside that directory, message text, tool arguments and opaque JSON stay unchanged.
 

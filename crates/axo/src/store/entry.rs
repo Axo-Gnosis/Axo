@@ -699,6 +699,18 @@ pub enum Entry {
 
 #[expose]
 impl Entry {
+    /// Whether this entry makes a session worth keeping: a submission, a non-system
+    /// message, a spawned child or a file restore. The seed system prompt alone is not.
+    pub(crate) fn persists_session(&self) -> bool {
+        match self {
+            Entry::Submission { .. } | Entry::ChildStart { .. } | Entry::FileRestore { .. } => true,
+            Entry::Message { message, .. } => {
+                !matches!(message, AgentMessage::Llm(Message::System(_)))
+            }
+            _ => false,
+        }
+    }
+
     /// Usage incurred by this entry, including failed assistant responses.
     ///
     /// Run and job totals are derived summaries, not additional usage.

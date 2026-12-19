@@ -69,6 +69,11 @@ pub(crate) async fn pack(
             "only a root session can be packed".into(),
         ));
     }
+    if !entries.iter().any(|seq| seq.entry.persists_session()) {
+        return Err(Error::InvalidInput(
+            "the session has no conversation to pack".into(),
+        ));
+    }
     // ponytail: the whole tree's journals are held in memory while packing; stream per journal if trees get large
     let mut journals = Vec::new();
     let mut seen = HashSet::from([root.id.clone()]);
@@ -360,7 +365,7 @@ fn install(
             map.spawn(&mut spawn, archive)?;
             new.spawn = Some(spawn);
         }
-        let writer = handle.block_on(store::create_import(store, new))?;
+        let writer = handle.block_on(store.create(new))?;
         sessions.get_mut(&old.id).unwrap().path = writer.path().to_owned();
         writers.push((old, entries, writer));
     }

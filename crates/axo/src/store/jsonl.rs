@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use axo_agent::AgentMessage;
-use axo_ai::Message;
 use axo_macros::expose;
 use serde_json::Value;
 
@@ -225,18 +223,6 @@ fn header_and_info(
     Ok((header, scan))
 }
 
-tokio::task_local! {
-    static IMPORTING: ();
-}
-
-/// Even a header-only fork must survive import after its parent link is cleared.
-pub(crate) async fn create_import(
-    store: &dyn SessionStore,
-    header: Header,
-) -> Result<Box<dyn SessionWriter>, Error> {
-    IMPORTING.scope((), store.create(header)).await
-}
-
 #[async_trait]
 impl SessionStore for JsonlStore {
     async fn create(&self, header: Header) -> Result<Box<dyn SessionWriter>, Error> {
@@ -248,8 +234,8 @@ impl SessionStore for JsonlStore {
         let path = self.session_dir(&header.cwd).join(file_name);
         let mut pending = serde_json::to_vec(&header).map_err(|err| io_error(&path, err.into()))?;
         pending.push(b'\n');
-        // Forks and imported journals exist right away.
-        let file = if header.parent_session.is_some() || IMPORTING.try_with(|_| ()).is_ok() {
+        // Forks have a parent link: their files exist right away.
+        let file = if header.parent_session.is_some() {
             let target = path.clone();
             let buffered = std::mem::take(&mut pending);
             let file = blocking(&path, move || create_locked(&target, &buffered)).await?;
@@ -545,22 +531,11 @@ impl SessionWriter for JsonlWriter {
             serde_json::to_vec(&entry).map_err(|err| io_error(&self.path, err.into()))?;
         line.push(b'\n');
         let seq = self.next_seq;
-        if self.file.is_none() {
-            // The seed system prompt alone is not worth a file.
-            let creates = match &entry {
-                Entry::Submission { .. } | Entry::ChildStart { .. } | Entry::FileRestore { .. } => {
-                    true
-                }
-                Entry::Message { message, .. } => {
-                    !matches!(message, AgentMessage::Llm(Message::System(_)))
-                }
-                _ => false,
-            };
-            if !creates {
-                self.pending.extend_from_slice(&line);
-                self.next_seq += 1;
-                return Ok(SeqEntry { seq, entry });
-            }
+        // The seed system prompt alone is not worth a file.
+        if self.file.is_none() && !entry.persists_session() {
+            self.pending.extend_from_slice(&line);
+            self.next_seq += 1;
+            return Ok(SeqEntry { seq, entry });
         }
         let path = self.path.clone();
         let file = match &self.file {
