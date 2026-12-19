@@ -177,7 +177,7 @@ axo/
 
 ## Development
 
-Enter the Nix development shell for the Rust toolchain (`cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer`) and `bun`:
+The Nix shell pins a Rust nightly for parallel type checking within large crates. This is a development toolchain choice, not a nightly requirement for hosts. Dev builds keep incremental compilation and line numbers but skip optimization for most dependencies. The shell includes `cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer` and `bun`:
 
 ```sh
 nix develop

@@ -730,7 +730,7 @@ mod tests {
         );
         assert!(
             text.trim_end()
-                .ends_with(&format!("message 9 {}", "word ".repeat(40)).trim_end())
+                .ends_with(format!("message 9 {}", "word ".repeat(40)).trim_end())
         );
         assert!(!text.contains("message 7 "));
         let whole = excerpt(&messages, u64::MAX);

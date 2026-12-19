@@ -6,6 +6,8 @@
 //! package's `extension.json`; a runner starts only when a callback is first needed. Hosts
 //! layer extensions into sessions with [`ExtensionSet::compose`] and [`ExtensionSet::attach`].
 
+#![recursion_limit = "256"]
+
 mod deps;
 mod lifecycle;
 mod manifest;

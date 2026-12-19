@@ -20,7 +20,6 @@ repository = "https://git.ryot.foo/toph/axo"
 axo = { path = "../crates/axo" }
 axo-agent = { path = "../crates/axo-agent" }
 axo-ai = { path = "../crates/axo-ai" }
-axo-extensions = { path = "../crates/axo-extensions" }
 # Versions and features match axo's `[workspace.dependencies]`.
 async-trait = "0.1.92"
 base64 = "0.23.1"
@@ -72,8 +71,8 @@ candle-core = { git = "https://git.ryot.foo/toph/candle.git", rev = "e2af193fe63
 [profile.dev]
 debug = "line-tables-only"
 
+# Keep Cargo's unoptimized dev default except for runtime hot paths below.
 [profile.dev.package."*"]
-opt-level = 1
 debug = 0
 
 [profile.dev.package.candle-core]

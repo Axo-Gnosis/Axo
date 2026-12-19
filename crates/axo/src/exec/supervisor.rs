@@ -60,7 +60,7 @@ fn guard(dir: &Path) -> ExitCode {
             .filter(|_| getppid() == Some(parent))
     });
     let Some(pidfd) = pidfd else {
-        cleanup(dir);
+        let _ = cleanup(dir);
         return ExitCode::FAILURE;
     };
     let mut stdout = io::stdout().lock();
@@ -69,7 +69,7 @@ fn guard(dir: &Path) -> ExitCode {
         .and_then(|()| stdout.flush())
         .is_err()
     {
-        cleanup(dir);
+        let _ = cleanup(dir);
         return ExitCode::FAILURE;
     }
     drop(stdout);

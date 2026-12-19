@@ -20,7 +20,7 @@ See [../AGENTS.md](../AGENTS.md) for the shared Axo Family layering rules and co
 
 ## Versioning
 
-`axo`, `axo-agent`, `axo-ai`, and `axo-extensions` are local path dependencies into `../crates/*`. Two third-party pins still need to match downstream hosts: the `rusqlite` version and the `candle-core` patch (see `extras/README.md` "Versioning"). Keep shared third-party versions in `extras/Cargo.toml` aligned with root `Cargo.toml`.
+`axo`, `axo-agent`, and `axo-ai` are local path dependencies into `../crates/*`. Two third-party pins still need to match downstream hosts: the `rusqlite` version and the `candle-core` patch (see `extras/README.md` "Versioning"). Keep shared third-party versions in `extras/Cargo.toml` aligned with root `Cargo.toml`.
 
 ## Development
 
