@@ -32,6 +32,8 @@ pub enum Error {
     /// A session file's header line is missing or does not parse.
     #[error("{}: {message}", path.display())]
     InvalidSessionHeader { path: PathBuf, message: String },
+    #[error("{}: {message}", path.display())]
+    InvalidArchive { path: PathBuf, message: String },
     /// A host scheme has an invalid or reserved name.
     #[error("{0}")]
     Scheme(String),
@@ -134,6 +136,7 @@ pub enum ErrorCode {
     Config,
     Host,
     InvalidSessionHeader,
+    InvalidArchive,
     Scheme,
     NoModel,
     ModelNotFound,
@@ -190,6 +193,7 @@ impl Error {
             Self::Config { .. } => ErrorCode::Config,
             Self::Host(_) => ErrorCode::Host,
             Self::InvalidSessionHeader { .. } => ErrorCode::InvalidSessionHeader,
+            Self::InvalidArchive { .. } => ErrorCode::InvalidArchive,
             Self::Scheme(_) => ErrorCode::Scheme,
             Self::NoModel => ErrorCode::NoModel,
             Self::ModelNotFound(_) => ErrorCode::ModelNotFound,

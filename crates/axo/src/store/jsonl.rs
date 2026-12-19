@@ -126,7 +126,7 @@ async fn blocking<T: Send + 'static>(
 /// Parses a whole session file. `seq` is the physical line index after the
 /// header, so blank and malformed lines are skipped but still counted.
 /// Returns the header, the entries, and the number of lines after the header.
-fn parse(path: &Path, bytes: &[u8]) -> Result<(Header, Vec<SeqEntry>, u64), Error> {
+pub(crate) fn parse(path: &Path, bytes: &[u8]) -> Result<(Header, Vec<SeqEntry>, u64), Error> {
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let mut lines = body.split(|&byte| byte == b'\n');
     let header = parse_header(path, lines.next().unwrap_or_default())?;
@@ -225,6 +225,18 @@ fn header_and_info(
     Ok((header, scan))
 }
 
+tokio::task_local! {
+    static IMPORTING: ();
+}
+
+/// Even a header-only fork must survive import after its parent link is cleared.
+pub(crate) async fn create_import(
+    store: &dyn SessionStore,
+    header: Header,
+) -> Result<Box<dyn SessionWriter>, Error> {
+    IMPORTING.scope((), store.create(header)).await
+}
+
 #[async_trait]
 impl SessionStore for JsonlStore {
     async fn create(&self, header: Header) -> Result<Box<dyn SessionWriter>, Error> {
@@ -236,8 +248,8 @@ impl SessionStore for JsonlStore {
         let path = self.session_dir(&header.cwd).join(file_name);
         let mut pending = serde_json::to_vec(&header).map_err(|err| io_error(&path, err.into()))?;
         pending.push(b'\n');
-        // Forks have a parent link: their files exist right away.
-        let file = if header.parent_session.is_some() {
+        // Forks and imported journals exist right away.
+        let file = if header.parent_session.is_some() || IMPORTING.try_with(|_| ()).is_ok() {
             let target = path.clone();
             let buffered = std::mem::take(&mut pending);
             let file = blocking(&path, move || create_locked(&target, &buffered)).await?;
@@ -391,78 +403,111 @@ impl SessionStore for JsonlStore {
     async fn list(&self, cwd: &Path) -> Result<Vec<SessionInfo>, Error> {
         let dir = self.session_dir(cwd);
         let infos = Arc::clone(&self.infos);
-        blocking(&dir.clone(), move || {
-            let read_dir = match fs::read_dir(&dir) {
-                Ok(read_dir) => read_dir,
+        blocking(&dir.clone(), move || Ok(newest_first(scan(&dir, &infos)?))).await
+    }
+
+    async fn list_all(&self) -> Result<Vec<SessionInfo>, Error> {
+        let root = self.root.clone();
+        let infos = Arc::clone(&self.infos);
+        blocking(&root.clone(), move || {
+            let dirs = match fs::read_dir(&root) {
+                Ok(dirs) => dirs,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(err) => return Err(io_error(&dir, err)),
+                Err(err) => return Err(io_error(&root, err)),
             };
             let mut sessions = Vec::new();
-            let mut seen = HashSet::new();
-            for dir_entry in read_dir {
-                let path = dir_entry.map_err(|err| io_error(&dir, err))?.path();
-                if path.extension().is_none_or(|ext| ext != "jsonl") {
-                    continue;
-                }
-                seen.insert(path.clone());
-                let info = File::open(&path)
-                    .map_err(|err| io_error(&path, err))
-                    .and_then(|file| {
-                        let meta = file.metadata().map_err(|err| io_error(&path, err))?;
-                        let key = (meta.mtime(), meta.mtime_nsec());
-                        let millis = i128::from(key.0) * 1000 + i128::from(key.1) / 1_000_000;
-                        let modified_at = i64::try_from(millis).map_err(|_| {
-                            io_error(
-                                &path,
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "file modification time outside Unix millisecond range",
-                                ),
-                            )
-                        })?;
-                        let known = infos
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get(&path)
-                            .cloned();
-                        let identity = (meta.dev(), meta.ino());
-                        let (header, scan) =
-                            header_and_info(&path, file, identity, meta.len(), known)?;
-                        infos
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(path.clone(), scan.clone());
-                        Ok((key, modified_at, header, scan))
-                    });
-                match info {
-                    Ok((key, modified_at, header, scan)) => sessions.push((
-                        key,
-                        SessionInfo {
-                            path,
-                            id: header.id,
-                            timestamp: header.timestamp,
-                            cwd: header.cwd,
-                            parent_session: header.parent_session,
-                            spawn: header.spawn,
-                            name: scan.name,
-                            icon: scan.icon,
-                            source: scan.source,
-                            modified_at,
-                        },
-                    )),
-                    Err(err) => tracing::warn!(path = %path.display(), %err, "skipping unreadable session file"),
+            for dir in dirs {
+                let dir = dir.map_err(|err| io_error(&root, err))?;
+                if dir
+                    .file_type()
+                    .map_err(|err| io_error(&dir.path(), err))?
+                    .is_dir()
+                {
+                    sessions.extend(scan(&dir.path(), &infos)?);
                 }
             }
-            // Forget files deleted or moved out of this directory since the last listing.
-            infos
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|path, _| path.parent() != Some(dir.as_path()) || seen.contains(path));
-            sessions.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
-            Ok(sessions.into_iter().map(|(_, info)| info).collect())
+            Ok(newest_first(sessions))
         })
         .await
     }
+}
+
+type TimedSession = ((i64, i64), SessionInfo);
+
+fn scan(dir: &Path, infos: &Mutex<HashMap<PathBuf, InfoScan>>) -> Result<Vec<TimedSession>, Error> {
+    let read_dir = match fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io_error(dir, err)),
+    };
+    let mut sessions = Vec::new();
+    let mut seen = HashSet::new();
+    for dir_entry in read_dir {
+        let path = dir_entry.map_err(|err| io_error(dir, err))?.path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        seen.insert(path.clone());
+        let info = File::open(&path)
+            .map_err(|err| io_error(&path, err))
+            .and_then(|file| {
+                let meta = file.metadata().map_err(|err| io_error(&path, err))?;
+                let key = (meta.mtime(), meta.mtime_nsec());
+                let millis = i128::from(key.0) * 1000 + i128::from(key.1) / 1_000_000;
+                let modified_at = i64::try_from(millis).map_err(|_| {
+                    io_error(
+                        &path,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "file modification time outside Unix millisecond range",
+                        ),
+                    )
+                })?;
+                let known = infos
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&path)
+                    .cloned();
+                let identity = (meta.dev(), meta.ino());
+                let (header, scan) = header_and_info(&path, file, identity, meta.len(), known)?;
+                infos
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(path.clone(), scan.clone());
+                Ok((key, modified_at, header, scan))
+            });
+        match info {
+            Ok((key, modified_at, header, scan)) => sessions.push((
+                key,
+                SessionInfo {
+                    path,
+                    id: header.id,
+                    timestamp: header.timestamp,
+                    cwd: header.cwd,
+                    parent_session: header.parent_session,
+                    spawn: header.spawn,
+                    name: scan.name,
+                    icon: scan.icon,
+                    source: scan.source,
+                    modified_at,
+                },
+            )),
+            Err(err) => {
+                tracing::warn!(path = %path.display(), %err, "skipping unreadable session file")
+            }
+        }
+    }
+    // Forget files deleted or moved out of this directory since the last listing.
+    infos
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|path, _| path.parent() != Some(dir) || seen.contains(path));
+    Ok(sessions)
+}
+
+fn newest_first(mut sessions: Vec<TimedSession>) -> Vec<SessionInfo> {
+    sessions.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    sessions.into_iter().map(|(_, info)| info).collect()
 }
 
 /// Appends to one session file. Until the first `submission`, non-system `message`

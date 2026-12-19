@@ -28,6 +28,7 @@ use crate::exec::{EnvMap, ExecEnv, StaticEnv};
 use crate::ext::{Caller, HOST, InvokeError, MODELS};
 use crate::schemes::{Scheme, SchemeContext, Schemes};
 use crate::session::children::SessionTable;
+use crate::session::transfer::{self, Packed, Unpacked};
 use crate::session::{
     AttributedChange, ChangeScope, CollectedChanges, Inherited, Layers, RecoveryPolicy, Session,
     SessionOptions, SessionSetup, SquashedTreeChange, session_schemes,
@@ -411,6 +412,25 @@ impl Axo {
     #[ext]
     pub async fn list_sessions(&self, cwd: &Path) -> Result<Vec<SessionInfo>, Error> {
         self.store.list(cwd).await
+    }
+
+    /// Every session in the store, newest file first. `cwd` comes from each header.
+    #[ext]
+    pub async fn list_all_sessions(&self) -> Result<Vec<SessionInfo>, Error> {
+        self.store.list_all().await
+    }
+
+    /// Writes the root session at `path`, every descendant session and their side
+    /// directories to a gzip tar at `archive`. Reads committed lines only.
+    #[ext(skip = "lifecycle belongs to the host")]
+    pub async fn pack_session(&self, path: &Path, archive: &Path) -> Result<Packed, Error> {
+        transfer::pack(self.store.as_ref(), path, archive).await
+    }
+
+    /// Installs a packed tree as new sessions whose working directory is `cwd`.
+    #[ext(skip = "lifecycle belongs to the host")]
+    pub async fn unpack_session(&self, archive: &Path, cwd: &Path) -> Result<Unpacked, Error> {
+        transfer::unpack(self.store.clone(), archive, cwd).await
     }
 
     /// The URL schemes of a saved session that is not open, for hosts resolving links in

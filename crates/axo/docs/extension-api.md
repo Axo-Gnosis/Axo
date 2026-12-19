@@ -174,6 +174,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | collectChanges | session, scope | Collects and squashes file changes across a session and its descendants for scope. Reads live in-memory journals when open and falls back to stored files without taking a session lock. |
 | squashTreeChanges | changes | Net change per file over changes, re-diffed across each change's session store. changes must be in write order: any subset of a CollectedChanges.changes, kept in the order it was returned. Takes no lock. |
 | listSessions | cwd | Sessions started in cwd, most recently modified first. |
+| listAllSessions |  | Every session in the store, newest file first. cwd comes from each header. |
 | readSession | path, after?, limit? | Reads a saved session after a sequence number (default 256 entries, clamped to 1..=1024). |
 | readSnapshot | session, sha256 | Reads a verified snapshot blob as base64. |
 | catalog | cwd, projectAccess? | Resolves configuration and file-based definitions without opening a session. |
@@ -212,6 +213,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | AXO::observe_child | live receiver; the bridge serves session.subscribe |
 | AXO::open_session_read | a whole journal can exceed a frame; host.readSession pages it |
 | AXO::read_snapshot | bytes cross as base64 |
+| AXO::pack_session | lifecycle belongs to the host |
+| AXO::unpack_session | lifecycle belongs to the host |
 | AXO::schemes | takes host scheme objects; a live session's schemes are reached through tools |
 | AXO::catalog | takes the host's programmatic definitions; the wire method resolves files only |
 | AXO_MODELS::stream | live stream; served as models.stream |

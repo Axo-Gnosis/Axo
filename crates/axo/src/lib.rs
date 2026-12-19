@@ -60,6 +60,7 @@ pub use jobs::{
 };
 pub use models::CompletionRequest;
 pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_scheme_name};
+pub use session::transfer::{Packed, Unpacked};
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
     AcceptResultOptions, Activity, Attach, AttributedChange, ChangeAnchor, ChangeOutcome,

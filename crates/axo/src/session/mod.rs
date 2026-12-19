@@ -26,6 +26,7 @@ pub(crate) mod spawn;
 mod start;
 mod surface;
 pub(crate) mod team;
+pub(crate) mod transfer;
 pub(crate) mod wire;
 
 use std::collections::BTreeMap;

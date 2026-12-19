@@ -2077,7 +2077,7 @@ export type Entry_Serialize =
 } & EntryBase_Serialize | RawEntry;
 
 /**  Machine-readable category of an [`Error`]. */
-export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
+export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "invalid_archive" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
 
 /**  Expected current disk state before restoring, for drift detection. */
 export type ExpectedDisk = 
@@ -2351,6 +2351,12 @@ export type HostLifecycleOpenSessionArgs_Serialize = {
 };
 
 export type HostLifecycleOpenSessionResult = string;
+
+export type HostListAllSessionsResult = HostListAllSessionsResult_Serialize | HostListAllSessionsResult_Deserialize;
+
+export type HostListAllSessionsResult_Deserialize = SessionInfo_Deserialize[];
+
+export type HostListAllSessionsResult_Serialize = SessionInfo_Serialize[];
 
 export type HostListSessionsArgs = {
 	cwd: string,
@@ -7280,6 +7286,12 @@ export interface Host {
    * Sessions started in `cwd`, most recently modified first.
    */
   listSessions(cwd: HostListSessionsArgs["cwd"], signal?: AbortSignal): Promise<HostListSessionsResult_Serialize>;
+  /**
+   * Every session in the store, newest file first. `cwd` comes from each header.
+   */
+  listAllSessions(signal?: AbortSignal): Promise<HostListAllSessionsResult_Serialize>;
+  // withheld: packSession — lifecycle belongs to the host
+  // withheld: unpackSession — lifecycle belongs to the host
   // withheld: schemes — takes host scheme objects; a live session's schemes are reached through tools
   // withheld: catalog — takes the host's programmatic definitions; the wire method resolves files only
   /**

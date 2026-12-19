@@ -14,6 +14,7 @@ axo-agent = { path = "../axo-agent" }
 axo-ai = { path = "../axo-ai" }
 axo-macros = { path = "../axo-macros" }
 base64.workspace = true
+flate2.workspace = true
 futures.workspace = true
 globset.workspace = true
 grep-matcher.workspace = true
@@ -38,6 +39,7 @@ similar.workspace = true
 specta.workspace = true
 specta-serde.workspace = true
 strip-ansi-escapes.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

@@ -13,6 +13,7 @@ repository = "https://git.ryot.foo/toph/axo"
 async-trait = "0.1.92"
 base64 = "0.23.1"
 bytes = "1.12.1"
+flate2 = "=1.1.11"
 futures = "0.3.34"
 globset = "0.4.20"
 grep-matcher = "0.1.9"
@@ -45,6 +46,7 @@ specta-typescript = "=0.0.15"
 specta-util = "=0.0.15"
 strip-ansi-escapes = "0.2.1"
 syn = { version = "2.0.119", features = ["full", "visit"] }
+tar = { version = "=0.4.47", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "process"] }

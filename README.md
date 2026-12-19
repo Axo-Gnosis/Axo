@@ -52,6 +52,8 @@ Persona allowlists do not filter `kill` or `send`; their presence rules still ap
 
 Every session is an append-only JSONL entry tree protected by an OS file lock with automatic crash recovery, live snapshot attachment, branch navigation, and forking. Hosts ask the model about a session without touching its context through side requests (saved as threads), and store a name and icon per session. See [Session Storage](crates/axo/docs/sessions-and-compaction.md#session-storage-jsonlstore--sessionstore) and [Crash Recovery](crates/axo/docs/sessions-and-compaction.md#crash-recovery-cratesaxosrcrecoveryrs).
 
+Hosts can list sessions across working directories and [copy a session tree](crates/axo/docs/sessions-and-compaction.md#moving-a-session) to another directory or store.
+
 ### Child sessions
 
 Hosts spawn asynchronous children with `Session::spawn` and teams with `Session::spawn_team`; models use `spawn` and schema-validated `yield`. Each child has its own journal, persisted resolved spec, and one `agent_N` parent-registry row across all its runs, sharing concurrent run slots and team-boundary mail. See [Spawning child sessions](crates/axo/docs/extending.md#spawning-child-sessions) and [Child sessions](crates/axo/docs/sessions-and-compaction.md#child-sessions).

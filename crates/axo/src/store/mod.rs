@@ -18,6 +18,7 @@ pub use entry::{
     SpawnLink, SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink, TeamRef,
 };
 pub use jsonl::JsonlStore;
+pub(crate) use jsonl::{create_import, parse as parse_journal};
 pub(crate) use project::{BRANCH_SUMMARY_TYPE, COMPACTION_SUMMARY_TYPE, path_to};
 pub use project::{ProjectedSource, Projection, project};
 
@@ -103,6 +104,9 @@ pub trait SessionStore: Send + Sync {
     /// Child ancestry resolution uses the returned ids and spawn links. `name` and `icon`
     /// come from the latest `session_info` entry in file order.
     async fn list(&self, cwd: &Path) -> Result<Vec<SessionInfo>, Error>;
+
+    /// Every session in the store, newest file first. `cwd` comes from each header.
+    async fn list_all(&self) -> Result<Vec<SessionInfo>, Error>;
 }
 
 /// The append side of one session.

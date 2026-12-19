@@ -127,6 +127,10 @@ impl SessionStore for GatedStore {
     async fn list(&self, cwd: &Path) -> Result<Vec<SessionInfo>, Error> {
         self.inner.list(cwd).await
     }
+
+    async fn list_all(&self) -> Result<Vec<SessionInfo>, Error> {
+        self.inner.list_all().await
+    }
 }
 
 pub fn transient(delay: Option<u64>) -> ScriptedTurn {
