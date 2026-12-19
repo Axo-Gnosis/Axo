@@ -14,7 +14,7 @@ axo-oauth = { path = "../axo-oauth" }
 base64.workspace = true
 futures.workspace = true
 rand.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["form"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

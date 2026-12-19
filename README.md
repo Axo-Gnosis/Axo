@@ -177,7 +177,9 @@ axo/
 
 ## Development
 
-The Nix shell pins a Rust nightly for parallel type checking within large crates. This is a development toolchain choice, not a nightly requirement for hosts. Dev builds keep incremental compilation and line numbers but skip optimization for most dependencies. The shell includes `cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer` and `bun`:
+The Nix shell pins a Rust nightly for parallel type checking within large crates. This is a development toolchain choice, not a nightly requirement for hosts. Dev builds keep incremental compilation and line numbers but skip optimization for most dependencies. The shell supplies AWS-LC and, for Extras, SQLite and Zstandard through `pkg-config` instead of recompiling their C sources. Hosts outside the shell can still build the bundled copies.
+
+The shell includes `cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer` and `bun`:
 
 ```sh
 nix develop

@@ -28,6 +28,11 @@
         '';
       in {
         default = pkgs.mkShell {
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.aws-lc pkgs.sqlite pkgs.zstd ];
+          # Extras uses SQLite and Zstd. Outside this shell Cargo keeps its bundled builds.
+          LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
+          ZSTD_SYS_USE_PKG_CONFIG = "1";
           packages = with pkgs; [
             bun
             rust

@@ -27,14 +27,14 @@ futures = "0.3.34"
 jiff = "0.2.38"
 rand = "0.10.3"
 regex = "1.13.1"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2", "form"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde_norway = "0.9.42"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "io-std", "process"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "process"] }
 tokio-util = "0.7.20"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -47,12 +47,13 @@ candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
 # The ported library's date handling.
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 # Must equal the host's version: two bundled SQLite copies do not link.
 rusqlite = { version = "0.33", features = ["bundled"] }
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 walkdir = "2"
-zstd = "0.13"
+# Prediction reads and writes standard zstd frames, not pre-1.0 streams or dictionaries.
+zstd = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
