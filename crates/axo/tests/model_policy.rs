@@ -1,5 +1,6 @@
 //! A model a policy layer blocks fails selection with `Error::ModelBlocked`, naming the
 //! `@role` that led to it; a session already recorded on it still opens and fails on send.
+//! A session recorded on a model that is gone opens on the next model source.
 
 use crate::common;
 
@@ -110,4 +111,63 @@ async fn a_session_on_a_now_blocked_model_opens_and_fails_on_send() {
     let message = reply["errorMessage"].as_str().unwrap_or_default();
     assert!(message.contains("blocked by test policy"), "{message}");
     assert_eq!(host.api.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_session_on_a_missing_model_opens_on_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        models(),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("one"))],
+    )
+    .await;
+    let session = host
+        .axo
+        .create_session(SessionOptions {
+            model: Some("test/other".into()),
+            ..options(dir.path())
+        })
+        .await
+        .unwrap();
+    within(session.prompt("first")).await.unwrap();
+    let path = session.path().to_path_buf();
+    session.shutdown().await;
+    drop(session);
+
+    // The same sessions directory, served by a registry that lost `test/other`.
+    let without = || SessionOptions {
+        model: None,
+        ..options(dir.path())
+    };
+    let bare = common::host_with(dir.path(), json!([{"id":"m"}]), json!({}), vec![]).await;
+    assert!(matches!(
+        bare.axo.open_session(&path, without()).await,
+        Err(Error::NoModel)
+    ));
+    drop(bare);
+
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"}]),
+        json!({"defaultModel": "test/m"}),
+        vec![],
+    )
+    .await;
+    let reopened = host.axo.open_session(&path, without()).await.unwrap();
+    assert_eq!(reopened.model().id, "m");
+    let diagnostics = reopened.diagnostics();
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic.message
+            == "model \"test/other\" from the session is unavailable; using test/m"),
+        "{diagnostics:?}"
+    );
+    let lines = common::journal(&reopened);
+    let change = lines
+        .iter()
+        .rev()
+        .find(|line| line["type"] == "model_change")
+        .unwrap();
+    assert_eq!(change["modelId"], "m", "{lines:#?}");
 }

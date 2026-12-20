@@ -561,15 +561,22 @@ impl Axo {
         let settings = &config.settings;
 
         // The recorded model resolves with `recorded_model`, so a session whose model a
-        // policy layer now blocks still opens; its next request fails instead.
+        // policy layer now blocks still opens; its next request fails instead. A recorded
+        // model the registry no longer has is skipped, so the next source applies.
         let mut cascade = settings.first_model(&models, [model.as_deref()])?;
+        let mut missing_model = None;
         if cascade.model.is_none()
             && let Some(selector) = projection.model.as_deref()
         {
-            let choice = settings.recorded_model(&models, selector)?;
-            cascade.model = choice.model;
-            cascade.thinking = cascade.thinking.or(choice.thinking);
-            cascade.tier = cascade.tier.or(choice.tier);
+            match settings.recorded_model(&models, selector) {
+                Ok(choice) => {
+                    cascade.model = choice.model;
+                    cascade.thinking = cascade.thinking.or(choice.thinking);
+                    cascade.tier = cascade.tier.or(choice.tier);
+                }
+                Err(Error::ModelNotFound(_)) => missing_model = Some(selector),
+                Err(error) => return Err(error),
+            }
         }
         if cascade.model.is_none() {
             let agent_model = agent.as_ref().and_then(|spec| spec.model.as_deref());
@@ -590,6 +597,15 @@ impl Axo {
                 choice.model.ok_or(Error::NoModel)?
             }
         };
+        if let Some(selector) = missing_model {
+            definition_diagnostics.push(Diagnostic {
+                origin: None,
+                message: format!(
+                    "model \"{selector}\" from the session is unavailable; using {}/{}",
+                    model.provider, model.id
+                ),
+            });
+        }
         let tier = settings.service_tier.on_model_change.select_tier(
             projection.model.as_deref().and_then(|s| s.split_once('/')),
             &model,
