@@ -335,7 +335,7 @@ async fn explicit_same_model_clears_mode_restore_after_reopen() {
             session.run_command(command).await.unwrap();
         }
         let entries = session.attach(None).await.missed;
-        let mut changes = entries[before..].iter().map(|seq| &seq.entry);
+        let mut changes = entries[before..].iter().map(|seq| &*seq.entry);
         if via_persona {
             assert!(
                 matches!(changes.next(), Some(Entry::AgentChange { agent: Some(name), .. }) if name == "planner")
@@ -476,7 +476,7 @@ async fn mode_follows_navigation_and_survives_reopening() {
         entered
             .missed
             .iter()
-            .any(|entry| { serde_json::to_value(&entry.entry).unwrap()["type"] == "mode_change" }),
+            .any(|entry| { serde_json::to_value(&*entry.entry).unwrap()["type"] == "mode_change" }),
         "mode change entry"
     );
     let conversation_leaf = entered
@@ -485,7 +485,7 @@ async fn mode_follows_navigation_and_survives_reopening() {
         .rev()
         .find(|entry| {
             matches!(
-                &entry.entry,
+                &*entry.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::Assistant(_)),
                     ..

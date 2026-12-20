@@ -190,7 +190,7 @@ async fn result(session: &Session, ids: &[&str]) -> (bool, String) {
         .await
         .missed
         .into_iter()
-        .find_map(|seq| match seq.entry {
+        .find_map(|seq| match Arc::unwrap_or_clone(seq.entry) {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -215,7 +215,7 @@ async fn blocked(session: &Session, id: &str) -> Option<Blocked> {
         .await
         .missed
         .into_iter()
-        .find_map(|seq| match seq.entry {
+        .find_map(|seq| match Arc::unwrap_or_clone(seq.entry) {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -366,7 +366,7 @@ async fn tools_policy_state_command_and_events() {
     session.run_command(command).await.unwrap();
     assert!(host.calls(LAB).iter().any(|call| call == "command"));
     let journal = session.attach(None).await.missed;
-    assert!(journal.iter().any(|seq| matches!(&seq.entry,
+    assert!(journal.iter().any(|seq| matches!(&*seq.entry,
         Entry::Submission { custom: Some(custom), parts, .. }
             if custom.custom_type == "lab:lab" && custom.display
                 && matches!(parts.as_slice(), [axo::PromptPart::Text { text }] if text == "hi")
@@ -374,7 +374,7 @@ async fn tools_policy_state_command_and_events() {
     let types: Vec<_> = journal[start..]
         .iter()
         .map(|seq| {
-            serde_json::to_value(&seq.entry).unwrap()["type"]
+            serde_json::to_value(&*seq.entry).unwrap()["type"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -390,7 +390,7 @@ async fn tools_policy_state_command_and_events() {
     let leaf = journal
         .iter()
         .rev()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message { base, .. } => Some(&base.id),
             _ => None,
         })
@@ -2038,7 +2038,7 @@ async fn extension_results_and_hooks_end_the_run() {
 
     assert!(!host.path("work/b").exists());
     let replied = session.attach(None).await.missed.iter().any(|seq| {
-        matches!(&seq.entry, Entry::Message {
+        matches!(&*seq.entry, Entry::Message {
             message: AgentMessage::Llm(Message::Assistant(message)),
             ..
         } if message.content.iter().any(|block| matches!(block, axo_ai::AssistantBlock::Text { text, .. } if text == "never requested")))

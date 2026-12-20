@@ -83,7 +83,7 @@ fn assistant_text(message: &AssistantMessage) -> Option<String> {
 }
 
 fn latest_text(entries: &[SeqEntry]) -> Option<String> {
-    entries.iter().rev().find_map(|seq| match &seq.entry {
+    entries.iter().rev().find_map(|seq| match &*seq.entry {
         Entry::Message {
             message: AgentMessage::Llm(Message::Assistant(message)),
             ..
@@ -97,8 +97,8 @@ fn latest_text(entries: &[SeqEntry]) -> Option<String> {
 pub(crate) fn current_run_text(entries: &[SeqEntry]) -> Option<String> {
     let boundary = entries
         .iter()
-        .rposition(|seq| matches!(&seq.entry, Entry::RunStart { .. } | Entry::RunEnd { .. }))?;
-    match &entries[boundary].entry {
+        .rposition(|seq| matches!(&*seq.entry, Entry::RunStart { .. } | Entry::RunEnd { .. }))?;
+    match &*entries[boundary].entry {
         Entry::RunStart { .. } => latest_text(&entries[boundary + 1..]),
         _ => None,
     }
@@ -109,7 +109,7 @@ pub(crate) fn turns(entries: &[SeqEntry]) -> usize {
         .iter()
         .filter(|seq| {
             matches!(
-                &seq.entry,
+                &*seq.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::Assistant(_)),
                     ..
@@ -120,7 +120,7 @@ pub(crate) fn turns(entries: &[SeqEntry]) -> usize {
 }
 
 pub(crate) fn last_result(entries: &[SeqEntry], output: Option<&Value>) -> Option<ChildMessage> {
-    let run_id = entries.iter().rev().find_map(|seq| match &seq.entry {
+    let run_id = entries.iter().rev().find_map(|seq| match &*seq.entry {
         Entry::RunEnd { run_id, .. } => Some(run_id.as_str()),
         _ => None,
     })?;
@@ -133,14 +133,14 @@ pub(crate) fn run_message(
     run_id: &str,
     output: Option<&Value>,
 ) -> Option<ChildMessage> {
-    let start = entries
-        .iter()
-        .position(|seq| matches!(&seq.entry, Entry::RunStart { run_id: id, .. } if id == run_id))?;
+    let start = entries.iter().position(
+        |seq| matches!(&*seq.entry, Entry::RunStart { run_id: id, .. } if id == run_id),
+    )?;
     let (end, outcome, reason) =
         entries[start + 1..]
             .iter()
             .enumerate()
-            .find_map(|(index, seq)| match &seq.entry {
+            .find_map(|(index, seq)| match &*seq.entry {
                 Entry::RunEnd {
                     run_id: id,
                     outcome,
@@ -151,13 +151,13 @@ pub(crate) fn run_message(
             })?;
     let span = &entries[start..=end];
     let partial = span.iter().any(|seq| {
-        matches!(&seq.entry,
+        matches!(&*seq.entry,
             Entry::Message { message: AgentMessage::Custom(message), .. }
                 if message.custom_type == TURN_BUDGET)
     });
     let text_out = || latest_text(span).unwrap_or_else(|| "(no text output)".into());
     let yielded = output.and_then(|schema| {
-        let result = span.iter().rev().find_map(|seq| match &seq.entry {
+        let result = span.iter().rev().find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -168,7 +168,7 @@ pub(crate) fn run_message(
             let Entry::Message {
                 message: AgentMessage::Llm(Message::Assistant(message)),
                 ..
-            } = &seq.entry
+            } = &*seq.entry
             else {
                 return None;
             };
@@ -195,7 +195,7 @@ pub(crate) fn run_message(
         })
     });
     let failure = |reason: &str| {
-        let last_attempt = span.iter().rev().find_map(|seq| match &seq.entry {
+        let last_attempt = span.iter().rev().find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -256,7 +256,7 @@ pub(crate) fn run_message(
 pub(crate) fn ended_runs(entries: &[SeqEntry]) -> Vec<String> {
     entries
         .iter()
-        .filter_map(|seq| match &seq.entry {
+        .filter_map(|seq| match &*seq.entry {
             Entry::RunEnd { run_id, .. } => Some(run_id.clone()),
             _ => None,
         })

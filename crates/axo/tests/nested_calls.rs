@@ -140,7 +140,7 @@ async fn journal_keeps_nested_calls_out_of_context_and_recovers_an_interrupted_r
     options.recovery = RecoveryPolicy::MarkInterrupted;
     let reopened = host.axo.open_session(&path, options).await.unwrap();
     let attached = reopened.attach(None).await;
-    assert!(attached.missed.iter().any(|seq| matches!(&seq.entry,
+    assert!(attached.missed.iter().any(|seq| matches!(&*seq.entry,
         Entry::NestedToolCall { name, .. } if name == "read")));
     let effects = "1 nested calls had finished (read ×1); their effects stay.";
     assert!(attached.live.messages.iter().any(|message| matches!(message,

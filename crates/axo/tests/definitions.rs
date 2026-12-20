@@ -2,6 +2,7 @@ use crate::common;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use axo::context::agents::{AgentDef, TeamMember, TeamSpec};
 use axo::context::skills::Skill;
@@ -411,7 +412,7 @@ async fn forks_and_children_inherit() {
         .missed
         .into_iter()
         .rev()
-        .find_map(|seq| match seq.entry {
+        .find_map(|seq| match Arc::unwrap_or_clone(seq.entry) {
             Entry::Message { base, .. } => Some(base.id),
             _ => None,
         })

@@ -41,7 +41,7 @@ impl View {
         };
         let mut values = BTreeMap::<&str, &Value>::new();
         for at in store::path_to(&self.entries, leaf) {
-            if let Entry::ScriptStore { set, delete, .. } = &self.entries[at].entry {
+            if let Entry::ScriptStore { set, delete, .. } = &*self.entries[at].entry {
                 values.extend(set.iter().map(|(key, value)| (key.as_str(), value)));
                 for key in delete {
                     values.remove(key.as_str());
@@ -292,7 +292,7 @@ async fn commit(
                     view.ids.insert(id.to_owned());
                 }
                 if !matches!(
-                    seq.entry,
+                    *seq.entry,
                     Entry::Submission { .. }
                         | Entry::SubmissionWithdrawn { .. }
                         | Entry::Usage { .. }

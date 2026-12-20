@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axo::{Axo, ProjectAccess, SessionEvent, SessionOptions, StaticEnv};
-use axo::{Entry, JsonlStore, SeqEntry};
+use axo::{Entry, JsonlStore};
 use axo_agent::AgentEvent;
 use axo_ai::{
     AssistantEvent, FileCredentialStore, Models, ModelsConfig, ModelsOptions, ScriptedApi,
@@ -149,11 +149,12 @@ async fn wait_for_first_deltas(receivers: &mut [Receiver<Arc<SessionEvent>>]) ->
                 Ok(SessionEvent::Agent(AgentEvent::MessageUpdate {
                     event: AssistantEvent::TextDelta { .. } | AssistantEvent::ThinkingDelta { .. },
                 })) => break,
-                Ok(SessionEvent::Entry(SeqEntry {
-                    entry: Entry::RunEnd { outcome, .. },
-                    ..
-                })) => {
-                    return Err(format!("run ended before a streaming delta: {outcome:?}").into());
+                Ok(SessionEvent::Entry(seq)) => {
+                    if let Entry::RunEnd { outcome, .. } = &*seq.entry {
+                        return Err(
+                            format!("run ended before a streaming delta: {outcome:?}").into()
+                        );
+                    }
                 }
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => {

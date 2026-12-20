@@ -200,7 +200,7 @@ impl SessionHooks {
             }
             entries.push(SeqEntry {
                 seq: seq + at as u64 + 1,
-                entry,
+                entry: Arc::new(entry),
             });
         }
         let projected = project(&entries, None);

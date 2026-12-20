@@ -303,7 +303,7 @@ pub async fn run(bun: &Path, mode: Supervision) {
     );
     bounded(session.run_command(compact)).await.unwrap();
     assert!(session.attach(None).await.missed.iter().any(|seq| matches!(
-        &seq.entry,
+        &*seq.entry,
         Entry::Compaction { focus: Some(focus), .. } if focus == FOCUS
     )));
     assert_summary_focus(&api, before, FOCUS);
@@ -571,7 +571,7 @@ pub async fn result(session: &Session, call_id: &str) -> ToolResultMessage {
         .await
         .missed
         .into_iter()
-        .find_map(|seq| match seq.entry {
+        .find_map(|seq| match Arc::unwrap_or_clone(seq.entry) {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..

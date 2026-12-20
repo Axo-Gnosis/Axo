@@ -45,7 +45,7 @@ impl Log {
             .map(|id| EntryId(id.to_owned()));
         let entry = SeqEntry {
             seq,
-            entry: entry(EntryBase::new(EntryId(format!("e{seq}")), parent)),
+            entry: Arc::new(entry(EntryBase::new(EntryId(format!("e{seq}")), parent))),
         };
         self.entries.push(entry.clone());
         entry
@@ -164,7 +164,10 @@ async fn reopening_crashed_bash_preserves_partial_output_under_both_policies() {
             .unwrap();
         let path = writer.path().to_path_buf();
         for entry in log.entries {
-            writer.append(entry.entry).await.unwrap();
+            writer
+                .append(Arc::unwrap_or_clone(entry.entry))
+                .await
+                .unwrap();
         }
         drop(writer);
         let artifacts = path.with_extension("").join("artifacts");
@@ -176,7 +179,7 @@ async fn reopening_crashed_bash_preserves_partial_output_under_both_policies() {
         let (_, entries) = store.open_read(&path).await.unwrap();
         let results: Vec<_> = entries
             .iter()
-            .filter_map(|entry| match &entry.entry {
+            .filter_map(|entry| match &*entry.entry {
                 Entry::Message {
                     message: AgentMessage::Llm(Message::ToolResult(result)),
                     ..
@@ -192,7 +195,7 @@ async fn reopening_crashed_bash_preserves_partial_output_under_both_policies() {
         }));
         let ends: Vec<_> = entries
             .iter()
-            .filter_map(|entry| match &entry.entry {
+            .filter_map(|entry| match &*entry.entry {
                 Entry::RunEnd {
                     run_id, outcome, ..
                 } if run_id == "r1" => Some((entry.seq, *outcome)),
@@ -264,7 +267,10 @@ async fn terminal_fault_recovery_persists_missing_results_before_settlement() {
             .unwrap();
         let path = writer.path().to_path_buf();
         for entry in log.entries {
-            writer.append(entry.entry).await.unwrap();
+            writer
+                .append(Arc::unwrap_or_clone(entry.entry))
+                .await
+                .unwrap();
         }
         drop(writer);
         let session = host.axo.open_session(&path, options).await.unwrap();
@@ -272,7 +278,7 @@ async fn terminal_fault_recovery_persists_missing_results_before_settlement() {
         let (_, entries) = store.open_read(&path).await.unwrap();
         let results: Vec<_> = entries
             .iter()
-            .filter_map(|entry| match &entry.entry {
+            .filter_map(|entry| match &*entry.entry {
                 Entry::Message {
                     message: AgentMessage::Llm(Message::ToolResult(result)),
                     ..
@@ -288,7 +294,7 @@ async fn terminal_fault_recovery_persists_missing_results_before_settlement() {
         }));
         let ends: Vec<_> = entries
             .iter()
-            .filter_map(|entry| match &entry.entry {
+            .filter_map(|entry| match &*entry.entry {
                 Entry::RunEnd {
                     run_id, outcome, ..
                 } if run_id == "r1" => Some((entry.seq, *outcome)),
@@ -338,14 +344,17 @@ async fn recovery_closed_run_holds_unconsumed_input() {
         .unwrap();
     let path = writer.path().to_path_buf();
     for entry in log.entries {
-        writer.append(entry.entry).await.unwrap();
+        writer
+            .append(Arc::unwrap_or_clone(entry.entry))
+            .await
+            .unwrap();
     }
     drop(writer);
 
     let session = host.axo.open_session(&path, options).await.unwrap();
     let (_, entries) = store.open_read(&path).await.unwrap();
     assert!(entries.iter().any(|seq| matches!(
-        &seq.entry,
+        &*seq.entry,
         Entry::RunEnd { run_id, outcome: axo::RunOutcome::Failed, queued, .. }
             if run_id == "r1" && queued == &["q1"]
     )));
@@ -359,7 +368,7 @@ async fn recovery_closed_run_holds_unconsumed_input() {
         .await
         .iter()
         .filter(|seq| {
-            matches!(&seq.entry, Entry::Message { submission_id: Some(id), .. } if id == "q1")
+            matches!(&*seq.entry, Entry::Message { submission_id: Some(id), .. } if id == "q1")
         })
         .count();
     assert_eq!(delivered, 1);
@@ -402,7 +411,10 @@ async fn requeued_submission_is_rendered_from_its_parts_and_current_files() {
         .unwrap();
     let path = writer.path().to_path_buf();
     for entry in log.entries {
-        writer.append(entry.entry).await.unwrap();
+        writer
+            .append(Arc::unwrap_or_clone(entry.entry))
+            .await
+            .unwrap();
     }
     drop(writer);
     // Recovery reads both from disk: the skill as it is now, the image from `local://`.
@@ -427,7 +439,7 @@ async fn requeued_submission_is_rendered_from_its_parts_and_current_files() {
     // run's `run_end`, whether already appended or still to come.
     let mut attach = session.attach(None).await;
     let ended =
-        |seq: &SeqEntry| matches!(&seq.entry, Entry::RunEnd { run_id, .. } if run_id != "r1");
+        |seq: &SeqEntry| matches!(&*seq.entry, Entry::RunEnd { run_id, .. } if run_id != "r1");
     if !attach.missed.iter().any(ended) {
         assert!(attach.live.running, "recovery did not requeue the prompt");
         within(async {
@@ -478,7 +490,7 @@ async fn requeued_submission_is_rendered_from_its_parts_and_current_files() {
 fn assert_once_succeeded(entries: &[SeqEntry]) {
     let results: Vec<_> = entries
         .iter()
-        .filter_map(|entry| match &entry.entry {
+        .filter_map(|entry| match &*entry.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -553,11 +565,11 @@ fn markers(entries: &[SeqEntry]) -> (usize, usize) {
     (
         entries
             .iter()
-            .filter(|s| matches!(s.entry, Entry::RunStart { .. }))
+            .filter(|s| matches!(*s.entry, Entry::RunStart { .. }))
             .count(),
         entries
             .iter()
-            .filter(|s| matches!(s.entry, Entry::RunEnd { .. }))
+            .filter(|s| matches!(*s.entry, Entry::RunEnd { .. }))
             .count(),
     )
 }
@@ -573,10 +585,7 @@ async fn wait_end(session: &Session) {
         loop {
             if matches!(
                 &*attach.events.recv().await.unwrap(),
-                SessionEvent::Entry(SeqEntry {
-                    entry: Entry::RunEnd { .. },
-                    ..
-                })
+                SessionEvent::Entry(seq) if matches!(*seq.entry, Entry::RunEnd { .. })
             ) {
                 break;
             }
@@ -617,7 +626,7 @@ async fn three_retries_have_bounded_backoff_and_one_run_lifecycle() {
         1,
         "only exhausted final error remains visible"
     );
-    assert_eq!(entries.iter().filter(|s| matches!(&s.entry, Entry::Message { message: AgentMessage::Llm(Message::Assistant(a)), .. } if a.stop_reason == StopReason::Error)).count(), 4);
+    assert_eq!(entries.iter().filter(|s| matches!(&*s.entry, Entry::Message { message: AgentMessage::Llm(Message::Assistant(a)), .. } if a.stop_reason == StopReason::Error)).count(), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -675,7 +684,7 @@ async fn dropping_prompt_future_then_aborting_backoff_releases_the_run() {
     wait_end(&session).await;
     assert_eq!(api.requests().len(), 1);
     assert!(raw(&session).await.iter().any(|s| matches!(
-        s.entry,
+        *s.entry,
         Entry::RunEnd {
             outcome: axo::RunOutcome::Aborted,
             ..
@@ -742,7 +751,7 @@ async fn overflow_uses_separate_summary_once_and_never_repeats_successful_tools(
         assert_eq!(
             entries
                 .iter()
-                .filter(|s| matches!(s.entry, Entry::Compaction { .. }))
+                .filter(|s| matches!(*s.entry, Entry::Compaction { .. }))
                 .count(),
             1
         );
@@ -794,7 +803,7 @@ async fn silent_stop_without_calls_is_kept_and_not_answered_again() {
     assert_eq!(markers(&entries), (1, 1));
     let answer_id = entries
         .iter()
-        .find_map(|s| match &s.entry {
+        .find_map(|s| match &*s.entry {
             Entry::Message {
                 base,
                 message: AgentMessage::Llm(Message::Assistant(a)),
@@ -805,11 +814,11 @@ async fn silent_stop_without_calls_is_kept_and_not_answered_again() {
             _ => None,
         })
         .unwrap();
-    assert!(!entries.iter().any(|s| matches!(&s.entry, Entry::ContextEdit { target_id, replacement: None, .. } if target_id == answer_id)));
+    assert!(!entries.iter().any(|s| matches!(&*s.entry, Entry::ContextEdit { target_id, replacement: None, .. } if target_id == answer_id)));
     assert!(
         entries
             .iter()
-            .any(|s| matches!(s.entry, Entry::Compaction { .. }))
+            .any(|s| matches!(*s.entry, Entry::Compaction { .. }))
     );
 }
 
@@ -848,7 +857,7 @@ async fn aborting_hanging_summary_has_no_checkpoint_and_no_stuck_busy_state() {
         !raw(&session)
             .await
             .iter()
-            .any(|s| matches!(s.entry, Entry::Compaction { .. }))
+            .any(|s| matches!(*s.entry, Entry::Compaction { .. }))
     );
     assert_eq!(session.prompt("next").await.unwrap(), RunOutcome::Done);
     assert_eq!(markers(&raw(&session).await), (2, 2));
@@ -893,12 +902,12 @@ async fn shutdown_after_hide_resumes_pending_retry_without_refreshing_budget_or_
     assert_eq!(
         entries
             .iter()
-            .filter(|s| matches!(s.entry, Entry::Submission { .. }))
+            .filter(|s| matches!(*s.entry, Entry::Submission { .. }))
             .count(),
         1
     );
     assert!(entries.iter().any(|s| matches!(
-        s.entry,
+        *s.entry,
         Entry::RunEnd {
             outcome: axo::RunOutcome::Failed,
             ..
@@ -950,7 +959,7 @@ async fn retry_success_has_one_agent_start_and_end_and_consumes_followup_once() 
     assert_eq!(
         entries
             .iter()
-            .filter(|s| matches!(s.entry, Entry::Submission { .. }))
+            .filter(|s| matches!(*s.entry, Entry::Submission { .. }))
             .count(),
         2
     );
@@ -958,7 +967,7 @@ async fn retry_success_has_one_agent_start_and_end_and_consumes_followup_once() 
         entries
             .iter()
             .filter(|s| matches!(
-                &s.entry,
+                &*s.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::User(_)),
                     submission_id: Some(_),
@@ -1003,7 +1012,7 @@ async fn shutdown_after_overflow_checkpoint_reuses_it_and_preserves_queued_input
         raw(&session)
             .await
             .iter()
-            .filter(|entry| matches!(entry.entry, Entry::Compaction { .. }))
+            .filter(|entry| matches!(*entry.entry, Entry::Compaction { .. }))
             .count(),
         1,
         "the fourth request must follow a committed recovery checkpoint, not a rejected summary"
@@ -1036,7 +1045,7 @@ async fn shutdown_after_overflow_checkpoint_reuses_it_and_preserves_queued_input
     assert_eq!(
         entries
             .iter()
-            .filter(|s| matches!(s.entry, Entry::Compaction { .. }))
+            .filter(|s| matches!(*s.entry, Entry::Compaction { .. }))
             .count(),
         1,
         "completed recovery checkpoint must not be regenerated"
@@ -1044,7 +1053,7 @@ async fn shutdown_after_overflow_checkpoint_reuses_it_and_preserves_queued_input
     assert_eq!(
         entries
             .iter()
-            .filter(|s| matches!(s.entry, Entry::Submission { .. }))
+            .filter(|s| matches!(*s.entry, Entry::Submission { .. }))
             .count(),
         2
     );
@@ -1052,7 +1061,7 @@ async fn shutdown_after_overflow_checkpoint_reuses_it_and_preserves_queued_input
         entries
             .iter()
             .filter(|s| matches!(
-                &s.entry,
+                &*s.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::User(_)),
                     submission_id: Some(_),
@@ -1143,7 +1152,7 @@ async fn reopening_silent_stop_reuses_only_completed_maintenance() {
             raw(&session)
                 .await
                 .iter()
-                .any(|seq| matches!(seq.entry, Entry::Compaction { .. }))
+                .any(|seq| matches!(*seq.entry, Entry::Compaction { .. }))
         );
         session.shutdown().await;
         drop(session);
@@ -1164,7 +1173,7 @@ async fn reopening_silent_stop_reuses_only_completed_maintenance() {
         let entries = raw(&session).await;
         assert_eq!(markers(&entries), (1, 1));
         assert!(entries.iter().any(|seq| matches!(
-            seq.entry,
+            *seq.entry,
             Entry::RunEnd {
                 outcome: axo::RunOutcome::Done,
                 ..
@@ -1173,7 +1182,7 @@ async fn reopening_silent_stop_reuses_only_completed_maintenance() {
         assert_eq!(
             entries
                 .iter()
-                .filter(|seq| matches!(seq.entry, Entry::Compaction { .. }))
+                .filter(|seq| matches!(*seq.entry, Entry::Compaction { .. }))
                 .count(),
             1
         );
@@ -1220,7 +1229,7 @@ async fn reopening_old_terminal_response_uses_new_identity_before_classification
         let entries = raw(&session).await;
         assert_eq!(markers(&entries), (1, 1));
         assert!(entries.iter().any(|seq| matches!(
-            seq.entry,
+            *seq.entry,
             Entry::RunEnd {
                 outcome: axo::RunOutcome::Done,
                 ..

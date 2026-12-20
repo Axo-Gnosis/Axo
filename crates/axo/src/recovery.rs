@@ -78,7 +78,7 @@ pub(crate) fn failure_state(
         .rev()
         .copied()
         .find(|&at| {
-            matches!(&entries[at].entry,
+            matches!(&*entries[at].entry,
                 Entry::Message { message: AgentMessage::Llm(Message::Assistant(saved)), .. }
                     if saved == response
             )
@@ -99,7 +99,7 @@ pub(crate) fn failure_state(
         if index == at {
             break;
         }
-        match &entries[index].entry {
+        match &*entries[index].entry {
             Entry::RunStart { .. }
             | Entry::Message {
                 message: AgentMessage::Llm(Message::User(_)),
@@ -160,14 +160,13 @@ pub(crate) fn checkpoint_completed(
     let prefix = project(&entries[..end], None);
     let before = compaction::estimate(&prefix);
     let after = compaction::estimate(projection);
-    let checkpoint = projection
-        .path()
-        .iter()
-        .any(|&index| index > state.at && matches!(entries[index].entry, Entry::Compaction { .. }));
+    let checkpoint = projection.path().iter().any(|&index| {
+        index > state.at && matches!(*entries[index].entry, Entry::Compaction { .. })
+    });
     let clearing = projection.path().iter().any(|&index| {
         index > state.at
             && matches!(
-                entries[index].entry,
+                *entries[index].entry,
                 Entry::ContextEdit {
                     replacement: Some(_),
                     ..
@@ -235,15 +234,15 @@ pub enum RecoveryPlan {
 fn unconsumed_submissions(entries: &[SeqEntry]) -> impl Iterator<Item = (bool, &SeqEntry)> {
     let end = entries
         .iter()
-        .rposition(|seq| matches!(seq.entry, Entry::RunEnd { .. }));
+        .rposition(|seq| matches!(*seq.entry, Entry::RunEnd { .. }));
     let since = end.map_or(0, |index| index + 1);
-    let held: HashSet<&str> = match end.map(|index| &entries[index].entry) {
+    let held: HashSet<&str> = match end.map(|index| &*entries[index].entry) {
         Some(Entry::RunEnd { queued, .. }) => queued.iter().map(String::as_str).collect(),
         _ => HashSet::new(),
     };
     let consumed: HashSet<&str> = entries
         .iter()
-        .filter_map(|seq| match &seq.entry {
+        .filter_map(|seq| match &*seq.entry {
             Entry::Message {
                 submission_id: Some(id),
                 ..
@@ -257,7 +256,7 @@ fn unconsumed_submissions(entries: &[SeqEntry]) -> impl Iterator<Item = (bool, &
     entries
         .iter()
         .enumerate()
-        .filter_map(move |(index, seq)| match &seq.entry {
+        .filter_map(move |(index, seq)| match &*seq.entry {
             Entry::Submission { submission_id, .. }
                 if !consumed.contains(submission_id.as_str()) =>
             {
@@ -276,14 +275,14 @@ fn open_run<'a>(entries: &'a [SeqEntry], projection: &Projection) -> Option<(usi
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(index, seq)| match &seq.entry {
+        .find_map(|(index, seq)| match &*seq.entry {
             Entry::RunStart { run_id, .. } => Some((index, run_id)),
             _ => None,
         })
         .filter(|(start, run_id)| {
             projection.path().contains(start)
                 && !entries[start + 1..].iter().any(
-                    |seq| matches!(&seq.entry, Entry::RunEnd { run_id: end, .. } if end == *run_id),
+                    |seq| matches!(&*seq.entry, Entry::RunEnd { run_id: end, .. } if end == *run_id),
                 )
         })
 }
@@ -311,7 +310,7 @@ pub fn plan_recovery(
         .map(|(held, seq)| {
             wake |= !held
                 && matches!(
-                    &seq.entry,
+                    &*seq.entry,
                     Entry::Submission {
                         kind: SubmissionKind::Prompt | SubmissionKind::Mail,
                         ..
@@ -341,7 +340,7 @@ pub fn plan_recovery(
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(at, seq)| match &seq.entry {
+        .find_map(|(at, seq)| match &*seq.entry {
             Entry::Message {
                 base,
                 message: AgentMessage::Llm(Message::Assistant(response)),
@@ -362,7 +361,7 @@ pub fn plan_recovery(
             );
         let later_input = run[at + 1..].iter().any(|seq| {
             matches!(
-                &seq.entry,
+                &*seq.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::User(_)) | AgentMessage::Custom(_),
                     ..
@@ -377,7 +376,7 @@ pub fn plan_recovery(
             } else {
                 let unanswered = response.tool_calls().any(|call| {
                     !run[at + 1..].iter().any(|seq| {
-                        matches!(&seq.entry,
+                        matches!(&*seq.entry,
                             Entry::Message {
                                 message: AgentMessage::Llm(Message::ToolResult(result)),
                                 ..
@@ -417,8 +416,8 @@ pub fn plan_recovery(
     let restarts_without_progress = run
         .iter()
         .rev()
-        .take_while(|seq| !matches!(seq.entry, Entry::Message { .. }))
-        .filter(|seq| matches!(&seq.entry, Entry::RunResumed { run_id, .. } if is_own(run_id)))
+        .take_while(|seq| !matches!(*seq.entry, Entry::Message { .. }))
+        .filter(|seq| matches!(&*seq.entry, Entry::RunResumed { run_id, .. } if is_own(run_id)))
         .count();
     if restarts_without_progress >= RESTART_LIMIT {
         return RecoveryPlan::Park {
@@ -428,7 +427,7 @@ pub fn plan_recovery(
     }
     let resumes = run
         .iter()
-        .filter(|seq| matches!(&seq.entry, Entry::RunResumed { run_id, .. } if is_own(run_id)))
+        .filter(|seq| matches!(&*seq.entry, Entry::RunResumed { run_id, .. } if is_own(run_id)))
         .count();
     let attempt = u32::try_from(resumes).map_or(u32::MAX, |n| n.saturating_add(1));
     if let Some(response_id) = recover {
@@ -470,6 +469,7 @@ mod tests {
     use axo_ai::ProviderFailure;
     use axo_ai::testing::{reply_text, scripted_model};
     use axo_ai::{AssistantBlock, JsonMap, ToolResultMessage, UserBlock, UserMessage, now_ms};
+    use std::sync::Arc;
 
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall {
@@ -504,7 +504,7 @@ mod tests {
                 .map(|id| EntryId(id.to_owned()));
             let entry = SeqEntry {
                 seq,
-                entry: entry(EntryBase::new(EntryId(format!("e{seq}")), parent)),
+                entry: Arc::new(entry(EntryBase::new(EntryId(format!("e{seq}")), parent))),
             };
             self.entries.push(entry.clone());
             entry

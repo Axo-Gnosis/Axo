@@ -866,7 +866,7 @@ fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistr
                 .view()
                 .entries
                 .iter()
-                .any(|entry| matches!(entry.entry, Entry::RunStart { .. }));
+                .any(|entry| matches!(*entry.entry, Entry::RunStart { .. }));
             if !started {
                 if let Err(error) = jobs
                     .child_message(

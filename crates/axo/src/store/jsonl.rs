@@ -144,7 +144,10 @@ fn parse_entry(path: &Path, seq: u64, line: &[u8]) -> Option<SeqEntry> {
         return None;
     }
     match serde_json::from_slice::<Entry>(line) {
-        Ok(entry) => Some(SeqEntry { seq, entry }),
+        Ok(entry) => Some(SeqEntry {
+            seq,
+            entry: Arc::new(entry),
+        }),
         Err(err) => {
             tracing::warn!(path = %path.display(), seq, %err, "skipping malformed session line");
             None
@@ -535,7 +538,10 @@ impl SessionWriter for JsonlWriter {
         if self.file.is_none() && !entry.persists_session() {
             self.pending.extend_from_slice(&line);
             self.next_seq += 1;
-            return Ok(SeqEntry { seq, entry });
+            return Ok(SeqEntry {
+                seq,
+                entry: Arc::new(entry),
+            });
         }
         let path = self.path.clone();
         let file = match &self.file {
@@ -566,7 +572,10 @@ impl SessionWriter for JsonlWriter {
         })
         .await?;
         self.next_seq += 1;
-        Ok(SeqEntry { seq, entry })
+        Ok(SeqEntry {
+            seq,
+            entry: Arc::new(entry),
+        })
     }
 
     fn path(&self) -> &Path {
@@ -624,7 +633,7 @@ mod tests {
         fs::write(&path, &file).unwrap();
         let (_, expected, _) = parse(&path, file.as_bytes()).unwrap();
         assert_eq!(expected.len(), 3);
-        assert!(matches!(expected[1].entry, Entry::Unknown(_)));
+        assert!(matches!(*expected[1].entry, Entry::Unknown(_)));
 
         let (saved_header, mut seen, more) = store.read_page(&path, None, 1).await.unwrap();
         assert_eq!(saved_header, header);

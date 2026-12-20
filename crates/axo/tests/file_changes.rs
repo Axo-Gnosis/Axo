@@ -55,7 +55,7 @@ async fn call_entry(session: &axo::Session, call_id: &str) -> EntryId {
         .await
         .missed
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::Assistant(reply)),
                 ..
@@ -847,7 +847,7 @@ async fn restore_files_reverts_detects_conflicts_preserves_guard_and_blocks_whil
         .missed
         .iter()
         .find_map(|seq| {
-            matches!(seq.entry, Entry::FileRestore { .. })
+            matches!(*seq.entry, Entry::FileRestore { .. })
                 .then(|| EntryId(seq.entry.id().unwrap().to_owned()))
         })
         .unwrap();
@@ -1409,7 +1409,7 @@ async fn restore_files_guards_shutdown_symlinks_absent_force_rollback_and_lazy_j
     assert!(
         entries
             .iter()
-            .any(|seq| matches!(&seq.entry, Entry::FileRestore { changes, .. } if changes.len() == 1 && changes[0].deleted))
+            .any(|seq| matches!(&*seq.entry, Entry::FileRestore { changes, .. } if changes.len() == 1 && changes[0].deleted))
     );
 
     // 3. Reopen: ExpectedDisk::Absent reverts deletion; force: true overwrites drift; symlinks rejected; mid-batch error rolls back.

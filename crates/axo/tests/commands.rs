@@ -29,14 +29,14 @@ async fn entries(session: &Session) -> Vec<SeqEntry> {
 fn submissions(entries: &[SeqEntry]) -> usize {
     entries
         .iter()
-        .filter(|s| matches!(s.entry, Entry::Submission { .. }))
+        .filter(|s| matches!(*s.entry, Entry::Submission { .. }))
         .count()
 }
 
 fn model_changes(entries: &[SeqEntry]) -> Vec<String> {
     entries
         .iter()
-        .filter_map(|s| match &s.entry {
+        .filter_map(|s| match &*s.entry {
             Entry::ModelChange { model_id, .. } => Some(model_id.clone()),
             _ => None,
         })
@@ -47,7 +47,7 @@ fn model_changes(entries: &[SeqEntry]) -> Vec<String> {
 fn user_texts(entries: &[SeqEntry]) -> Vec<String> {
     entries
         .iter()
-        .filter_map(|s| match &s.entry {
+        .filter_map(|s| match &*s.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::User(user)),
                 submission_id: Some(_),

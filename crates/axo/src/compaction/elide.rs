@@ -73,7 +73,7 @@ pub(crate) fn prepare(
         projection
             .sources
             .iter()
-            .filter_map(|source| match &entries[source.entry_index].entry {
+            .filter_map(|source| match &*entries[source.entry_index].entry {
                 Entry::Message { base, .. } | Entry::CustomMessage { base, .. } => {
                     Some((&base.id, &source.messages))
                 }

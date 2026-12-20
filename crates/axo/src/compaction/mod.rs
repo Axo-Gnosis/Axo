@@ -333,7 +333,7 @@ pub(crate) fn prepare_compaction(
 ) -> Result<PreparedCompaction, Error> {
     let sources = &projection.sources;
     let messages = |at: usize| &projection.messages[sources[at].messages.clone()];
-    let entry = |at: usize| &entries[sources[at].entry_index].entry;
+    let entry = |at: usize| &*entries[sources[at].entry_index].entry;
     let previous = (0..sources.len())
         .find(|&at| matches!(entry(at), Entry::Compaction { .. }) && !messages(at).is_empty());
     let start = previous.map_or(0, |at| at + 1);
@@ -532,7 +532,7 @@ pub(crate) fn prepare_branch(
             .flat_map(|source| &projection.messages[source.messages.clone()]),
         selected
             .iter()
-            .map(|source| &entries[source.entry_index].entry),
+            .map(|source| &*entries[source.entry_index].entry),
     );
     Some((history, history_tokens, files))
 }

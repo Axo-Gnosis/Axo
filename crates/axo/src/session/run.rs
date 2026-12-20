@@ -164,7 +164,7 @@ impl SessionHooks {
             for index in path.iter().copied().filter(|&index| index >= at) {
                 if index > at
                     && matches!(
-                        &view.entries[index].entry,
+                        &*view.entries[index].entry,
                         Entry::Message {
                             message: AgentMessage::Llm(Message::Assistant(_)),
                             ..
@@ -173,7 +173,7 @@ impl SessionHooks {
                 {
                     break;
                 }
-                let entry = &view.entries[index].entry;
+                let entry = &*view.entries[index].entry;
                 if (index == at
                     || matches!(entry,
                         Entry::Message { message: AgentMessage::Llm(Message::ToolResult(result)), .. }

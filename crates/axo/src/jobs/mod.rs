@@ -698,7 +698,7 @@ fn interrupted_script_files(entries: &[SeqEntry], session_id: &str, id: JobId) -
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(at, seq)| match &seq.entry {
+        .find_map(|(at, seq)| match &*seq.entry {
             Entry::JobStart {
                 session_id: owner,
                 job_id,
@@ -713,7 +713,7 @@ fn interrupted_script_files(entries: &[SeqEntry], session_id: &str, id: JobId) -
     // Preserve access order so a later write or read can supersede an earlier hash.
     entries[start + 1..]
         .iter()
-        .flat_map(|seq| match &seq.entry {
+        .flat_map(|seq| match &*seq.entry {
             Entry::NestedToolCall {
                 root_call_id,
                 details,
@@ -753,7 +753,7 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
     let mut delivered = HashSet::new();
     let mut ended = HashMap::new();
     for SeqEntry { entry, .. } in entries {
-        match entry {
+        match &**entry {
             Entry::JobStart {
                 base,
                 call_id,

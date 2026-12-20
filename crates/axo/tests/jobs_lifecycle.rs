@@ -30,7 +30,7 @@ fn bash_options(dir: &Path) -> SessionOptions {
 fn job_ends(entries: &[SeqEntry]) -> Vec<(String, String)> {
     entries
         .iter()
-        .filter_map(|seq| match &seq.entry {
+        .filter_map(|seq| match &*seq.entry {
             Entry::JobEnd { job_id, text, .. } => Some((job_id.clone(), text.clone())),
             _ => None,
         })
@@ -85,7 +85,7 @@ async fn stop_latch_defers_delivery_to_the_next_prompt() {
         within(async {
             loop {
                 if let SessionEvent::Entry(seq) = &*events.recv().await.unwrap()
-                    && matches!(seq.entry, Entry::JobEnd { .. })
+                    && matches!(*seq.entry, Entry::JobEnd { .. })
                 {
                     return;
                 }
@@ -103,7 +103,7 @@ async fn stop_latch_defers_delivery_to_the_next_prompt() {
     let entries = session.attach(None).await.missed;
     assert!(
         !entries.iter().any(|seq| matches!(
-            &seq.entry,
+            &*seq.entry,
             Entry::Message { delivered_jobs, .. } if !delivered_jobs.is_empty()
         )),
         "nothing is delivered before the next prompt"

@@ -93,7 +93,7 @@ pub(crate) async fn pack(
                 child_session_id,
                 child_path,
                 ..
-            } = &seq.entry
+            } = &*seq.entry
                 && session_id == &header.id
                 && seen.insert(child_session_id.clone())
             {
@@ -128,7 +128,7 @@ pub(crate) async fn pack(
             let mut data = serde_json::to_vec(header)?;
             data.push(b'\n');
             for seq in entries {
-                serde_json::to_writer(&mut data, &seq.entry)?;
+                serde_json::to_writer(&mut data, &*seq.entry)?;
                 data.push(b'\n');
             }
             append_bytes(&mut tar, &format!("journals/{}.jsonl", header.id), &data)?;
@@ -386,7 +386,7 @@ fn install(
         };
         let note = (old.id == root && old.cwd != cwd).then(|| moved(&old, cwd, &entries));
         for seq in entries {
-            handle.block_on(writer.append(remap(seq.entry, &map)))?;
+            handle.block_on(writer.append(remap(Arc::unwrap_or_clone(seq.entry), &map)))?;
         }
         if let Some(note) = note {
             handle.block_on(writer.append(note))?;

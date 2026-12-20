@@ -387,7 +387,7 @@ pub fn bash_options(dir: &Path) -> SessionOptions {
 pub fn tool_text(entries: &[SeqEntry], call_id: &str) -> String {
     let result = entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..

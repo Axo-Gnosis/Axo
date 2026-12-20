@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axo::{
     ContextReplacement, Entry, EntryBase, EntryId, Header, JsonlStore, NameSource, SeqEntry,
@@ -130,7 +131,10 @@ fn branched_tree() -> Vec<SeqEntry> {
     entries
         .into_iter()
         .zip(0..)
-        .map(|(entry, seq)| SeqEntry { seq, entry })
+        .map(|(entry, seq)| SeqEntry {
+            seq,
+            entry: Arc::new(entry),
+        })
         .collect()
 }
 
@@ -207,7 +211,10 @@ fn context_edit_replacement_patches_the_target() {
     ]
     .into_iter()
     .zip(0..)
-    .map(|(entry, seq)| SeqEntry { seq, entry })
+    .map(|(entry, seq)| SeqEntry {
+        seq,
+        entry: Arc::new(entry),
+    })
     .collect();
 
     assert_eq!(
@@ -302,7 +309,7 @@ async fn preserved_users_are_edited_deduplicated_and_keep_provenance_on_reopen()
         .await
         .unwrap();
     for seq in &reopened {
-        fork.append(seq.entry.clone()).await.unwrap();
+        fork.append((*seq.entry).clone()).await.unwrap();
     }
     let fork_path = fork.path().to_owned();
     drop(fork);
@@ -347,7 +354,7 @@ fn equal_timestamp_edits_invalidate_only_earlier_projected_usage_and_apply_borro
         }
         SeqEntry {
             seq: seq as u64,
-            entry,
+            entry: Arc::new(entry),
         }
     })
     .collect();
@@ -368,7 +375,7 @@ fn equal_timestamp_edits_invalidate_only_earlier_projected_usage_and_apply_borro
     };
     assert_eq!(usage(&projection.messages[1]), Default::default());
     assert_eq!(usage(&projection.messages[2]).input, 123);
-    if let Entry::Message { message, .. } = &entries[1].entry {
+    if let Entry::Message { message, .. } = &*entries[1].entry {
         assert_eq!(
             usage(message).cost.unwrap().total,
             4.5,
@@ -457,11 +464,11 @@ async fn torn_final_line_is_repaired_on_open() {
         vec![
             SeqEntry {
                 seq: 0,
-                entry: originals[0].clone()
+                entry: Arc::new(originals[0].clone())
             },
             SeqEntry {
                 seq: 1,
-                entry: originals[1].clone()
+                entry: Arc::new(originals[1].clone())
             },
         ]
     );
@@ -485,7 +492,7 @@ async fn torn_final_line_is_repaired_on_open() {
         reread.last(),
         Some(&SeqEntry {
             seq: 2,
-            entry: next
+            entry: Arc::new(next)
         })
     );
 }
@@ -550,7 +557,7 @@ fn skipped_incremental_updates_and_checkpoint_snapshot_match_full_projection() {
     }
     entries.push(SeqEntry {
         seq: entries.len() as u64,
-        entry: checkpoint,
+        entry: Arc::new(checkpoint),
     });
     projection.apply(&entries);
     assert_eq!(projection, project(&entries, None));

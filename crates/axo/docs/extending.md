@@ -503,7 +503,7 @@ Emitted by `attach().events` (`broadcast::Receiver<Arc<SessionEvent>>`; every re
 | :--- | :--- | :--- |
 | `Agent(AgentEvent)` | `AgentEvent` | Passthrough of stateful turn loop events (model streaming, tool call execution, message completions) |
 | `Activity` | `Activity { running: bool, maintenance: Option<MaintenanceKind> }` | Authoritative session ownership state (run, maintenance, or navigation), synchronized with attach; not an idle reservation |
-| `Entry(SeqEntry)` | `SeqEntry` | New entry persisted to the session store |
+| `Entry(SeqEntry)` | `SeqEntry` | New entry persisted to the session store; its `Arc<Entry>` is the same allocation the journal and later attach snapshots hold |
 | `QueueChanged` | — | Refresh the live queued inputs; see [Queued input for hosts](#queued-input-for-hosts) |
 | `QuestionPending` | `call_id: String`, `blocks: Vec<AskBlock>` | An `ask` tool call needs user input; see [Ask documents for hosts](#ask-documents-for-hosts) |
 | `QuestionResolved` | `call_id: String` | A pending question was answered, dismissed, timed out, or settled by a queued steer |

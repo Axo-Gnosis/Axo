@@ -138,7 +138,7 @@ async fn quiet_host_message_waits_for_a_prompt_and_survives_reopening_once() {
         assert!(
             idle.missed
                 .iter()
-                .all(|seq| !matches!(seq.entry, Entry::RunStart { .. }))
+                .all(|seq| !matches!(*seq.entry, Entry::RunStart { .. }))
         );
         assert!(host.api.requests().is_empty());
 
@@ -159,7 +159,7 @@ async fn quiet_host_message_waits_for_a_prompt_and_survives_reopening_once() {
         assert!(
             idle.missed
                 .iter()
-                .all(|seq| !matches!(seq.entry, Entry::RunStart { .. }))
+                .all(|seq| !matches!(*seq.entry, Entry::RunStart { .. }))
         );
         assert!(host.api.requests().is_empty());
 
@@ -190,7 +190,7 @@ async fn quiet_host_message_waits_for_a_prompt_and_survives_reopening_once() {
         let entries = session.attach(None).await.missed;
         let customs: Vec<_> = entries
             .iter()
-            .filter_map(|seq| match &seq.entry {
+            .filter_map(|seq| match &*seq.entry {
                 Entry::Message {
                     message: AgentMessage::Custom(custom),
                     submission_id,
@@ -257,7 +257,7 @@ async fn input_queued_when_a_run_stops_survives_reopening() {
             .await
             .missed
             .iter()
-            .find_map(|seq| match &seq.entry {
+            .find_map(|seq| match &*seq.entry {
                 Entry::RunEnd { queued, .. } => Some(queued.len()),
                 _ => None,
             });
@@ -283,7 +283,7 @@ async fn input_queued_when_a_run_stops_survives_reopening() {
             entries
                 .iter()
                 .filter(|seq| {
-                    matches!(&seq.entry, Entry::Message { message, submission_id: Some(_), .. } if pred(message))
+                    matches!(&*seq.entry, Entry::Message { message, submission_id: Some(_), .. } if pred(message))
                 })
                 .count()
         };
@@ -536,7 +536,7 @@ async fn stop_during_submission_holds_later_job_result() {
         attached
             .missed
             .iter()
-            .filter_map(|seq| match &seq.entry {
+            .filter_map(|seq| match &*seq.entry {
                 Entry::Message { delivered_jobs, .. } => Some(delivered_jobs),
                 _ => None,
             })
@@ -643,7 +643,7 @@ async fn unsuccessful_preparation_wakes_accepted_input() {
             let attached = session.attach(None).await;
             assert!(attached.live.queued.is_empty());
             assert_eq!(attached.missed.iter().filter(|seq| {
-                matches!(&seq.entry, Entry::Message { submission_id: Some(id), .. } if *id == queued[0].submission_id)
+                matches!(&*seq.entry, Entry::Message { submission_id: Some(id), .. } if *id == queued[0].submission_id)
             }).count(), 1);
             session.shutdown().await;
         }
@@ -700,7 +700,7 @@ async fn failed_withdrawal_preserves_queue_order() {
             !attached
                 .missed
                 .iter()
-                .any(|seq| matches!(seq.entry, Entry::SubmissionWithdrawn { .. }))
+                .any(|seq| matches!(*seq.entry, Entry::SubmissionWithdrawn { .. }))
         );
         session.abort();
         assert_eq!(
@@ -767,7 +767,7 @@ async fn withdrawn_input_is_never_delivered() {
             .missed
             .iter()
             .filter(|seq| {
-                matches!(&seq.entry, Entry::SubmissionWithdrawn { submission_id, .. } if *submission_id == id)
+                matches!(&*seq.entry, Entry::SubmissionWithdrawn { submission_id, .. } if *submission_id == id)
             })
             .count();
         assert_eq!(tombstones, 1);
@@ -837,7 +837,7 @@ async fn reopened_session_writes_a_file_it_read_before() {
     let (_, entries) = axo.open_session_read(&path).await.unwrap();
     let result = entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -898,7 +898,7 @@ async fn stranded_prompt_runs_when_the_session_reopens() {
     // The resumed run may have settled already: its `run_end` follows the submission.
     let is_done = |seq: &SeqEntry| {
         matches!(
-            seq.entry,
+            *seq.entry,
             Entry::RunEnd {
                 outcome: axo::RunOutcome::Done,
                 ..
@@ -909,7 +909,7 @@ async fn stranded_prompt_runs_when_the_session_reopens() {
         .missed
         .iter()
         .position(|seq| {
-            matches!(&seq.entry, Entry::Submission { submission_id, .. } if submission_id == "s-stranded")
+            matches!(&*seq.entry, Entry::Submission { submission_id, .. } if submission_id == "s-stranded")
         })
         .expect("the stranded submission");
     if !attach.missed[submitted..].iter().any(is_done) {
@@ -930,7 +930,7 @@ async fn stranded_prompt_runs_when_the_session_reopens() {
     let user = entries
         .iter()
         .position(|seq| {
-            matches!(&seq.entry, Entry::Message {
+            matches!(&*seq.entry, Entry::Message {
                 message: AgentMessage::Llm(Message::User(user)),
                 submission_id: Some(id),
                 ..
@@ -939,7 +939,7 @@ async fn stranded_prompt_runs_when_the_session_reopens() {
         })
         .expect("the stranded prompt's message");
     assert!(
-        entries[user..].iter().any(|seq| matches!(&seq.entry, Entry::Message {
+        entries[user..].iter().any(|seq| matches!(&*seq.entry, Entry::Message {
             message: AgentMessage::Llm(Message::Assistant(assistant)),
             ..
         } if matches!(assistant.content.as_slice(), [AssistantBlock::Text { text, .. }] if text == "two"))),
@@ -1075,7 +1075,7 @@ async fn summarized_navigation_uses_effective_branch_and_preserves_live_selectio
     let entries = session.attach(None).await.missed;
     let branch_id = entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::BranchSummary {
                 base,
                 from_id,
@@ -1093,7 +1093,7 @@ async fn summarized_navigation_uses_effective_branch_and_preserves_live_selectio
     assert_eq!(
         entries
             .iter()
-            .filter(|seq| matches!(seq.entry, Entry::BranchSummary { .. }))
+            .filter(|seq| matches!(*seq.entry, Entry::BranchSummary { .. }))
             .count(),
         1
     );
@@ -1140,7 +1140,7 @@ async fn summarized_navigation_uses_effective_branch_and_preserves_live_selectio
     .await
     .unwrap();
     let plain = reopened.attach(None).await.missed;
-    assert!(plain.iter().any(|seq| matches!(&seq.entry, Entry::Leaf { base } if base.parent_id.as_ref() == Some(&destination))));
+    assert!(plain.iter().any(|seq| matches!(&*seq.entry, Entry::Leaf { base } if base.parent_id.as_ref() == Some(&destination))));
     assert_eq!(api.requests().len(), 2, "plain navigation never summarizes");
 }
 
@@ -1202,7 +1202,7 @@ async fn failed_cancelled_and_oversized_navigation_do_not_move_the_leaf() {
         assert!(
             !after.missed[before.len()..]
                 .iter()
-                .any(|seq| matches!(seq.entry, Entry::Leaf { .. } | Entry::BranchSummary { .. })),
+                .any(|seq| matches!(*seq.entry, Entry::Leaf { .. } | Entry::BranchSummary { .. })),
             "{scenario} must not move"
         );
         assert!(after.live.maintenance.is_none());
@@ -1358,20 +1358,16 @@ async fn tool_policies_block_bash_in_sessions_and_forks_before_later_policies() 
         let call_index = entries
             .iter()
             .position(|seq| {
-                matches!(&seq.entry, Entry::Message {
+                matches!(&*seq.entry, Entry::Message {
                 message: AgentMessage::Llm(Message::Assistant(message)),
                 ..
             } if message.tool_calls().any(|call| call.id == call_id))
             })
             .expect("journal contains the tool call");
-        let Some(SeqEntry {
-            entry:
-                Entry::Message {
-                    message: AgentMessage::Llm(Message::ToolResult(result)),
-                    ..
-                },
+        let Some(Entry::Message {
+            message: AgentMessage::Llm(Message::ToolResult(result)),
             ..
-        }) = entries.get(call_index + 1)
+        }) = entries.get(call_index + 1).map(|seq| &*seq.entry)
         else {
             panic!("the tool result must immediately follow its call in the journal");
         };
@@ -1427,7 +1423,7 @@ async fn tool_policies_block_bash_in_sessions_and_forks_before_later_policies() 
     let leaf = entries
         .iter()
         .rev()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message {
                 base,
                 message: AgentMessage::Llm(Message::Assistant(_)),
@@ -1643,7 +1639,7 @@ async fn idle_root_warms_once_and_journals_cache_warm() {
     assert!(
         !entries[warms[0]..]
             .iter()
-            .any(|seq| matches!(seq.entry, Entry::Message { .. })),
+            .any(|seq| matches!(*seq.entry, Entry::Message { .. })),
         "a warm is never a turn"
     );
     session.shutdown().await;

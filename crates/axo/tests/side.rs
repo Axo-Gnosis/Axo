@@ -38,7 +38,7 @@ fn assistant_text(message: &Message) -> Option<String> {
 
 fn side_id(entry: &Option<axo::SeqEntry>) -> EntryId {
     let seq = entry.as_ref().expect("a recorded side entry");
-    assert!(matches!(seq.entry, Entry::Side { .. }), "{seq:?}");
+    assert!(matches!(*seq.entry, Entry::Side { .. }), "{seq:?}");
     EntryId(seq.entry.id().unwrap().to_owned())
 }
 
@@ -110,7 +110,7 @@ async fn side_requests_reuse_the_live_request_thread_and_stay_out_of_context() {
     assert_eq!(
         copied
             .iter()
-            .filter(|seq| matches!(seq.entry, Entry::Side { .. }))
+            .filter(|seq| matches!(*seq.entry, Entry::Side { .. }))
             .count(),
         2,
         "forks copy side entries"

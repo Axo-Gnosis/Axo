@@ -122,7 +122,7 @@ fn subtree_usage<'a>(
         let mut usage = entries_usage(&entries);
         if depth < max_depth {
             // Only children this session owns; a fork's copied `child_start`s are its source's.
-            let children = entries.iter().filter_map(|seq| match &seq.entry {
+            let children = entries.iter().filter_map(|seq| match &*seq.entry {
                 Entry::ChildStart {
                     session_id,
                     child_path,

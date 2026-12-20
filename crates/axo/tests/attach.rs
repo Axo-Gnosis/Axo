@@ -56,6 +56,14 @@ async fn attach_mid_run_returns_missed_entries_live_state_and_next_entry() {
         .collect();
     assert!(!expected.is_empty());
     assert_eq!(attach.missed, expected);
+    // Snapshots share the journal's entries rather than copying the history.
+    assert!(
+        attach
+            .missed
+            .iter()
+            .zip(&expected)
+            .all(|(missed, earlier)| Arc::ptr_eq(&missed.entry, &earlier.entry))
+    );
 
     assert!(attach.live.run_id.is_some());
     let streaming = attach.live.streaming.expect("a partial message");
@@ -71,12 +79,14 @@ async fn attach_mid_run_returns_missed_entries_live_state_and_next_entry() {
             if let SessionEvent::Entry(entry) = &*events.recv().await.unwrap() {
                 assert_eq!(entry.seq, all.last().unwrap().seq + 1);
                 assert!(matches!(
-                    entry.entry,
+                    *entry.entry,
                     Entry::Message {
                         message: AgentMessage::Llm(Message::Assistant(_)),
                         ..
                     }
                 ));
+                let later = session.attach(Some(entry.seq - 1)).await.missed;
+                assert!(Arc::ptr_eq(&later[0].entry, &entry.entry));
                 break;
             }
         }
@@ -109,7 +119,7 @@ async fn attach_after_a_follow_up_submission_sees_it_queued_or_the_queue_change(
                     kind: SubmissionKind::FollowUp,
                     submission_id,
                     ..
-                } = &seq.entry
+                } = &*seq.entry
             {
                 break (seq.seq, submission_id.clone());
             }
@@ -184,11 +194,11 @@ async fn prompt_with_a_repeated_request_id_submits_and_runs_once() {
     assert_eq!(count(|entry| matches!(entry, Entry::Submission { .. })), 1);
     assert_eq!(count(|entry| matches!(entry, Entry::RunStart { .. })), 1);
     assert_eq!(count(|entry| matches!(entry, Entry::RunEnd { .. })), 1);
-    let Entry::Submission { submission_id, .. } = &submission.entry else {
+    let Entry::Submission { submission_id, .. } = &*submission.entry else {
         panic!("a submission entry");
     };
     assert!(entries.iter().any(|seq| matches!(
-        &seq.entry,
+        &*seq.entry,
         Entry::Message { message: AgentMessage::Llm(Message::User(_)), submission_id: Some(id), .. }
             if id == submission_id
     )));

@@ -65,7 +65,7 @@ async fn pack_unpack_moves_a_tree_to_a_new_cwd() {
     assert_eq!(header.cwd, *cwd);
     let (child_id, path) = entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::ChildStart {
                 session_id,
                 child_session_id,
@@ -85,7 +85,7 @@ async fn pack_unpack_moves_a_tree_to_a_new_cwd() {
     assert_eq!(spawned.spawn.unwrap().parent_session_id, header.id);
     let edit = entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -117,7 +117,7 @@ async fn pack_unpack_moves_a_tree_to_a_new_cwd() {
         .unwrap()
         .path();
     assert!(fs::read_to_string(artifact).unwrap().contains("5000"));
-    assert!(matches!(&entries.last().unwrap().entry,
+    assert!(matches!(&*entries.last().unwrap().entry,
         Entry::CustomMessage { custom_type, display: true, .. } if custom_type == "session_moved"));
     to.open_session(&unpacked.path, opts).await.unwrap();
 }
@@ -260,7 +260,7 @@ async fn file_restore_alone_survives_transfer() {
     let unpacked = axo.unpack_session(&archive, cwd).await.unwrap();
     let (_, entries) = axo.open_session_read(&unpacked.path).await.unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].entry, entry);
+    assert_eq!(*entries[0].entry, entry);
 }
 
 #[tokio::test]

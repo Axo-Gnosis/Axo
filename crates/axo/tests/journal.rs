@@ -126,7 +126,7 @@ async fn await_settled(session: &Session) {
                     admitted_jobs,
                     delivered_jobs,
                     ..
-                } = &seq.entry
+                } = &*seq.entry
                 {
                     admitted.extend(admitted_jobs.iter().cloned());
                     delivered.extend(delivered_jobs.iter().cloned());
@@ -258,7 +258,7 @@ async fn a_job_ending_while_its_admission_persists_journals_after_it() {
     assert!(
         !missed
             .iter()
-            .any(|seq| matches!(seq.entry, Entry::JobEnd { .. } | Entry::JobStart { .. })),
+            .any(|seq| matches!(*seq.entry, Entry::JobEnd { .. } | Entry::JobStart { .. })),
         "nothing of the job is visible before its batch commits: {missed:#?}"
     );
     // The result is visible at once, though its `job_end` waits for the admission.
@@ -361,7 +361,7 @@ async fn attach_returns_while_a_write_is_in_flight() {
         !attach
             .missed
             .iter()
-            .any(|seq| matches!(seq.entry, Entry::Submission { .. })),
+            .any(|seq| matches!(*seq.entry, Entry::Submission { .. })),
         "the submission is not written yet"
     );
     assert!(attach.live.running, "the prompt owns the session");

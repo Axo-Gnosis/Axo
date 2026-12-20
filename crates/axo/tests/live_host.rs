@@ -78,7 +78,7 @@ async fn result(session: &Session, call_id: &str) -> (bool, String) {
     let entries: Vec<SeqEntry> = session.attach(None).await.missed;
     entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
                 ..
@@ -237,7 +237,7 @@ async fn tool_policies_swap_between_calls() {
         (true, "blocked by the live policy".into())
     );
     let entries = session.attach(None).await.missed;
-    let details = entries.iter().find_map(|seq| match &seq.entry {
+    let details = entries.iter().find_map(|seq| match &*seq.entry {
         Entry::Message {
             message: AgentMessage::Llm(Message::ToolResult(result)),
             ..
@@ -577,7 +577,7 @@ async fn registered_commands_list_after_modes_and_run_their_handler() {
         .missed
         .iter()
         .rev()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::Message { base, .. } => Some(base.id.clone()),
             _ => None,
         })

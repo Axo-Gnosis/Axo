@@ -335,7 +335,10 @@ mod tests {
         async fn journal(&self, entry: Entry) -> Result<(), crate::Error> {
             let mut entries = lock(&self.0);
             let seq = entries.len() as u64;
-            entries.push(SeqEntry { seq, entry });
+            entries.push(SeqEntry {
+                seq,
+                entry: Arc::new(entry),
+            });
             Ok(())
         }
         fn mail_changed(&self, _: u32) {}
@@ -522,7 +525,7 @@ mod tests {
         admit(&runner.jobs, &host, &cx, Promotion::Async).await;
         let entries = lock(&host.0).clone();
         assert!(
-            matches!(&entries[2].entry, Entry::JobEnd { files, .. } if files == std::slice::from_ref(&record))
+            matches!(&*entries[2].entry, Entry::JobEnd { files, .. } if files == std::slice::from_ref(&record))
         );
         assert_eq!(
             std::fs::read(runner.artifacts.find(0).unwrap()).unwrap(),
@@ -610,7 +613,7 @@ mod tests {
         assert!(runner.jobs.kill(id(), Killer::Model));
         closed(&runner.jobs).await;
         let entries = lock(&host.0);
-        assert!(matches!(&entries[2].entry, Entry::JobEnd { files, .. } if files.is_empty()));
+        assert!(matches!(&*entries[2].entry, Entry::JobEnd { files, .. } if files.is_empty()));
     }
 
     // Obtain a real, agent-owned steering signal without exposing a new test-only API.
@@ -689,7 +692,7 @@ mod tests {
         assert!(runner.jobs.kill(id(), Killer::Model));
         closed(&runner.jobs).await;
         let entries = lock(&host.0);
-        assert!(matches!(&entries[2].entry, Entry::JobEnd {
+        assert!(matches!(&*entries[2].entry, Entry::JobEnd {
             exit: Some(CommandExit::Killed { by: Killer::Model }), text, is_error: true, ..
         } if text == "stopping\n\nScript was stopped (kill bg_1)"));
     }
@@ -784,7 +787,7 @@ mod tests {
             .await
             .unwrap();
         let result = "Script was interrupted when the session closed; it may have partially run. Output so far: artifact://0";
-        assert!(matches!(&lock(&host.0)[0].entry, Entry::JobEnd {
+        assert!(matches!(&*lock(&host.0)[0].entry, Entry::JobEnd {
             exit: Some(CommandExit::Interrupted), text, is_error: true, files, ..
         } if text == result && files == &recovered_files));
         let (job, text) = reopened.get(id()).unwrap();

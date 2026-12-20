@@ -45,13 +45,13 @@ pub(crate) fn page_range(
 pub(crate) fn run_usage(entries: &[SeqEntry], run_id: &str) -> Usage {
     let Some(start) = entries
         .iter()
-        .position(|seq| matches!(&seq.entry, Entry::RunStart { run_id: id, .. } if id == run_id))
+        .position(|seq| matches!(&*seq.entry, Entry::RunStart { run_id: id, .. } if id == run_id))
     else {
         return Usage::default();
     };
     let mut usage = Usage::default();
     for seq in &entries[start + 1..] {
-        match &seq.entry {
+        match &*seq.entry {
             Entry::RunStart { .. } => break,
             Entry::RunEnd { run_id: id, .. } if id == run_id => break,
             Entry::Message {

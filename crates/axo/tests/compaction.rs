@@ -190,7 +190,7 @@ fn artifact_path(session: &Session, n: u64) -> PathBuf {
 fn edits(entries: &[SeqEntry]) -> Vec<&EntryId> {
     entries
         .iter()
-        .filter_map(|s| match &s.entry {
+        .filter_map(|s| match &*s.entry {
             Entry::ContextEdit { target_id, .. } => Some(target_id),
             _ => None,
         })
@@ -199,7 +199,7 @@ fn edits(entries: &[SeqEntry]) -> Vec<&EntryId> {
 fn checkpoints(entries: &[SeqEntry]) -> Vec<&Entry> {
     entries
         .iter()
-        .filter_map(|s| matches!(s.entry, Entry::Compaction { .. }).then_some(&s.entry))
+        .filter_map(|s| matches!(*s.entry, Entry::Compaction { .. }).then_some(&*s.entry))
         .collect()
 }
 
@@ -532,7 +532,7 @@ async fn live_tool_rejection_falls_back_to_separate_without_side_effects() {
     assert!(!options(dir.path()).cwd.join("forbidden").exists());
     let raw = entries(&axo, &session).await;
     assert_eq!(checkpoints(&raw).len(), 1);
-    assert!(!raw.iter().any(|s| matches!(&s.entry, Entry::Message { message: AgentMessage::Llm(Message::ToolResult(r)), .. } if r.tool_call_id == "bad")));
+    assert!(!raw.iter().any(|s| matches!(&*s.entry, Entry::Message { message: AgentMessage::Llm(Message::ToolResult(r)), .. } if r.tool_call_id == "bad")));
 }
 
 #[tokio::test]
@@ -646,7 +646,7 @@ async fn manual_focus_reaches_every_summary_request_and_is_recorded() {
     }
     let raw = entries(&axo, &session).await;
     assert!(raw.iter().any(|s| matches!(
-        &s.entry,
+        &*s.entry,
         Entry::Compaction { reason: Some(CompactionReason::Manual), focus: Some(f), .. } if f == focus
     )));
 }
@@ -751,7 +751,7 @@ async fn large_tool_history_crosses_threshold_then_continues_with_a_real_tool() 
             .iter()
             .any(|m| text(m) == "cedar: next file verified")
     );
-    assert!(raw.iter().any(|s| matches!(&s.entry, Entry::Message { message: AgentMessage::Llm(Message::ToolResult(r)), .. } if r.tool_call_id == "old" && blocks_text(&r.content) == large)));
+    assert!(raw.iter().any(|s| matches!(&*s.entry, Entry::Message { message: AgentMessage::Llm(Message::ToolResult(r)), .. } if r.tool_call_id == "old" && blocks_text(&r.content) == large)));
 }
 
 #[tokio::test]
@@ -1020,7 +1020,7 @@ async fn clearing_counts_marker_overhead_and_uses_the_exact_headroom_boundary() 
             // preserve the original messages in durable history.
             for (id, original) in [(&ids[0], original_user), (&ids[5], original_answer)] {
                 assert!(raw.iter().any(|entry| matches!(
-                    &entry.entry,
+                    &*entry.entry,
                     Entry::Message { base, message: AgentMessage::Llm(message), .. }
                         if &base.id == id && text(message) == original
                 )));
@@ -1276,7 +1276,7 @@ async fn http_provider_ignoring_none_cannot_execute_summary_tools() {
     assert!(!options(dir.path()).cwd.join("http-forbidden").exists());
     let raw = entries(&axo, &session).await;
     assert_eq!(checkpoints(&raw).len(), 1);
-    assert!(!raw.iter().any(|s| matches!(&s.entry, Entry::Message { message: AgentMessage::Llm(Message::ToolResult(r)), .. } if r.tool_call_id == "forbidden")));
+    assert!(!raw.iter().any(|s| matches!(&*s.entry, Entry::Message { message: AgentMessage::Llm(Message::ToolResult(r)), .. } if r.tool_call_id == "forbidden")));
 }
 
 #[tokio::test]
@@ -1496,7 +1496,7 @@ async fn branch_tool_results_neither_require_a_summary_nor_inflate_its_budget() 
             !entries(&axo, &session)
                 .await
                 .iter()
-                .any(|entry| matches!(entry.entry, Entry::BranchSummary { .. }))
+                .any(|entry| matches!(*entry.entry, Entry::BranchSummary { .. }))
         );
     }
 }

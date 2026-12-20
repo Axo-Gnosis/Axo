@@ -151,7 +151,7 @@ async fn last_seq(session: &Session) -> u64 {
 
 /// Waits for a run that ends after `after`, without missing one that already ended.
 async fn await_run_end(session: &Session, after: u64) {
-    let is_end = |seq: &SeqEntry| matches!(seq.entry, Entry::RunEnd { .. });
+    let is_end = |seq: &SeqEntry| matches!(*seq.entry, Entry::RunEnd { .. });
     let mut attach = session.attach(Some(after)).await;
     if attach.missed.iter().any(is_end) {
         return;
@@ -234,7 +234,7 @@ async fn command_events_are_ordered_across_attach() {
                     ));
                     break info.clone();
                 }
-                SessionEvent::Entry(seq) if matches!(seq.entry, Entry::JobEnd { .. }) => {
+                SessionEvent::Entry(seq) if matches!(*seq.entry, Entry::JobEnd { .. }) => {
                     panic!("job_end preceded the running row")
                 }
                 _ => {}
@@ -249,7 +249,7 @@ async fn command_events_are_ordered_across_attach() {
         loop {
             match &*events.recv().await.unwrap() {
                 SessionEvent::Entry(seq) => {
-                    if let Entry::JobEnd { job_id, exit, .. } = &seq.entry {
+                    if let Entry::JobEnd { job_id, exit, .. } = &*seq.entry {
                         assert_eq!(job_id, "bg_1");
                         assert_eq!(*exit, Some(CommandExit::Exited { code: 0 }));
                         ended = true;
@@ -631,7 +631,7 @@ async fn host_command_is_listed_and_delivered_once() {
     assert!(matches!(&jobs[0].kind, JobKind::Command { command, .. } if command == "late"));
     let first_end = entries
         .iter()
-        .find(|entry| matches!(entry.entry, Entry::RunEnd { .. }))
+        .find(|entry| matches!(*entry.entry, Entry::RunEnd { .. }))
         .unwrap()
         .seq;
     await_run_end(&session, first_end).await;
@@ -1111,7 +1111,7 @@ async fn host_job_api_reports_and_kills() {
     assert_eq!(jobs_from_entries(&header, &entries), session.jobs());
     let end = entries
         .iter()
-        .find_map(|seq| match &seq.entry {
+        .find_map(|seq| match &*seq.entry {
             Entry::JobEnd { text, exit, .. } => Some((text, exit)),
             _ => None,
         })

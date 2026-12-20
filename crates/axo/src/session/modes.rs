@@ -186,7 +186,7 @@ impl SessionHooks {
         let spec = self.mode_named(name)?;
         let review = spec.result.as_ref().filter(|result| result.review)?;
         for &at in view.projection.path().iter().rev() {
-            match &view.entries[at].entry {
+            match &*view.entries[at].entry {
                 // A `mode_change` naming the same mode is navigation re-recording it.
                 Entry::ModeChange { mode, .. } if mode.as_ref() != Some(name) => return None,
                 Entry::Message {
@@ -206,7 +206,7 @@ impl SessionHooks {
                     // Settled once accepted, even from a position before the acceptance.
                     let accepted = view.entries.iter().any(|seq| {
                         matches!(
-                            &seq.entry,
+                            &*seq.entry,
                             Entry::ModeChange {
                                 result: Some(_),
                                 cause: Some(ChangeCause::Tool { call_id }),
@@ -236,7 +236,7 @@ impl SessionHooks {
             .path()
             .iter()
             .rev()
-            .find_map(|&at| match &view.entries[at].entry {
+            .find_map(|&at| match &*view.entries[at].entry {
                 Entry::ModeChange { result, cause, .. } => Some((result, cause)),
                 _ => None,
             })

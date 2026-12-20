@@ -4,6 +4,7 @@
 use crate::common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axo::Entry;
 use axo::{Error, PromptPart, PromptRequest, PromptResult, Session};
@@ -71,7 +72,7 @@ async fn submit(session: &Session, parts: Vec<PromptPart>) -> Vec<PromptPart> {
             outcome,
         } => {
             assert_eq!(outcome, RunOutcome::Done);
-            match submission.entry {
+            match Arc::unwrap_or_clone(submission.entry) {
                 Entry::Submission { parts, .. } => parts,
                 other => panic!("expected a submission, got {other:?}"),
             }
@@ -122,7 +123,7 @@ async fn submissions(session: &Session) -> usize {
         .await
         .missed
         .iter()
-        .filter(|seq| matches!(seq.entry, Entry::Submission { .. }))
+        .filter(|seq| matches!(*seq.entry, Entry::Submission { .. }))
         .count()
 }
 
@@ -301,7 +302,7 @@ async fn forked_parts_resubmit_with_their_copied_files() {
         .await
         .missed
         .into_iter()
-        .find_map(|seq| match seq.entry {
+        .find_map(|seq| match Arc::unwrap_or_clone(seq.entry) {
             Entry::Message {
                 base,
                 message: AgentMessage::Llm(Message::User(_)),

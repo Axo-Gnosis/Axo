@@ -6,7 +6,7 @@ use crate::common;
 use std::sync::Arc;
 
 use axo::context::agents::{AgentSpec, RunAs};
-use axo::{Entry, KeywordSpec, ModeSpec, RequestSetup, SeqEntry, Session, SessionEvent};
+use axo::{Entry, KeywordSpec, ModeSpec, RequestSetup, Session, SessionEvent};
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::transcript::{current_system_prompt, replay_tools};
 use axo_ai::{Message, RecordedRequest, ScriptedTurn, ThinkingLevel};
@@ -81,7 +81,7 @@ async fn entries(session: &Session) -> Vec<Value> {
         .await
         .missed
         .iter()
-        .map(|seq| serde_json::to_value(&seq.entry).unwrap())
+        .map(|seq| serde_json::to_value(&*seq.entry).unwrap())
         .collect()
 }
 
@@ -160,14 +160,15 @@ async fn a_mid_run_persona_change_lands_whole_at_the_next_request() {
                     effective_at.get_or_insert(index);
                 }
             }
-            SessionEvent::Entry(SeqEntry {
-                entry:
+            SessionEvent::Entry(seq)
+                if matches!(
+                    *seq.entry,
                     Entry::Message {
                         message: axo_agent::AgentMessage::Llm(Message::Assistant(_)),
                         ..
-                    },
-                ..
-            }) => {
+                    }
+                ) =>
+            {
                 replies += 1;
                 if replies == 2 {
                     second_reply_at = Some(index);

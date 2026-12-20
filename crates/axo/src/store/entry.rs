@@ -6,6 +6,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axo_agent::AgentMessage;
 use axo_ai::{JsonMap, Message, ServiceTier, SystemMessage, ThinkingLevel, Usage, UserBlock};
@@ -914,7 +915,7 @@ pub enum SubmissionKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 pub struct SeqEntry {
     pub seq: u64,
-    pub entry: Entry,
+    pub entry: Arc<Entry>,
 }
 
 /// One listed session, built from its header line, its latest `session_info` entry and

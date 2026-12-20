@@ -225,7 +225,7 @@ async fn chained_follow_up_has_no_intermediate_idle_event() {
                     if let axo::Entry::Message {
                         message: axo_agent::AgentMessage::Llm(axo_ai::Message::Assistant(message)),
                         ..
-                    } = &entry.entry
+                    } = &*entry.entry
                         && matches!(message.content.as_slice(), [axo_ai::AssistantBlock::Text { text, .. }] if text == "follow-up complete")
                     {
                         saw_follow_up_reply = true;

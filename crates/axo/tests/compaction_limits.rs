@@ -193,7 +193,7 @@ async fn disabled_automatic_maintenance_still_allows_explicit_compact_and_shake_
     );
     let raw = session.attach(None).await.missed;
     assert!(!raw.iter().any(|seq| matches!(
-        seq.entry,
+        *seq.entry,
         Entry::Compaction { .. } | Entry::ContextEdit { .. }
     )));
     assert_eq!(api.requests().len(), 1);
@@ -205,7 +205,7 @@ async fn disabled_automatic_maintenance_still_allows_explicit_compact_and_shake_
             .await
             .missed
             .iter()
-            .any(|seq| matches!(seq.entry, Entry::ContextEdit { .. }))
+            .any(|seq| matches!(*seq.entry, Entry::ContextEdit { .. }))
     );
     assert_eq!(api.requests().len(), 1);
     within(session.compact(None)).await.unwrap();
@@ -215,7 +215,7 @@ async fn disabled_automatic_maintenance_still_allows_explicit_compact_and_shake_
             .await
             .missed
             .iter()
-            .any(|seq| matches!(seq.entry, Entry::Compaction { .. }))
+            .any(|seq| matches!(*seq.entry, Entry::Compaction { .. }))
     );
     assert_eq!(api.requests().len(), 2);
 }
@@ -241,7 +241,7 @@ async fn disabled_automatic_maintenance_does_not_recover_overflow() {
     assert_eq!(api.requests().len(), 1);
     assert!(
         !session.attach(None).await.missed.iter().any(|seq| matches!(
-            seq.entry,
+            *seq.entry,
             Entry::Compaction { .. } | Entry::ContextEdit { .. }
         ))
     );

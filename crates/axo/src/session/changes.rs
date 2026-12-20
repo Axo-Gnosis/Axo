@@ -332,7 +332,7 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
     // looked up on any branch.
     let mut job_ends = HashMap::new();
     for (at, seq) in entries.iter().enumerate() {
-        match &seq.entry {
+        match &*seq.entry {
             Entry::Submission {
                 submission_id,
                 provenance,
@@ -376,7 +376,7 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
     let mut current_run: Option<&str> = None;
 
     for (pos, &idx) in projected_path.iter().enumerate() {
-        let entry = &entries[idx].entry;
+        let entry = &*entries[idx].entry;
         match entry {
             Entry::RunStart { run_id, .. } => current_run = Some(run_id),
             Entry::RunEnd { run_id, .. } if current_run == Some(run_id.as_str()) => {
@@ -759,11 +759,11 @@ fn run_entry_indices(
     run_id: &str,
 ) -> Option<HashSet<usize>> {
     let start_pos = projected_path.iter().position(
-        |&idx| matches!(&entries[idx].entry, Entry::RunStart { run_id: id, .. } if id == run_id),
+        |&idx| matches!(&*entries[idx].entry, Entry::RunStart { run_id: id, .. } if id == run_id),
     )?;
     let mut set = HashSet::new();
     for &idx in &projected_path[start_pos + 1..] {
-        match &entries[idx].entry {
+        match &*entries[idx].entry {
             Entry::RunStart { .. } => break,
             Entry::RunEnd { run_id: id, .. } if id == run_id => break,
             _ => {
@@ -847,7 +847,7 @@ fn extract_session_changes(
                 .filter_map(|record| record.change)
                 .collect()
         };
-        match &entries[idx].entry {
+        match &*entries[idx].entry {
             Entry::RunStart { run_id, .. } => current_run = Some(run_id),
             Entry::RunEnd { run_id, .. } if current_run == Some(run_id.as_str()) => {
                 current_run = None;
@@ -935,7 +935,7 @@ fn extract_session_changes(
                         is_error,
                         exit,
                         ..
-                    } = &entries[end].entry
+                    } = &*entries[end].entry
                 {
                     push(
                         changes_in(files.clone()),

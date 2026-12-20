@@ -203,7 +203,7 @@ fn build(entries: &[SeqEntry], leaf: Option<&str>) -> Projection {
     // Resolve edits across the entire branch before cutting away old context.
     let edits: HashMap<&str, &Option<ContextReplacement>> = path
         .iter()
-        .filter_map(|&at| match &entries[at].entry {
+        .filter_map(|&at| match &*entries[at].entry {
             Entry::ContextEdit {
                 target_id,
                 replacement,
@@ -219,7 +219,7 @@ fn build(entries: &[SeqEntry], leaf: Option<&str>) -> Projection {
         .collect();
     let invalid_before = path.iter().rposition(|&at| {
         matches!(
-            entries[at].entry,
+            *entries[at].entry,
             Entry::ContextEdit { .. } | Entry::Compaction { .. }
         )
     });
@@ -232,7 +232,7 @@ fn build(entries: &[SeqEntry], leaf: Option<&str>) -> Projection {
         path.iter()
             .enumerate()
             .rev()
-            .find_map(|(pos, &at)| match &entries[at].entry {
+            .find_map(|(pos, &at)| match &*entries[at].entry {
                 Entry::Compaction {
                     first_kept_entry_id,
                     preserved_user_ids,
@@ -253,7 +253,7 @@ fn build(entries: &[SeqEntry], leaf: Option<&str>) -> Projection {
                 let valid = index.get(id.as_str()).copied().filter(|at| {
                     positions.get(at).is_some_and(|&p| p < pos)
                         && matches!(
-                            &entries[*at].entry,
+                            &*entries[*at].entry,
                             Entry::Message {
                                 message: AgentMessage::Llm(Message::User(_)),
                                 ..
@@ -271,7 +271,7 @@ fn build(entries: &[SeqEntry], leaf: Option<&str>) -> Projection {
             selected.extend(users);
             selected.extend(path[tail_start..pos].iter().copied().filter(|&at| {
                 !matches!(
-                    &entries[at].entry,
+                    &*entries[at].entry,
                     Entry::Message {
                         message: AgentMessage::Llm(Message::System(_)),
                         ..
@@ -283,7 +283,7 @@ fn build(entries: &[SeqEntry], leaf: Option<&str>) -> Projection {
         }
     };
     for at in context {
-        let entry = &entries[at].entry;
+        let entry = &*entries[at].entry;
         let start = projection.messages.len();
         let older_checkpoint = matches!(entry, Entry::Compaction { .. })
             && compaction.is_some_and(|(pos, _, _)| at != path[pos]);

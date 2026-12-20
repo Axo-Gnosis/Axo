@@ -48,7 +48,7 @@ impl Session {
             let target = index
                 .get(entry_id.as_str())
                 .ok_or_else(|| Error::EntryNotFound(entry_id.to_string()))?;
-            let (next, editable) = match &target.entry {
+            let (next, editable) = match &*target.entry {
                 Entry::Message {
                     message: AgentMessage::Llm(Message::User(user)),
                     base,
@@ -56,7 +56,7 @@ impl Session {
                     ..
                 } => {
                     let submitted = submission_id.as_deref().and_then(|wanted| {
-                        log.entries.iter().find_map(|seq| match &seq.entry {
+                        log.entries.iter().find_map(|seq| match &*seq.entry {
                             Entry::Submission {
                                 submission_id,
                                 parts,
@@ -113,7 +113,7 @@ impl Session {
             }
         };
         for entry in &path {
-            match entry {
+            match &**entry {
                 Entry::Message { message, .. } => {
                     add_records(&mut snapshots, &tools::message_file_records(message));
                 }
@@ -138,7 +138,7 @@ impl Session {
         .await;
         let mut entries = Vec::with_capacity(path.len() + 1);
         for entry in path {
-            entries.push(writer.append(entry).await?);
+            entries.push(writer.append(Arc::unwrap_or_clone(entry)).await?);
         }
         // A run open at the fork point continues nowhere: close it so opening the fork
         // does not try to recover it.

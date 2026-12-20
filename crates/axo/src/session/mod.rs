@@ -394,7 +394,7 @@ impl SessionHooks {
         if appended.iter().any(|seq| {
             seq.entry.rewrites_context()
                 || matches!(
-                    &seq.entry,
+                    &*seq.entry,
                     Entry::Message {
                         message: AgentMessage::Llm(Message::Assistant(_)),
                         ..
@@ -420,7 +420,7 @@ impl SessionHooks {
         if appended.iter().any(|seq| entry_has_file_change(&seq.entry)) {
             JobHost::tree_files_changed(self, &self.session_id);
         }
-        if appended.iter().any(|seq| match &seq.entry {
+        if appended.iter().any(|seq| match &*seq.entry {
             Entry::ModeChange { .. } | Entry::Leaf { .. } | Entry::BranchSummary { .. } => true,
             Entry::Message {
                 message: AgentMessage::Llm(Message::ToolResult(result)),
@@ -620,7 +620,7 @@ impl Session {
         field: impl Fn(&Option<String>, &Option<String>, &Option<NameSource>) -> Option<T>,
     ) -> Option<T> {
         self.hooks.journal.read(|view| {
-            view.entries.iter().rev().find_map(|seq| match &seq.entry {
+            view.entries.iter().rev().find_map(|seq| match &*seq.entry {
                 Entry::SessionInfo {
                     name, icon, source, ..
                 } => Some(field(name, icon, source)),
@@ -659,7 +659,7 @@ impl Session {
             store::path_to(&view.entries, leaf)
                 .into_iter()
                 .rev()
-                .find_map(|at| match &view.entries[at].entry {
+                .find_map(|at| match &*view.entries[at].entry {
                     Entry::Custom {
                         custom_type: kind,
                         data,

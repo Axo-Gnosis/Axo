@@ -31,7 +31,7 @@ use axo::{
     Answer, AnswerValue, AskBlock, Command, NavigateOptions, PromptInput, PromptPart,
     PromptRequest, PromptResult, Session, SessionEvent, SessionOptions, Supervision,
 };
-use axo::{Entry, EntryId, SeqEntry};
+use axo::{Entry, EntryId};
 use axo_agent::AgentEvent;
 use axo_ai::{AssistantBlock, AssistantEvent, ThinkingLevel, UserBlock};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -357,10 +357,11 @@ async fn print_events(
         };
         print_maintenance(&event);
         match &*event {
-            SessionEvent::Entry(SeqEntry {
-                entry: Entry::RunEnd { outcome, .. },
-                ..
-            }) => return Some(*outcome),
+            SessionEvent::Entry(seq) => {
+                if let Entry::RunEnd { outcome, .. } = &*seq.entry {
+                    return Some(*outcome);
+                }
+            }
             SessionEvent::Agent(AgentEvent::TurnStart) => println!("[turn]"),
             SessionEvent::Agent(AgentEvent::MessageUpdate { event }) => match event {
                 AssistantEvent::TextStart { .. } => print!("[text] "),

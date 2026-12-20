@@ -319,7 +319,7 @@ impl SessionHooks {
                 .iter()
                 .rev()
                 .find(|seq| seq.entry.id() == Some(id.as_str()));
-            match found.map(|seq| &seq.entry) {
+            match found.map(|seq| &*seq.entry) {
                 Some(Entry::Side {
                     prompt,
                     text,

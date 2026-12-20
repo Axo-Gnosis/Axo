@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use axo_agent::{AgentMessage, CustomMessage, QueuedMessage, Replay};
 use axo_ai::{
@@ -37,7 +38,7 @@ fn report_finished_nested_calls(text: &mut String, entries: &[SeqEntry], call_id
     for seq in entries {
         if let Entry::NestedToolCall {
             root_call_id, name, ..
-        } = &seq.entry
+        } = &*seq.entry
             && root_call_id == call_id
         {
             *counts.entry(name).or_insert(0) += 1;
@@ -96,7 +97,7 @@ impl Session {
                 keywords: names,
                 custom,
                 ..
-            } = seq.entry
+            } = Arc::unwrap_or_clone(seq.entry)
             {
                 let message = if let Some(custom) = custom {
                     AgentMessage::Custom(CustomMessage {
@@ -161,7 +162,7 @@ impl Session {
         let Entry::Message {
             message: AgentMessage::Llm(Message::Assistant(response)),
             ..
-        } = &log.entries[at].entry
+        } = &*log.entries[at].entry
         else {
             return Err(Error::InvalidHistory(
                 "Recovery response is not an assistant".into(),
@@ -180,7 +181,7 @@ impl Session {
             let later_input = log.projection.path().iter().any(|&index| {
                 index > at
                     && matches!(
-                        &log.entries[index].entry,
+                        &*log.entries[index].entry,
                         Entry::Message {
                             message: AgentMessage::Llm(Message::User(_)) | AgentMessage::Custom(_),
                             ..
@@ -195,14 +196,14 @@ impl Session {
             .iter()
             .take_while(|seq| {
                 !matches!(
-                    &seq.entry,
+                    &*seq.entry,
                     Entry::Message {
                         message: AgentMessage::Llm(Message::Assistant(_)),
                         ..
                     }
                 )
             })
-            .filter_map(|seq| match &seq.entry {
+            .filter_map(|seq| match &*seq.entry {
                 Entry::Message {
                     message: AgentMessage::Llm(Message::ToolResult(result)),
                     ..
@@ -394,7 +395,7 @@ impl Session {
         };
         let queued = held
             .iter()
-            .filter_map(|seq| match &seq.entry {
+            .filter_map(|seq| match &*seq.entry {
                 Entry::Submission { submission_id, .. } => Some(submission_id.clone()),
                 _ => None,
             })

@@ -134,10 +134,10 @@ fn submissions<'a>(entries: &'a [SeqEntry], ids: &[&str]) -> Vec<Option<&'a Entr
         return slots;
     }
     for seq in entries.iter().rev() {
-        if let Entry::Submission { submission_id, .. } = &seq.entry
+        if let Entry::Submission { submission_id, .. } = &*seq.entry
             && let Some(index) = positions.remove(submission_id.as_str())
         {
-            slots[index] = Some(&seq.entry);
+            slots[index] = Some(&*seq.entry);
             if positions.is_empty() {
                 break;
             }
@@ -690,7 +690,7 @@ impl Session {
             // Wait for a submission being appended to reach the agent's queue.
             let order = hooks.queue_order.lock().await;
             let Some(input) = hooks.journal.view().entries.iter().rev()
-                .find(|seq| matches!(&seq.entry, Entry::Submission { submission_id, .. } if submission_id == &id))
+                .find(|seq| matches!(&*seq.entry, Entry::Submission { submission_id, .. } if submission_id == &id))
                 .and_then(|seq| QueuedInput::from_submission(&seq.entry)) else {
                 return Err(Error::NotQueued(id));
             };
@@ -1017,7 +1017,7 @@ fn submitted(view: &View, request_id: Option<&str>) -> Option<SeqEntry> {
     view.entries
         .iter()
         .find(|seq| {
-            matches!(&seq.entry, Entry::Submission { request_id: Some(id), .. } if id == request_id)
+            matches!(&*seq.entry, Entry::Submission { request_id: Some(id), .. } if id == request_id)
         })
         .cloned()
 }

@@ -51,7 +51,7 @@ pub(crate) fn transcript(
 ) -> (Vec<Chunk>, Option<u64>) {
     let notices: HashSet<_> = entries
         .iter()
-        .filter_map(|seq| match &seq.entry {
+        .filter_map(|seq| match &*seq.entry {
             Entry::Submission {
                 submission_id,
                 kind: axo::SubmissionKind::Quiet | axo::SubmissionKind::Mail,
@@ -87,7 +87,7 @@ pub(crate) fn transcript(
             message: AgentMessage::Llm(message),
             submission_id,
             ..
-        } = &entry.entry
+        } = &*entry.entry
         else {
             continue;
         };
