@@ -462,7 +462,7 @@ impl Session {
     /// a follow-up, which starts a run; a blank message submits nothing. `Error::Busy` while
     /// a run or maintenance is active; an invalid replacement leaves the review pending. An
     /// error after the mode change was written (a failed setup latch or follow-up) leaves the
-    /// result accepted: check [`LiveSnapshot::pending_result`](super::LiveSnapshot::pending_result) to tell the two apart.
+    /// result accepted: check `LiveSnapshot::pending_result` to tell the two apart.
     #[ext]
     pub async fn accept_result(
         &self,

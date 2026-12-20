@@ -95,27 +95,28 @@ impl ProviderStream for PiStream {
         request: ProviderStreamRequest,
         cancel: CancellationToken,
     ) -> BoxStream<'static, AssistantEvent> {
-        let model = model.clone();
         let fail = |model: &Model, error: Error| stream::iter([error_event(model, &error)]).boxed();
         let Some(inner) = self.pi.upgrade() else {
-            return fail(&model, shut_down());
+            return fail(model, shut_down());
         };
         let args = serde_json::to_value(StreamArgs {
             provider: &self.provider,
-            model: &model,
+            model,
             messages: transcript.messages(),
             options: &request.options,
         });
         let args = match args {
             Ok(args) => args,
-            Err(error) => return fail(&model, error.into()),
+            Err(error) => return fail(model, error.into()),
         };
-        stream::once(async move { inner.helper.start_call("stream", args).await })
+        let identity = model.clone();
+        let stream = stream::once(async move { inner.helper.start_call("stream", args).await })
             .flat_map(move |started| match started {
-                Ok(call) => events(call, model.clone(), cancel.clone()),
-                Err(error) => fail(&model, error),
+                Ok(call) => events(call, identity.clone(), cancel.clone()),
+                Err(error) => fail(&identity, error),
             })
-            .boxed()
+            .boxed();
+        axo_ai::idle_events(model, stream, request.options.idle_timeout)
     }
 }
 

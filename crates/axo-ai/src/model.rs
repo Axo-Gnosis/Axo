@@ -131,10 +131,10 @@ pub struct ModelPromptCache {
     pub short: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long: Option<u64>,
-    /// The route honours `SimpleStreamOptions::warm`: a request that refreshes the cached
-    /// prefix and generates nothing. Valid only where such a request exists: on an
-    /// `anthropic-messages` model and on a `provider-encoded` one, whose provider stream
-    /// implements it.
+    /// The route honours `SimpleStreamOptions::warm` by refreshing the cached prefix.
+    /// Request zero output tokens where possible, otherwise cap output at the minimum
+    /// needed for a refresh (e.g. one token). The session discards output and records usage.
+    /// Only `anthropic-messages` and `provider-encoded` models support this flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warm: bool,
 }

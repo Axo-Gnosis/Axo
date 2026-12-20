@@ -165,6 +165,7 @@ axo/
 │   ├── axo-codex/                  # ChatGPT Codex OAuth provider (`openai-codex`)
 │   ├── axo-memory/                 # Long-term Markdown memory, hybrid search, writer capture (AGPL-3.0-or-later)
 │   ├── axo-models/                 # Verified pinned local model downloads
+│   ├── axo-oauth/                  # Shared OAuth login helpers
 │   ├── axo-pi/                     # pi as a model provider (Rust crate with a bundled Bun helper)
 │   └── axo-predict/                # Local n-gram + optional on-device LM predictive text
 └── plan/                           # Architecture design, pi port studies, and background research

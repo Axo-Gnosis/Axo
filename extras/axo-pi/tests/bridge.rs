@@ -505,6 +505,28 @@ async fn lab_requests_restarts_and_cache(bun: PathBuf) {
         "{pids:?} -> {restarted:?}"
     );
 
+    // A live but silent helper must respect the host's idle timeout.
+    server.queue(HANG.into());
+    let options = SimpleStreamOptions {
+        idle_timeout: Some(Duration::from_millis(500)),
+        ..Default::default()
+    };
+    let events = tokio::time::timeout(
+        Duration::from_secs(10),
+        host.stream(&model, prompt("stall"), options),
+    )
+    .await
+    .expect("pi ignored the idle timeout");
+    let timeout = failed(&events);
+    assert!(
+        timeout
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("timed out")
+    );
+    assert!(is_retryable_error(timeout));
+
     // After `shutdown` the providers are gone and the helper is stopped; a second start
     // over the same directory publishes `pi-lab` from its cache before the helper connects.
     host.pi.shutdown().await;

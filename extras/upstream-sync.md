@@ -41,7 +41,7 @@ Reference: pi. Early warning: omp, which often picks up ChatGPT changes first.
 
 - `originator: axo` (pi sends `pi`, omp `omp`).
 - No zstd request compression.
-- The system prompt goes out as axo's Responses adapter sends it (a leading developer item), not pi's Codex instructions.
+- The system prompt goes out as axo's Responses adapter sends it (a leading developer item for reasoning models, system otherwise), not pi's Codex instructions.
 - No app-caught redirect (pi `a777bd5ff`); the loopback races a pasted answer instead.
 - Session headers come from axo's adapter; the Codex rewrite only cuts valid UTF-8 values to 64 characters. Opaque bytes pass through unchanged.
 - The WebSocket lives in axo's core Responses adapter, not this crate, and drops `stream`, `stream_options` and `background` from `response.create` (omp; pi sends them).

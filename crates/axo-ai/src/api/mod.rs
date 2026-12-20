@@ -118,8 +118,8 @@ pub struct SimpleStreamOptions {
     /// Cache breakpoints: 5-minute (default), 1-hour, or none, on Anthropic Messages
     /// and Anthropic-format Completions.
     pub cache_retention: CacheRetention,
-    /// A cache-refresh request: Anthropic Messages only. Same prefix, `max_tokens: 0`,
-    /// non-streaming, no thinking.
+    /// Refresh the cached prefix instead of requesting a reply (see `ModelPromptCache::warm`).
+    /// Native Anthropic Messages uses `max_tokens: 0`, no streaming and no thinking.
     pub warm: bool,
     /// Longest silence before a request fails as timed out (retryable): waiting for the
     /// HTTP response headers, then between body chunks, or waiting for WebSocket data.
@@ -365,8 +365,8 @@ pub struct ProviderStreamRequest {
 /// broken or the stream stops without a terminal event, and ends it as aborted when
 /// `cancel` fires. A terminal `Error` without content is given the content streamed
 /// before it. The provider enforces `SimpleStreamOptions::idle_timeout` (see
-/// [`idle_events`]) and decides what `SimpleStreamOptions::warm` means; a model should
-/// advertise `ModelPromptCache::warm` only when a warm request generates nothing.
+/// [`idle_events`]). Advertise `ModelPromptCache::warm` only if the provider handles
+/// `SimpleStreamOptions::warm` as a bounded cache refresh, never a normal generation.
 ///
 /// Report a failure as a terminal `Error` with `AssistantMessage::failure` filled, so turn
 /// retry and overflow recovery can classify it. Dropping the stream cancels the request.

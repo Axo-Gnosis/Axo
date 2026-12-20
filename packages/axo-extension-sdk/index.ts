@@ -158,7 +158,7 @@ interface ListModelsHandler {
 
 /** What a model listing receives. */
 export interface ModelsRequest {
-  /** The provider's resolved credential; absent without one. */
+  /** Resolved auth, possibly empty; absent when a required credential is missing. */
   auth?: ModelAuth_Serialize;
   /** The models.dev catalog rows axo maps for `provider`, before `models.jsonc`. */
   catalog(provider: string): Promise<Model[]>;

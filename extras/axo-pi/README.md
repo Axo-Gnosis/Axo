@@ -66,7 +66,7 @@ pi.sign_out("pi-openai-codex").await?;
 
 Provider arguments take pi's id with or without the `pi-` prefix. `sign_in` runs pi's own flow in the helper over the host's `LoginInteraction`: a URL to open, a device code, a prompt for a pasted code or key, a choice between methods, progress lines. It returns once the new provider is published; drop the future to cancel. A browser login that calls back to a local port needs the browser on the same machine; pi also accepts the pasted redirect URL, and a host that cannot ask for input (`Error::InputUnavailable`) leaves the browser to finish. Flows that identify the installation (OpenAI's "Sign in with ChatGPT") use pi's device ID from `settings.json` in the credential directory, created there on first use as pi's own login command does.
 
-The usual host calls work on a published provider too: `Models::login("pi-x", ui)` signs in again with the same method, and `Models::logout("pi-x")` removes pi's stored login, after which the provider disappears. A `Config` or `Ambient` account cannot be signed out from here; edit `models.json` or the environment.
+The usual host calls work on a published provider too: `Models::login("pi-x", ui)` signs in again with the same method, and `Models::logout("pi-x")` removes pi's stored login, then relists; the provider remains if an eligible config or ambient credential is still available. A `Config` or `Ambient` account cannot be signed out from here; edit `models.json` or the environment.
 
 ## Where logins live
 
@@ -108,8 +108,9 @@ Commit both `dist/` files with the sources. The `bundle` test fails with "helper
 | Reasoning data needed on the next turn | Stored on axo's thinking blocks as provider-owned replay data and handed back to pi for the same model |
 | Tool changes during a conversation | pi resolves them for the model's API; each model reports what its API takes (`toolChanges`) |
 | Retries | pi makes one attempt. A failure carries the HTTP status, `retry-after` and the provider's `x-should-retry`, so axo's retry decides |
+| Idle timeout | The Rust bridge applies `SimpleStreamOptions::idle_timeout` while waiting for the first event and between events; zero disables it. A stall ends the request with a retryable error |
 | Prices and usage | pi's prices; a model pi has no prices for has none in axo. A provider-billed total is passed on |
-| Prompt-cache warming | pi's own one-token refresh, offered for models whose short cache lifetime pi knows. axo warms only priced models |
+| Prompt-cache warming | pi's own one-token refresh, offered for models whose short cache lifetime pi knows. axo checks expected savings using [effective cache prices or fallback ratios](../../crates/axo/docs/configuration.md#prompt-caching-cachettl--cachewarming) |
 | Service tiers (fast, flex) | Not sent: pi's provider-neutral call has no tier option. See below |
 | Deferred responses | Not supported; one is reported as an error |
 | Account usage limits | Not reported: pi 1.10.0 exports none |

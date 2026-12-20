@@ -3,10 +3,11 @@
 Local predictive text for a prompt editor: completes the word being typed and, with the optional language model, suggests up to two following words.
 
 - **N-gram engine** (always on): a personal model learned from the prompts the user submits, seeded with an English web prior. Ported from [oh-my-pi](https://github.com/can1357/oh-my-pi) (see `NOTICE`).
-- **Language model** (opt-in): SmolLM2-135M, 8-bit GGUF, run on the CPU through candle. Fetch it with `axo_models` using `SMOLLM2`, then call `Predictor::set_model`. Its suggestions are blended with the n-gram's; only it suggests next words.
+- **Language model** (opt-in): SmolLM2-135M, 8-bit GGUF, run on the CPU through candle. Fetch it with `axo_models` using `SMOLLM2`, then call `set_model(Some(&ModelFiles::smollm2(&SMOLLM2.path(models_root))))` (`None` unloads it). Its suggestions are blended with the n-gram's; only it suggests next words.
 
 ## Host contract
 
+- `Predictor::open(Options::new(state_dir))` uses `Config` defaults. Read `config()` or tune live with `set_config`. `next_words` defaults to 1 (clamped to 0–2). Scores and weights clamp to 0–1: `ngram_threshold` 0.15, `blend_threshold` 0.05, `ngram_weight` 0.3 and `next_word_threshold` 0.25. Recent prompt memory trims to `memory_units` (750 UTF-16 units) above `memory_max_units` (1250, raised to at least the target).
 - `complete(before, after)`: pass the one run of typed text holding the caret, split at the caret. Exclude text belonging to file chips, folded pastes and other non-typed parts. The crate applies the caret gate itself (code tokens, paths, command lines, mid-word carets, empty drafts all return `None`).
 - `observe(text)` (or `observe_deferred` + `HeadUpdate::compute` + `apply_head` to run the model forward pass off the typing lock): call once per typed run of a submitted prompt, off the typing path. `set_model` is also slow (loads 145 MB, consumes the prompt memory); call it off the typing path.
 - `persist()`: writes only when something was learned; call it periodically and at shutdown.
@@ -19,7 +20,7 @@ Everything stays on the machine. Word counts (`ngram.snapshot`) and recent promp
 
 ## Limits
 
-English only. Next-word suggestions appear only at the end of a line after plain spaces.
+English only. Standalone next-word suggestions require plain spaces at line end. A completion of the current word can also append following words without that restriction.
 
 ## Bench
 

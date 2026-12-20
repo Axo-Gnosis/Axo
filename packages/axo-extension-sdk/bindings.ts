@@ -3211,10 +3211,10 @@ export type ModelPromptCache_Deserialize = {
 	short?: number | null,
 	long?: number | null,
 	/**
-	 *  The route honours `SimpleStreamOptions::warm`: a request that refreshes the cached
-	 *  prefix and generates nothing. Valid only where such a request exists: on an
-	 *  `anthropic-messages` model and on a `provider-encoded` one, whose provider stream
-	 *  implements it.
+	 *  The route honours `SimpleStreamOptions::warm` by refreshing the cached prefix.
+	 *  Request zero output tokens where possible, otherwise cap output at the minimum
+	 *  needed for a refresh (e.g. one token). The session discards output and records usage.
+	 *  Only `anthropic-messages` and `provider-encoded` models support this flag.
 	 */
 	warm?: boolean,
 };
@@ -3224,10 +3224,10 @@ export type ModelPromptCache_Serialize = {
 	short?: number,
 	long?: number,
 	/**
-	 *  The route honours `SimpleStreamOptions::warm`: a request that refreshes the cached
-	 *  prefix and generates nothing. Valid only where such a request exists: on an
-	 *  `anthropic-messages` model and on a `provider-encoded` one, whose provider stream
-	 *  implements it.
+	 *  The route honours `SimpleStreamOptions::warm` by refreshing the cached prefix.
+	 *  Request zero output tokens where possible, otherwise cap output at the minimum
+	 *  needed for a refresh (e.g. one token). The session discards output and records usage.
+	 *  Only `anthropic-messages` and `provider-encoded` models support this flag.
 	 */
 	warm?: boolean,
 };
@@ -5476,8 +5476,8 @@ export type SimpleStreamOptions_Deserialize = {
 	 */
 	cacheRetention: CacheRetention,
 	/**
-	 *  A cache-refresh request: Anthropic Messages only. Same prefix, `max_tokens: 0`,
-	 *  non-streaming, no thinking.
+	 *  Refresh the cached prefix instead of requesting a reply (see `ModelPromptCache::warm`).
+	 *  Native Anthropic Messages uses `max_tokens: 0`, no streaming and no thinking.
 	 */
 	warm: boolean,
 };
@@ -5503,8 +5503,8 @@ export type SimpleStreamOptions_Serialize = {
 	 */
 	cacheRetention: CacheRetention,
 	/**
-	 *  A cache-refresh request: Anthropic Messages only. Same prefix, `max_tokens: 0`,
-	 *  non-streaming, no thinking.
+	 *  Refresh the cached prefix instead of requesting a reply (see `ModelPromptCache::warm`).
+	 *  Native Anthropic Messages uses `max_tokens: 0`, no streaming and no thinking.
 	 */
 	warm: boolean,
 };
@@ -7048,7 +7048,7 @@ export interface Session {
    * a follow-up, which starts a run; a blank message submits nothing. `Error::Busy` while
    * a run or maintenance is active; an invalid replacement leaves the review pending. An
    * error after the mode change was written (a failed setup latch or follow-up) leaves the
-   * result accepted: check [`LiveSnapshot::pending_result`](super::LiveSnapshot::pending_result) to tell the two apart.
+   * result accepted: check `LiveSnapshot::pending_result` to tell the two apart.
    */
   acceptResult(callId: SessionAcceptResultArgs_Deserialize["callId"], options: SessionAcceptResultArgs_Deserialize["options"], signal?: AbortSignal): Promise<void>;
   /**

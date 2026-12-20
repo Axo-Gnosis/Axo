@@ -5,7 +5,7 @@ Optional capabilities for [axo](../README.md) hosts, kept out of axo's core in a
 | Crate | What it adds |
 |---|---|
 | `axo-memory` | Long-term memory: linked Markdown notes in banks, hybrid keyword and vector search (bundled BGE-small embedder), a `memory://` scheme and `memory_search` tool, and capture of durable facts from sessions by a writer agent. AGPL-3.0-or-later ([README](axo-memory/README.md)) |
-| `axo-models` | Pinned local model files: verified download onto disk and a typed state (missing, downloading, ready, failed) |
+| `axo-models` | `ModelSpec::download` uses the host HTTP client and reports `ModelState` over a watch channel. New files are checked against size and SHA-256; `is_complete` and reuse check size only |
 | `axo-oauth` | Login plumbing shared by the subscription providers: PKCE, `random_token` for independent 32-byte URL-safe draws, the loopback server a browser login redirects to, and its race with a pasted answer. A library for provider crates; hosts do not register it |
 | `axo-pi` | [pi](https://github.com/earendil-works/pi) as model providers: one `pi-<name>` provider per account pi has on file, served by a private Bun helper running pi's own library, so pi's logins, token refresh, request shaping and HTTP calls serve axo's requests; typed sign-in and sign-out ([README](axo-pi/README.md)) |
 | `axo-predict` | Local predictive text for prompt editors: word completion from a personal n-gram engine, plus next-word suggestion with an optional on-device language model ([README](axo-predict/README.md)) |
@@ -21,7 +21,7 @@ axo speaks wire protocols; these crates sign in to a subscription and plug into 
 | Crate | Provider id | What it adds |
 |---|---|---|
 | `axo-codex` | `openai-codex` | ChatGPT OAuth (browser with a loopback on `127.0.0.1:1455`, or device code), the account's Codex model list priced from the catalog's `openai` rows (a fixed offline floor until the first listing), usage limits (`wham/usage`: plan, 5-hour and weekly windows, per-model meters, spend cap; `x-codex-*` headers on final HTTP responses and fresh upgrades passed to decoding, not socket reuse), and the Codex exchange over axo's OpenAI Responses adapter, on its per-session WebSocket (`compat.websocket`; HTTP when the socket is unusable) |
-| `axo-anthropic-auth` | `anthropic-auth` | claude.ai OAuth (browser with a loopback on `127.0.0.1:53692` or any free port, or a pasted code), the account's Claude models (`/v1/models`, described by the catalog's first-party rows without API pricing; every first-party row while logged out), usage limits (`/api/oauth/usage` and `/api/oauth/profile`: plan, email, 5-hour, weekly and per-model weekly windows, extra usage; `anthropic-ratelimit-unified-*` headers on every response), and the subscription exchange over axo's Anthropic Messages adapter |
+| `axo-anthropic-auth` | `anthropic-auth` | claude.ai OAuth (browser with a loopback on `127.0.0.1:53692` or any free port, or a pasted code), the account's Claude models (`/v1/models`, described by the catalog's first-party rows without API pricing; every first-party row while logged out), usage limits (`/api/oauth/usage` and `/api/oauth/profile`: plan, email, 5-hour, weekly and per-model weekly windows, extra usage; `anthropic-ratelimit-unified-*` headers on final HTTP responses, including errors), and the subscription exchange over axo's Anthropic Messages adapter |
 
 ## Registering
 

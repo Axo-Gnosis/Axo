@@ -28,8 +28,8 @@ Every area below was reconciled with pi commit `2950b7420` (2026-12-14, after v1
 
 - **Reasoning replay is typed.** pi keeps provider replay data in loosely typed signature fields; axo has one `ReasoningReplay` variant per kind, plus `ProviderOwned` for data only a provider's own stream understands.
 - **Cache lifetimes are derived for every Anthropic Messages model.** pi annotates first-party Anthropic and Copilot Claude rows; axo derives 300 and 3600 seconds for the whole wire unless a row sets `promptCache`, so a runtime-registered Anthropic-format provider keeps cache tracking and warming.
-- **Cache warming is a zero-token request.** axo re-sends the prefix with `max_tokens: 0` and gates each warm on an expected saving of 12,500 input-token equivalents.
-- **Retry classification reads structured failures first.** `ProviderFailure::should_retry`, status and code decide before the text patterns do.
+- **Native Anthropic warming is a zero-token request.** axo re-sends the prefix with `max_tokens: 0` and gates each warm on an expected saving of 12,500 input-token equivalents.
+- **Retry classification combines structured failures and text.** Explicit `should_retry: false` or an exclusion in the message or code vetoes retry. Otherwise `should_retry: true`, a retryable status or a transient match in the message or code suffices.
 - **Tool-change support is one typed capability.** `Model::tool_support()` derives it from compat flags for axo's adapters and takes it as declared (`toolChanges`) for provider-encoded models.
 - **No diagnostics field.** pi records request transformations on the message (`openai_input_transformations`); axo has no such field.
 - **A provider can own the model call.** `ProviderStream` and `ApiKind::ProviderEncoded` are axo's own seam for a provider that performs the exchange itself, for example in another process.
