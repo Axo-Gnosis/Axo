@@ -58,6 +58,18 @@ fn invalid(path: &Path, message: impl ToString) -> Error {
     }
 }
 
+// Import clears fork ancestry, so even an existing fork must create its file
+// by replaying entries through a lazy writer.
+fn validate_journal(id: &str, entries: &[SeqEntry]) -> Result<(), String> {
+    if entries.iter().any(|seq| seq.entry.persists_session()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "journal {id} has no entry that would create a session file"
+        ))
+    }
+}
+
 pub(crate) async fn pack(
     store: &dyn SessionStore,
     path: &Path,
@@ -69,16 +81,12 @@ pub(crate) async fn pack(
             "only a root session can be packed".into(),
         ));
     }
-    if !entries.iter().any(|seq| seq.entry.persists_session()) {
-        return Err(Error::InvalidInput(
-            "the session has no conversation to pack".into(),
-        ));
-    }
     // ponytail: the whole tree's journals are held in memory while packing; stream per journal if trees get large
     let mut journals = Vec::new();
     let mut seen = HashSet::from([root.id.clone()]);
     let mut queue = VecDeque::from([(path.to_owned(), root, entries)]);
     while let Some((path, header, entries)) = queue.pop_front() {
+        validate_journal(&header.id, &entries).map_err(Error::InvalidInput)?;
         for seq in &entries {
             if let Entry::ChildStart {
                 session_id,
@@ -292,6 +300,7 @@ fn read_journals<'a>(
         {
             return Err(invalid(archive, "journal header does not match manifest"));
         }
+        validate_journal(&header.id, &entries).map_err(|err| invalid(archive, err))?;
         journals.push(Journal { header, entries });
     }
     Ok(journals)
@@ -375,8 +384,7 @@ fn install(
             old_cwd: &old.cwd,
             cwd,
         };
-        let note = (old.id == root && old.cwd != cwd && !entries.is_empty())
-            .then(|| moved(&old, cwd, &entries));
+        let note = (old.id == root && old.cwd != cwd).then(|| moved(&old, cwd, &entries));
         for seq in entries {
             handle.block_on(writer.append(remap(seq.entry, &map)))?;
         }

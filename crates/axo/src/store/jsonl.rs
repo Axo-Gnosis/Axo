@@ -496,8 +496,8 @@ fn newest_first(mut sessions: Vec<TimedSession>) -> Vec<SessionInfo> {
     sessions.into_iter().map(|(_, info)| info).collect()
 }
 
-/// Appends to one session file. Until the first `submission`, non-system `message`
-/// or `child_start` entry, the header and entries buffer in `pending` and no file exists.
+/// Appends to one session file. A lazy writer buffers the header and entries in
+/// `pending` until the first entry for which [`Entry::persists_session`] is true.
 struct JsonlWriter {
     path: PathBuf,
     /// The open, locked file; `None` while the session is still lazy.

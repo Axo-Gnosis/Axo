@@ -10,7 +10,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 
 | Method | Parameters | Summary |
 | --- | --- | --- |
-| path |  | The session file. With lazy creation it exists only after the first submission. |
+| path |  | The session file path, known even before a lazily created file exists. |
 | spawnLink |  | The spawn link of a child session; None for root sessions and forks. |
 | agent |  | The selected root persona, or the definition this child was spawned with. |
 | config |  | The effective configuration for this session. |

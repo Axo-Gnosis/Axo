@@ -237,9 +237,9 @@ impl Axo {
     }
 
     /// Samples the configuration source, resolves the model, thinking level, exec
-    /// environment, tools and system prompt, and returns an idle session. Its file is
-    /// created on the first submission. Resolving the exec environment may capture a Nix
-    /// dev shell, which can take minutes on a cold cache.
+    /// environment, tools and system prompt, and returns an idle session. Its file may
+    /// not exist yet (see [`SessionStore::create`]). Resolving the exec environment
+    /// may capture a Nix dev shell, which can take minutes on a cold cache.
     #[ext(
         skip = "returns an owned session; host.createSession and host.openSession go through the host's lifecycle hook"
     )]
@@ -421,13 +421,18 @@ impl Axo {
     }
 
     /// Writes the root session at `path`, every descendant session and their side
-    /// directories to a gzip tar at `archive`. Reads committed lines only.
+    /// directories to a gzip tar at `archive`. Reads committed lines only. Skips
+    /// missing children but returns [`Error::InvalidInput`] before creating the archive
+    /// if any included journal lacks an entry that would create a lazy session file
+    /// (see [`SessionStore::create`]).
     #[ext(skip = "lifecycle belongs to the host")]
     pub async fn pack_session(&self, path: &Path, archive: &Path) -> Result<Packed, Error> {
         transfer::pack(self.store.as_ref(), path, archive).await
     }
 
     /// Installs a packed tree as new sessions whose working directory is `cwd`.
+    /// Returns [`Error::InvalidArchive`] before installation if any journal lacks
+    /// an entry that would create a lazy session file (see [`SessionStore::create`]).
     #[ext(skip = "lifecycle belongs to the host")]
     pub async fn unpack_session(&self, archive: &Path, cwd: &Path) -> Result<Unpacked, Error> {
         transfer::unpack(self.store.clone(), archive, cwd).await

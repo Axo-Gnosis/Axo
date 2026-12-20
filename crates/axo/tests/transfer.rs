@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-use axo::{Entry, EntryBase, EntryId, Error, Header, file_records};
+use axo::{Entry, EntryBase, EntryId, Error, Header, SpawnLink, file_records};
 use axo_agent::AgentMessage;
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{Message, ScriptedTurn};
@@ -122,37 +122,158 @@ async fn pack_unpack_moves_a_tree_to_a_new_cwd() {
     to.open_session(&unpacked.path, opts).await.unwrap();
 }
 
+fn write_journal(path: &Path, header: &Header, entries: &[Entry]) {
+    let mut bytes = serde_json::to_vec(header).unwrap();
+    bytes.push(b'\n');
+    for entry in entries {
+        serde_json::to_writer(&mut bytes, entry).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+// Build the archive without pack_session so its checks can't mask unpack failures.
+fn archive_with_note(path: &Path, journals: &[(&Header, &Path)]) -> Builder<GzEncoder<File>> {
+    let mut tar = Builder::new(GzEncoder::new(
+        File::create(path).unwrap(),
+        Compression::fast(),
+    ));
+    let root = &journals[0].0.id;
+    let sessions: Vec<_> = journals
+        .iter()
+        .map(|(header, _)| json!({"id":header.id, "cwd":header.cwd}))
+        .collect();
+    let manifest = json!({"version":1, "root":root, "sessions":sessions}).to_string();
+    let mut h = tar::Header::new_gnu();
+    h.set_size(manifest.len() as u64);
+    tar.append_data(&mut h, "manifest.json", manifest.as_bytes())
+        .unwrap();
+    for (header, path) in journals {
+        tar.append_path_with_name(path, format!("journals/{}.jsonl", header.id))
+            .unwrap();
+    }
+    let mut h = tar::Header::new_gnu();
+    h.set_size(4);
+    tar.append_data(&mut h, format!("files/{root}/note"), &b"note"[..])
+        .unwrap();
+    tar
+}
+
+#[tokio::test]
+async fn transfer_rejects_journals_that_would_never_create_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let axo = host(cwd, vec![]).await.axo;
+    let archive = cwd.join("packed.tar.gz");
+    let root_path = cwd.join("root.jsonl");
+    let fork_path = cwd.join("fork.jsonl");
+    let child_path = cwd.join("child.jsonl");
+    let fork = Header::new(
+        cwd.to_owned(),
+        Some(root_path.clone()),
+        Some(EntryId("start".into())),
+    );
+    write_journal(&fork_path, &fork, &[]);
+
+    let root = Header::new(cwd.to_owned(), None, None);
+    let mut child = Header::new(cwd.to_owned(), None, None);
+    child.spawn = Some(SpawnLink {
+        parent_session_id: root.id.clone(),
+        call_id: None,
+        depth: 1,
+        agent: None,
+        model: None,
+        spec: Default::default(),
+        limits: Default::default(),
+        bash: Default::default(),
+        writes: None,
+        team: None,
+    });
+    let start = Entry::ChildStart {
+        base: EntryBase::new(EntryId("start".into()), None),
+        session_id: root.id.clone(),
+        job_id: "agent_1".into(),
+        call_id: None,
+        child_session_id: child.id.clone(),
+        child_path: child_path.clone(),
+        agent: None,
+        model: "test/m".into(),
+        team: None,
+    };
+    write_journal(&root_path, &root, &[start]);
+    let info = Entry::SessionInfo {
+        base: EntryBase::new(EntryId("info".into()), None),
+        name: Some("child".into()),
+        icon: None,
+        source: None,
+    };
+    write_journal(&child_path, &child, &[info]);
+
+    let fork_only = [(&fork, fork_path.as_path())];
+    let tree = [(&root, root_path.as_path()), (&child, child_path.as_path())];
+    for journals in [fork_only.as_slice(), tree.as_slice()] {
+        let bad_id = &journals.last().unwrap().0.id;
+        assert!(matches!(
+            axo.pack_session(journals[0].1, &archive).await,
+            Err(Error::InvalidInput(message)) if message.contains(bad_id)
+        ));
+        assert!(!archive.exists());
+
+        let input = cwd.join("input.tar.gz");
+        let tar = archive_with_note(&input, journals);
+        tar.into_inner().unwrap().finish().unwrap();
+        assert!(matches!(
+            axo.unpack_session(&input, cwd).await,
+            Err(Error::InvalidArchive { message, .. }) if message.contains(bad_id)
+        ));
+        assert!(axo.list_all_sessions().await.unwrap().is_empty());
+        assert!(!cwd.join("sessions").exists());
+    }
+
+    // A missing child is skippable, unlike a readable one with no qualifying entry.
+    fs::remove_file(child_path).unwrap();
+    let packed = axo.pack_session(&root_path, &archive).await.unwrap();
+    assert_eq!(packed.sessions, 1);
+}
+
+fn restore() -> Entry {
+    Entry::FileRestore {
+        base: EntryBase::new(EntryId("test".into()), None),
+        changes: vec![],
+    }
+}
+
+#[tokio::test]
+async fn file_restore_alone_survives_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let axo = host(cwd, vec![]).await.axo;
+    let path = cwd.join("root.jsonl");
+    let archive = cwd.join("restore.tar.gz");
+    let entry = restore();
+    write_journal(
+        &path,
+        &Header::new(cwd.to_owned(), None, None),
+        std::slice::from_ref(&entry),
+    );
+    axo.pack_session(&path, &archive).await.unwrap();
+    let unpacked = axo.unpack_session(&archive, cwd).await.unwrap();
+    let (_, entries) = axo.open_session_read(&unpacked.path).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].entry, entry);
+}
+
 #[tokio::test]
 async fn unpack_rejects_entries_outside_the_archive() {
     let dir = tempfile::tempdir().unwrap();
     let axo = host(dir.path(), vec![]).await.axo;
     let cwd = dir.path();
     let header = Header::new(cwd.to_owned(), None, None);
-    let manifest = json!({"version":1,"root":header.id,"sessions":[{"id":header.id,"cwd":cwd}]});
-    let entry = Entry::FileRestore {
-        base: EntryBase::new(EntryId("test".into()), None),
-        changes: vec![],
-    };
-    let journal = format!(
-        "{}\n{}\n",
-        serde_json::to_string(&header).unwrap(),
-        serde_json::to_string(&entry).unwrap()
-    );
+    let journal = cwd.join("root.jsonl");
+    write_journal(&journal, &header, &[restore()]);
     let archive = cwd.join("bad.tar.gz");
     for kind in [EntryType::Regular, EntryType::Symlink] {
-        let mut tar = Builder::new(GzEncoder::new(
-            File::create(&archive).unwrap(),
-            Compression::fast(),
-        ));
-        for (name, body) in [
-            ("manifest.json".to_owned(), manifest.to_string()),
-            (format!("journals/{}.jsonl", header.id), journal.clone()),
-            (format!("files/{}/note", header.id), "note".into()),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(body.len() as u64);
-            tar.append_data(&mut h, name, body.as_bytes()).unwrap();
-        }
+        let mut tar = archive_with_note(&archive, &[(&header, &journal)]);
         let mut h = tar::Header::new_gnu();
         h.set_size(0);
         h.set_entry_type(kind);

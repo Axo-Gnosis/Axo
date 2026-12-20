@@ -541,7 +541,7 @@ pub(crate) fn session_schemes(
 
 #[expose(block = SESSION_CORE, object = "session")]
 impl Session {
-    /// The session file. With lazy creation it exists only after the first submission.
+    /// The session file path, known even before a lazily created file exists.
     #[ext]
     pub fn path(&self) -> &Path {
         &self.hooks.path

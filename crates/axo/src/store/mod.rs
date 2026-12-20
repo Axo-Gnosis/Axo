@@ -67,9 +67,10 @@ pub(crate) fn run_usage(entries: &[SeqEntry], run_id: &str) -> Usage {
 /// Where session files live. [`JsonlStore`] is the default; a host may supply its own.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// A writer for a new session. Storage may be created lazily, on the
-    /// first `submission`, non-system `message` or `child_start` entry; a fork
-    /// (header with `parent_session`) is created right away.
+    /// A writer for a new session. A fork (header with `parent_session`) must exist
+    /// immediately. Otherwise storage may be lazy, but the journal must be readable
+    /// by the end of the first `submission`, non-system `message`, `child_start` or
+    /// `file_restore` append.
     async fn create(&self, header: Header) -> Result<Box<dyn SessionWriter>, Error>;
 
     /// Opens an existing session for writing. Holds the single-writer lock

@@ -6743,7 +6743,7 @@ export type CredentialOutput = Credential_Serialize;
 
 export interface Session {
   /**
-   * The session file. With lazy creation it exists only after the first submission.
+   * The session file path, known even before a lazily created file exists.
    */
   path(signal?: AbortSignal): Promise<SessionPathResult>;
   // withheld: id — the handle carries it as the `id` property
