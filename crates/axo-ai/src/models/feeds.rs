@@ -109,7 +109,7 @@ impl Models {
             listed = listing::read(dir).await;
             match catalog::read(dir).await {
                 Some((cached, cached_age)) => {
-                    inputs.catalog = Some(rules::map_catalog(&cached));
+                    inputs.catalog = Some(cached);
                     inputs.catalog_fetched = Instant::now().checked_sub(cached_age);
                     age = cached_age;
                 }
@@ -309,24 +309,9 @@ async fn gather(
     let catalog = match cache_dir {
         Some(_) => {
             let url = config.catalog_url.as_deref().unwrap_or(catalog::URL);
-            fetch_catalog(http, url).await.map(Some)
+            catalog::fetch(http, url).await.map(Some)
         }
         None => Ok(None),
     };
     Pending { catalog }
-}
-
-/// Downloads and maps the catalog. A feed with no usable models is not a candidate.
-async fn fetch_catalog(
-    http: &reqwest::Client,
-    url: &str,
-) -> Result<(bytes::Bytes, rules::CatalogModels), Error> {
-    let (bytes, catalog) = catalog::fetch(http, url).await?;
-    let mapped = rules::map_catalog(&catalog);
-    if mapped.models.is_empty() {
-        return Err(Error::Config(
-            "models.dev catalog has no usable models".into(),
-        ));
-    }
-    Ok((bytes, mapped))
 }

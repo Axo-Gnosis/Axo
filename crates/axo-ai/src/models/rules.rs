@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::types::{ServiceTier, ThinkingLevel};
 
-use super::catalog::{Catalog, DevApi, DevCost, DevModel, DevOverride};
+use super::catalog::{DevApi, DevCost, DevModel, DevOverride, DevProvider};
 
 /// One catalog fetch, mapped: what a rebuild needs from the feed without keeping the feed.
 pub(crate) struct CatalogModels {
@@ -35,15 +35,17 @@ pub(crate) struct CatalogProvider {
 }
 
 /// Maps every catalog row axo can serve.
-pub(crate) fn map_catalog(catalog: &Catalog) -> CatalogModels {
+pub(super) fn map_catalog<'a>(
+    catalog: impl Iterator<Item = (String, DevProvider<'a>)>,
+) -> CatalogModels {
     let mut models = Vec::new();
     let mut providers = HashMap::new();
     let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
 
     for (provider_id, provider) in catalog {
         let before = models.len();
-        for (model_id, raw) in &provider.models {
-            let dev = match DevModel::deserialize(raw) {
+        for (model_id, raw) in provider.models {
+            let dev = match serde_json::from_str::<DevModel>(raw.get()) {
                 Ok(dev) => dev,
                 Err(error) => {
                     tracing::debug!(
@@ -52,16 +54,16 @@ pub(crate) fn map_catalog(catalog: &Catalog) -> CatalogModels {
                     continue;
                 }
             };
-            if let Some(model) = catalog_model(provider_id, model_id, dev, &today) {
+            if let Some(model) = catalog_model(&provider_id, &model_id, dev, &today) {
                 models.push(Arc::new(model));
             }
         }
         if models.len() > before {
             providers.insert(
-                provider_id.clone(),
+                provider_id,
                 CatalogProvider {
-                    env: provider.env.clone(),
-                    name: provider.name.clone(),
+                    env: provider.env,
+                    name: provider.name,
                 },
             );
         }
@@ -552,7 +554,7 @@ mod tests {
     #[test]
     fn catalog_command_endpoints_are_skipped() {
         for base_url in ["!${X}", "!echo https://example.invalid"] {
-            let catalog: Catalog = serde_json::from_value(serde_json::json!({
+            let catalog = serde_json::to_vec(&serde_json::json!({
                 "command-provider": {
                     "models": {"model": {
                         "type": "chat",
@@ -566,7 +568,7 @@ mod tests {
                 }
             }))
             .unwrap();
-            let mapped = map_catalog(&catalog);
+            let mapped = crate::models::catalog::parse(&catalog).unwrap();
             assert!(
                 mapped
                     .models

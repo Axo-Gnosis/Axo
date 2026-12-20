@@ -173,6 +173,7 @@ async fn catalog_rows_map_from_feed_data() {
                 "tools": {"updates": ["add", "remove", "replace"]}
             }}}
         })),
+        "malformed": messages(json!({"limit": {"context": "invalid"}})),
         "budget": messages(json!({"capabilities": {"reasoning": {
             "effort": efforts, "budget": {"min": 1024}
         }}})),
@@ -193,6 +194,7 @@ async fn catalog_rows_map_from_feed_data() {
         "groq": dev_row("chat-completions", "@ai-sdk/groq", json!({})),
         "image": messages(json!({"type": "image"})),
     }},
+    "broken": {"env": false, "models": {"valid": messages(json!({}))}},
     "openai": {"env": ["OPENAI_KEY"], "models": {
         "responses": dev_row("responses", "@ai-sdk/openai", json!({})),
         "chat": dev_row("chat-completions", "@ai-sdk/openai", json!({})),
@@ -266,6 +268,8 @@ async fn catalog_rows_map_from_feed_data() {
     assert_eq!(websocket("openai/chat"), None);
     assert_eq!(websocket("openai/off"), Some(false));
     assert!(models.find("p/image").is_none());
+    assert!(models.find("p/malformed").is_none());
+    assert!(models.find("broken/valid").is_none());
 
     let cost = models.find("p/priced").unwrap().cost.unwrap();
     assert_eq!(cost.cache_write, 2.5);

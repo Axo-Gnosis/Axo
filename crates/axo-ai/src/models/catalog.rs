@@ -8,26 +8,25 @@ use bytes::Bytes;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::error::Error;
+
+use super::rules::{CatalogModels, map_catalog};
 
 pub(crate) const URL: &str = "https://models.dev/experimental/v2.0/api.json";
 const FILE: &str = "models.dev.v2.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Raw models.dev data by provider id.
-pub(crate) type Catalog = IndexMap<String, DevProvider>;
-
-/// One models.dev provider. Models stay raw so one malformed row cannot drop the
-/// provider; [`DevModel`] is parsed per model.
+/// Borrow the model rows from the feed so each can be decoded independently.
 #[derive(Debug, Deserialize)]
-pub(crate) struct DevProvider {
+pub(crate) struct DevProvider<'a> {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub env: Vec<String>,
-    #[serde(default)]
-    pub models: IndexMap<String, Value>,
+    #[serde(default, borrow)]
+    pub models: IndexMap<String, &'a RawValue>,
 }
 
 // The feed path says "experimental": every field defaults so a missing one never fails a row.
@@ -160,7 +159,7 @@ pub(crate) fn path(cache_dir: &Path) -> PathBuf {
 
 /// The cached catalog and its age (`Duration::MAX` when unknown). `None` when the cache is
 /// missing, or after a warning when it cannot be read or parsed.
-pub(crate) async fn read(cache_dir: &Path) -> Option<(Catalog, Duration)> {
+pub(crate) async fn read(cache_dir: &Path) -> Option<(CatalogModels, Duration)> {
     let path = path(cache_dir);
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
@@ -180,6 +179,7 @@ pub(crate) async fn read(cache_dir: &Path) -> Option<(Catalog, Duration)> {
             return None;
         }
     };
+    drop(bytes);
     // A modification time in the future counts as fresh.
     let age = tokio::fs::metadata(&path)
         .await
@@ -191,7 +191,10 @@ pub(crate) async fn read(cache_dir: &Path) -> Option<(Catalog, Duration)> {
 }
 
 /// Downloads and parses the catalog at `url`, returning the raw bytes for the cache too.
-pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<(Bytes, Catalog), Error> {
+pub(crate) async fn fetch(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(Bytes, CatalogModels), Error> {
     let bytes = http
         .get(url)
         .timeout(FETCH_TIMEOUT)
@@ -201,6 +204,11 @@ pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<(Bytes, C
         .bytes()
         .await?;
     let catalog = parse(&bytes)?;
+    if catalog.models.is_empty() {
+        return Err(Error::Config(
+            "models.dev catalog has no usable models".into(),
+        ));
+    }
     Ok((bytes, catalog))
 }
 
@@ -217,19 +225,18 @@ pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error>
     Ok(())
 }
 
-/// Parse the catalog, skipping providers whose metadata is malformed.
-fn parse(bytes: &[u8]) -> Result<Catalog, Error> {
-    let raw: IndexMap<String, Value> = serde_json::from_slice(bytes)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(
-            |(id, value)| match serde_json::from_value::<DevProvider>(value) {
-                Ok(provider) => Some((id, provider)),
-                Err(error) => {
-                    tracing::debug!("skipping malformed models.dev provider {id}: {error}");
-                    None
-                }
-            },
-        )
-        .collect())
+/// Index borrowed provider slices in feed order, then map one provider at a time.
+/// A malformed provider's metadata must not prevent decoding its siblings.
+pub(super) fn parse(bytes: &[u8]) -> Result<CatalogModels, Error> {
+    let raw: IndexMap<String, &RawValue> = serde_json::from_slice(bytes)?;
+    let providers = raw.into_iter().filter_map(|(id, value)| {
+        match serde_json::from_str::<DevProvider>(value.get()) {
+            Ok(provider) => Some((id, provider)),
+            Err(error) => {
+                tracing::debug!("skipping malformed models.dev provider {id}: {error}");
+                None
+            }
+        }
+    });
+    Ok(map_catalog(providers))
 }

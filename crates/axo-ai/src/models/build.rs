@@ -338,8 +338,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_config_preserves_patch_order_and_header_only_arcs() {
-        let catalog = rules::map_catalog(
-            &serde_json::from_value(json!({
+        let catalog = crate::models::catalog::parse(
+            &serde_json::to_vec(&json!({
                 "mapped": {"models": {"row": {
                     "type": "chat",
                     "capabilities": {"tools": {"supported": true}},
@@ -351,7 +351,8 @@ mod tests {
                 }}}
             }))
             .unwrap(),
-        );
+        )
+        .unwrap();
         let original = &catalog.models[0];
         let dir = tempfile::tempdir().unwrap();
         let credentials: Arc<dyn CredentialStore> = Arc::new(crate::FileCredentialStore::new(
