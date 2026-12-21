@@ -25,6 +25,8 @@ use crate::wire::{AskProgress, AskUrl, Hello, Incoming, Opened, is_terminal};
 
 /// The bundle's file name under `Options::dir`.
 pub const BUNDLE: &str = "pi-helper.js";
+/// pi's package manifest's file name, beside the bundle.
+pub const BUNDLE_PACKAGE: &str = "package.json";
 const MAX_FRAME: usize = 64 << 20;
 const MAX_SOCKET_PATH: usize = 107;
 const HANDSHAKE: Duration = Duration::from_secs(15);

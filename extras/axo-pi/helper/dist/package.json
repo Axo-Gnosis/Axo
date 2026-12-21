@@ -1,0 +1,7 @@
+{
+  "name": "@earendil-works/pi-coding-agent",
+  "version": "1.10.0",
+  "piConfig": {
+    "configDir": ".pi"
+  }
+}

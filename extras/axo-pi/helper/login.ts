@@ -55,7 +55,8 @@ function interaction(ask: Ask, signal: AbortSignal): AuthInteraction {
           id,
           label: description ? `${label}: ${description}` : label,
         }));
-        return String(await ask("select", { message: prompt.message, options }, withdrawn));
+        const select = { message: prompt.message, options, ...(prompt.default ? { default: prompt.default } : {}) };
+        return String(await ask("select", select, withdrawn));
       }
       const answer = ask(
         "prompt",

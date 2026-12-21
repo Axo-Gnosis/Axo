@@ -1,1 +1,2 @@
-node_modules/
+# A symlink to the pinned pi's runtime packages (`bun run build.ts`), so no trailing slash.
+/node_modules

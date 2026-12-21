@@ -46,7 +46,7 @@ Usage limits are read through axo: `Models::usage(id)` returns what is known wit
 
 ## Versioning
 
-`extras/` lives in the `axo` repository and depends on `../crates/*` by path, so core and extras always match in the same commit. Hosts point both core and extras dependencies at the same `axo` git repository (branch or rev) and never need coordinated bumps. `axo-pi`'s helper pins one pi release (`helper/package.json`); the crate README says how to move it.
+`extras/` lives in the `axo` repository and depends on `../crates/*` by path, so core and extras always match in the same commit. Hosts point both core and extras dependencies at the same `axo` git repository (branch or rev) and never need coordinated bumps. `axo-pi`'s helper pins a commit of pi's main branch and a pi.dev model catalog (`helper/flake.lock`, `helper/model-catalog.json`); the crate README says how to move them.
 
 Two third-party pins still apply to downstream hosts:
 
@@ -61,7 +61,7 @@ Run inside the repository's `nix develop` shell (from the repo root, or drop `--
 nix develop -c cargo nextest run --manifest-path extras/Cargo.toml --workspace   # fast parallel runner (or `cargo test`)
 nix develop -c cargo clippy --manifest-path extras/Cargo.toml --workspace --all-targets -- -D warnings
 nix develop -c cargo fmt --manifest-path extras/Cargo.toml --all --check
-nix develop -c bun test extras/axo-pi/helper                                     # axo-pi's TypeScript
+nix develop -c bun test extras/axo-pi/helper                                     # axo-pi's TypeScript (after `bun run build.ts` there links pi)
 AXO_TEST_BUN=<absolute bun> nix develop -c cargo test --manifest-path extras/Cargo.toml -p axo-pi --test bridge   # real Bun and pi, offline
 cargo run --manifest-path extras/Cargo.toml -p axo-pi --example smoke -- <absolute bun> [list | logins | <provider>/<model>] [separate]   # live, with your pi logins
 cargo run --manifest-path extras/Cargo.toml -p axo-codex --example login -- --dir <dir> openai-codex                 # login, then print usage

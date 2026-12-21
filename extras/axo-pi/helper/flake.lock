@@ -1,0 +1,49 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1788316716,
+        "narHash": "sha256-bc7rSpXIdn9QWGNqfWcPZWOhEVF8NoeAZkWq0XWnf/k=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3ed67ec0a4d3c7ab4ae1f04f8ee8df07bfa506a2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "pi": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-darwin-x64": [
+          "pi",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797823105,
+        "narHash": "sha256-HpjCuVMYYWr3F7r6FNfGhi7ZZHBZEAFJ2H7hiGNcTag=",
+        "owner": "earendil-works",
+        "repo": "pi",
+        "rev": "000e023a0d49d2cb90ae4406a66c120acd6d93bf",
+        "type": "github"
+      },
+      "original": {
+        "owner": "earendil-works",
+        "repo": "pi",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "pi": "pi"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

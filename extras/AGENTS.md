@@ -30,10 +30,10 @@ Run inside the repository's `nix develop` shell (from repo root, or omit `--mani
 cargo clippy --manifest-path extras/Cargo.toml --workspace --all-targets -- -D warnings
 cargo nextest run --manifest-path extras/Cargo.toml --workspace   # or `cargo test`
 cargo fmt --manifest-path extras/Cargo.toml --all --check
-bun test extras/axo-pi/helper                                     # the TypeScript half of axo-pi
-(cd extras/axo-pi/helper && bun install --frozen-lockfile && bun run build.ts)   # after any change in helper/
+(cd extras/axo-pi/helper && bun run build.ts)                     # links pi, rebuilds the bundle; after any change in helper/
+bun test extras/axo-pi/helper                                     # the TypeScript half of axo-pi (needs the link above)
 ```
 
-`axo-pi` runs a private Bun helper whose TypeScript lives in `extras/axo-pi/helper/`; the crate embeds the committed bundle `helper/dist/pi-helper.js`. Rebuild it with the second Bun command after changing anything in `helper/` and commit `dist/` with the sources; the `bundle` test fails while it is stale. The acceptance test (`--test bridge`) runs only with `$AXO_TEST_BUN` set to an absolute Bun path and needs no network; without it nextest lists nothing and a direct run prints a skip.
+`axo-pi` runs a private Bun helper whose TypeScript lives in `extras/axo-pi/helper/`; the crate embeds the committed bundle `helper/dist/pi-helper.js` and pi's manifest `helper/dist/package.json`. The helper pins a commit of pi's main branch (`helper/flake.lock`) and a pi.dev model catalog (`helper/model-catalog.json`), built through pi's own Nix package; `helper/update.fish` moves both to the latest. Rebuild with the first Bun command after changing anything in `helper/` and commit `dist/` with the sources; the `bundle` test fails while it is stale. The acceptance test (`--test bridge`) runs only with `$AXO_TEST_BUN` set to an absolute Bun path and needs no network; without it nextest lists nothing and a direct run prints a skip.
 
 The dev shell compiles workspace crates incrementally and takes dependencies from `sccache`. While iterating, run the clippy command instead of `cargo check`: clippy reports everything check does and the two share no work, so running both costs about twice as much.

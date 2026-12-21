@@ -19,7 +19,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::helper::{BUNDLE, Config, Helper, shut_down};
+use crate::helper::{BUNDLE, BUNDLE_PACKAGE, Config, Helper, shut_down};
 
 /// Every provider this crate publishes is `PREFIX` + pi's provider id.
 pub const PREFIX: &str = "pi-";
@@ -29,6 +29,9 @@ const OWNER: &str = "axo-pi";
 
 /// The helper, built from `helper/` (see the README).
 const BUNDLE_JS: &str = include_str!("../helper/dist/pi-helper.js");
+/// pi's package manifest. pi reads its own version, which pi.dev serves model catalogs by,
+/// from the nearest `package.json` above the bundle.
+const BUNDLE_PACKAGE_JSON: &str = include_str!("../helper/dist/package.json");
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -345,13 +348,16 @@ async fn follow(pi: Weak<Inner>, mut changed: mpsc::UnboundedReceiver<()>) {
     }
 }
 
-/// Writes the embedded bundle to `<dir>/pi-helper.js` when missing or different.
+/// Writes the embedded bundle and pi's manifest to `<dir>` when missing or different.
 fn install(dir: &Path) -> Result<(), Error> {
-    let path = dir.join(BUNDLE);
-    match std::fs::read(&path) {
-        Ok(current) if current == BUNDLE_JS.as_bytes() => Ok(()),
-        _ => Ok(std::fs::write(&path, BUNDLE_JS)?),
+    for (name, contents) in [(BUNDLE, BUNDLE_JS), (BUNDLE_PACKAGE, BUNDLE_PACKAGE_JSON)] {
+        let path = dir.join(name);
+        match std::fs::read(&path) {
+            Ok(current) if current == contents.as_bytes() => {}
+            _ => std::fs::write(&path, contents)?,
+        }
     }
+    Ok(())
 }
 
 /// pi's provider id from an id with or without `PREFIX`.

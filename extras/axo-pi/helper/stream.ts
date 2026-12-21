@@ -11,7 +11,7 @@ import type {
 import { axoEvent, errorEvent, failureOf, piMessages, piOptions } from "./convert.ts";
 
 /** Requests identify themselves exactly as pi's own agent does. */
-const IDENTITY: ClientIdentity = { userAgent: "detailed", attribution: PI_ATTRIBUTION };
+const IDENTITY: ClientIdentity = { userAgent: "detailed", client: "pi-coding-agent", attribution: PI_ATTRIBUTION };
 
 export interface StreamArgs {
   /** pi's provider ID, without the `pi-` prefix. */

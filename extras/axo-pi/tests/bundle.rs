@@ -5,7 +5,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-const STALE: &str = "helper bundle is stale: run \"bun install --frozen-lockfile && bun run build.ts\" in extras/axo-pi/helper";
+const STALE: &str = "helper bundle is stale: run \"bun run build.ts\" in extras/axo-pi/helper";
 
 #[test]
 fn bundle_inputs_match_the_sources() {
@@ -28,8 +28,10 @@ fn bundle_inputs_match_the_sources() {
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| {
-            matches!(name.as_str(), "bun.lock" | "package.json")
-                || (name.ends_with(".ts") && !name.ends_with(".test.ts") && name != "build.ts")
+            matches!(
+                name.as_str(),
+                "flake.nix" | "flake.lock" | "model-catalog.json"
+            ) || (name.ends_with(".ts") && !name.ends_with(".test.ts") && name != "build.ts")
         })
         .collect();
     sources.sort();

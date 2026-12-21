@@ -78,4 +78,11 @@ Reference: pi. Early warning: omp.
 
 ## `axo-pi`
 
-Pins pi `1.10.0` in `axo-pi/helper/package.json`; the bump steps are in [its README](axo-pi/README.md).
+Runs pi's own library, so it mirrors no wire values. It pins a commit of pi's main branch in `axo-pi/helper/flake.lock` and the pi.dev model catalog generated from main in `axo-pi/helper/model-catalog.json`; `axo-pi/helper/update.fish` moves both, and the review steps are in [its README](axo-pi/README.md#moving-pi).
+
+**Reconciled at** pi `000e023a0` (main, 2026-12-21; npm `1.10.0` plus unreleased work), catalog `sha256-e5628199…`, reviewed against `v1.10.0` through the `Unreleased` changelogs and the diffs of the types the helper uses (`AuthPrompt`, `AuthInteraction`, `ClientIdentity`, `ModelRuntime`, `SettingsManager`, the bundled login loaders). All of it was additive. Adopted: a `select` login prompt's `default` goes to the host's `LoginSelect::default`, and requests carry the `pi-coding-agent` product token pi's agent sends.
+
+**Deliberate differences**
+
+- No `catchRedirect`: axo's login interaction has no seam for a host to catch a browser redirect, so pi's own loopback listener and a pasted redirect URL serve the sign-in.
+- No `ModelRuntime.dispose()`: the helper keeps one runtime for its whole life and never retires it.

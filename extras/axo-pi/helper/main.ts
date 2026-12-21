@@ -7,7 +7,6 @@ import type { AuthType } from "@earendil-works/pi-ai";
 import { createConnection } from "node:net";
 import type { AssistantEventInput } from "../../../packages/axo-extension-sdk/bindings.ts";
 import { signIn, signInOptions, signOut } from "./login.ts";
-import packageJson from "./package.json";
 import { accounts, catalog, log, messageOf, open, type OpenArgs, type Pi } from "./pi.ts";
 import { stream, type StreamArgs } from "./stream.ts";
 
@@ -16,7 +15,8 @@ import { stream, type StreamArgs } from "./stream.ts";
 registerBunOAuthFlows();
 
 const MAX_FRAME = 64 * 1024 * 1024;
-const PI_VERSION = packageJson.dependencies["@earendil-works/pi-coding-agent"];
+/** pi's version and commit (`1.10.0+000e023a0`), set by `build.ts`. */
+declare const PI_BUILD: string;
 
 const socketPath = process.env.AXO_PI_SOCKET;
 const nonce = process.env.AXO_PI_NONCE;
@@ -71,7 +71,7 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-socket.on("connect", () => send({ hello: nonce, pi: PI_VERSION }));
+socket.on("connect", () => send({ hello: nonce, pi: PI_BUILD }));
 socket.on("data", receive);
 socket.on("error", (error) => fail(`socket: ${error.message}`));
 socket.on("close", () => process.exit(0));
