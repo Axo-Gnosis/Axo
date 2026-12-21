@@ -18,7 +18,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{PendingNestedCall, SessionEvent, SessionHooks, journal};
-use crate::compaction::Limits;
+use crate::compaction::{self, Limits};
 use crate::error::Error;
 use crate::jobs::ChildProgress;
 use crate::recovery;
@@ -647,14 +647,18 @@ impl Persist for SessionHooks {
                 let mut batch = Vec::with_capacity(2);
                 // The start first: a receipt never names a job whose start is not on disk.
                 batch.extend(receipts.start.take());
+                let is_assistant = matches!(message, AgentMessage::Llm(Message::Assistant(_)));
+                let prompt_estimate = is_assistant.then(|| {
+                    compaction::estimate_messages(&self.journal.view().projection.messages)
+                });
                 batch.push(Entry::Message {
                     base: journal::base(),
                     message: message.clone(),
                     submission_id: receipts.submission_id.take(),
                     admitted_jobs: std::mem::take(&mut receipts.admitted_jobs),
                     delivered_jobs: std::mem::take(&mut receipts.delivered_jobs),
-                    setup: matches!(message, AgentMessage::Llm(Message::Assistant(_)))
-                        .then(|| self.reply_setup()),
+                    setup: is_assistant.then(|| self.reply_setup()),
+                    prompt_estimate,
                 });
                 let appended = self.append(batch).await;
                 jobs.settle(receipts, appended.is_ok()).await;

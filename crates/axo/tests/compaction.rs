@@ -111,18 +111,31 @@ async fn seed_with_options(
         .await
         .unwrap();
     let path = writer.path().to_path_buf();
-    let mut parent = None;
+    let model_entry = EntryId::generate(|_| false);
+    writer
+        .append(Entry::ModelChange {
+            base: EntryBase::new(model_entry.clone(), None),
+            provider: "test".into(),
+            model_id: "m".into(),
+            cause: None,
+        })
+        .await
+        .unwrap();
+    let mut parent = Some(model_entry);
     let mut ids = Vec::new();
-    for message in messages {
+    for (at, message) in messages.iter().enumerate() {
         let id = EntryId::generate(|_| false);
+        let prompt_estimate =
+            matches!(message, Message::Assistant(_)).then(|| estimated(&messages[..at]));
         writer
             .append(Entry::Message {
                 base: EntryBase::new(id.clone(), parent),
-                message: AgentMessage::Llm(message),
+                message: AgentMessage::Llm(message.clone()),
                 submission_id: None,
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
                 setup: None,
+                prompt_estimate,
             })
             .await
             .unwrap();
@@ -943,10 +956,8 @@ async fn clearing_counts_marker_overhead_and_uses_the_exact_headroom_boundary() 
         drop(session);
         let mut config = settings(0);
         config["compaction"]["enabled"] = json!(true);
-        // The smallest trigger whose derived headroom still leaves `candidate`.
-        let trigger = (candidate..)
-            .find(|t| t - (t / 10).min(20_000) >= candidate)
-            .unwrap();
+        // The smallest trigger whose derived 20% headroom still leaves `candidate`.
+        let trigger = (candidate..).find(|t| t - t / 5 >= candidate).unwrap();
         config["compaction"]["maxContext"] = json!(trigger + 1024 - u64::from(above));
         // Pin the tool-free serializer so its truncation of both results is observable.
         config["compaction"]["summaryRequest"] = json!("separate");
@@ -1043,7 +1054,7 @@ async fn clearing_stubs_aged_edit_arguments_and_replays_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = settings(0);
     config["compaction"]["enabled"] = json!(true);
-    // Trigger 100k: protects the newest 25k result tokens and must reach 90k.
+    // Trigger 100k: protects the newest 25k result tokens and must reach 80k.
     config["compaction"]["maxContext"] = json!(101_024);
     let (axo, api) = harness(
         dir.path(),
@@ -1158,8 +1169,8 @@ async fn cold_cache_clears_aged_results_below_the_threshold() {
 
 #[tokio::test]
 async fn clearing_alone_runs_between_its_threshold_and_the_trigger() {
-    // 400k window: clear_at is 300k, the trigger 398,976 and the clearing goal 280k.
-    for (old, clears) in [(700_000, true), (14_000, false)] {
+    // 400k window: clear_at is 300k, the trigger 398,976 and the early clearing goal 225k.
+    for (old, clears) in [(700_000, true), (210_000, false)] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = settings(0);
         config["compaction"]["enabled"] = json!(true);
@@ -1198,7 +1209,7 @@ async fn clearing_alone_runs_between_its_threshold_and_the_trigger() {
         let sent = estimated(requests[0].transcript.messages());
         if clears {
             assert_eq!(edits(added), vec![&ids[2]]);
-            assert!(sent <= 280_000, "{sent}");
+            assert!(sent <= 225_000, "{sent}");
         } else {
             assert!(edits(added).is_empty());
             assert!(sent > 300_000, "{sent}");
@@ -1367,6 +1378,7 @@ async fn compaction_retains_an_oversized_call_result_group_as_a_unit() {
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
                 setup: None,
+                prompt_estimate: None,
             })
             .await
             .unwrap();
@@ -1627,4 +1639,273 @@ async fn run_bookkeeping_before_a_user_cut_does_not_split_the_previous_turn() {
     );
     assert_eq!(kept.iter().filter(|m| text(m) == latest).count(), 1);
     assert!(kept.iter().any(|m| text(m) == "ok"));
+}
+
+#[tokio::test]
+async fn calibrated_clearing_rejects_underestimated_pass_and_escalates_to_compaction() {
+    // 400k window: clear_at = 300k (early target 225k), trigger = 398,976 (target 319,181).
+    // Local chars/3.5 is ~210k (already below 225k!), while provider input is 1.5x-1.9x higher.
+    for (measured, should_compact) in [(315_000u64, false), (405_000u64, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = settings(0);
+        config["compaction"]["enabled"] = json!(true);
+        config["compaction"]["summaryRequest"] = json!("separate");
+        let turns = if should_compact {
+            vec![
+                ScriptedTurn::Reply(reply_text("compacted summary")),
+                ScriptedTurn::Reply(reply_text("done")),
+            ]
+        } else {
+            vec![ScriptedTurn::Reply(reply_text("done"))]
+        };
+        let host = common::host_with(
+            dir.path(),
+            json!([{"id":"m", "contextWindow":400_000, "maxTokens":4096}]),
+            config,
+            turns,
+        )
+        .await;
+        let mut calibrated_reply = reply_text("ok");
+        calibrated_reply.usage.input = measured;
+        calibrated_reply.usage.total_tokens = measured;
+        let (session, _) = seed(
+            &host.axo,
+            dir.path(),
+            vec![
+                user("inspect logs"),
+                call("old", "read", json!({"path":"old.txt"})),
+                result("old", "read", "o".repeat(70_000)),
+                assistant("a".repeat(630_000)),
+                call("newest", "read", json!({"path":"newest.txt"})),
+                result("newest", "read", "p".repeat(35_000)),
+                Message::Assistant(calibrated_reply),
+            ],
+        )
+        .await;
+        let mut events = session.subscribe();
+        let baseline = entries(&host.axo, &session).await.len();
+        assert_eq!(
+            within(session.prompt("continue")).await.unwrap(),
+            RunOutcome::Done
+        );
+        let mut saw_maintenance = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                *event,
+                axo::SessionEvent::MaintenanceStart { .. }
+                    | axo::SessionEvent::MaintenanceEnd { .. }
+            ) {
+                saw_maintenance = true;
+            }
+        }
+        let raw = entries(&host.axo, &session).await;
+        let added = &raw[baseline..];
+        assert!(
+            edits(added).is_empty(),
+            "calibrated clearing must not commit when provider-scaled tokens remain above target"
+        );
+        if should_compact {
+            assert_eq!(checkpoints(added).len(), 1);
+            assert!(saw_maintenance);
+        } else {
+            assert!(checkpoints(added).is_empty());
+            assert!(
+                !saw_maintenance,
+                "declined early clearing must not emit MaintenanceStart/End"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn overflow_retry_stays_calibrated_after_omitting_failed_response() {
+    // 400k window: clear_at = 300k (early target 225k), trigger = 398,976 (target 319,181).
+    // Local prompt is ~240k, provider input is 360k (~1.5x). After clearing `old` (~20k local),
+    // uncalibrated ~220k would fit under 319,181, while calibrated ~330k does not.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = settings(0);
+    config["compaction"]["enabled"] = json!(true);
+    config["compaction"]["summaryRequest"] = json!("separate");
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m", "contextWindow":400_000, "maxTokens":4096}]),
+        config,
+        vec![
+            ScriptedTurn::Error("maximum context length exceeded".into()),
+            ScriptedTurn::Reply(reply_text("compacted summary")),
+            ScriptedTurn::Reply(reply_text("continue")),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+    let mut calibrated_reply = reply_text("ok");
+    calibrated_reply.usage.input = 360_000;
+    calibrated_reply.usage.total_tokens = 360_000;
+    let (session, _) = seed(
+        &host.axo,
+        dir.path(),
+        vec![
+            user("inspect logs"),
+            call("old", "read", json!({"path":"old.txt"})),
+            result("old", "read", "o".repeat(70_000)),
+            assistant("a".repeat(665_000)),
+            call("newest", "read", json!({"path":"newest.txt"})),
+            result("newest", "read", "p".repeat(105_000)),
+            Message::Assistant(calibrated_reply),
+        ],
+    )
+    .await;
+    let baseline = entries(&host.axo, &session).await.len();
+    assert_eq!(
+        within(session.prompt("continue investigating the remaining log entries"))
+            .await
+            .unwrap(),
+        RunOutcome::Done
+    );
+    let raw = entries(&host.axo, &session).await;
+    let added = &raw[baseline..];
+    let clearing_edits: Vec<_> = added
+        .iter()
+        .filter(|s| {
+            matches!(
+                &*s.entry,
+                Entry::ContextEdit {
+                    replacement: Some(_),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert!(
+        clearing_edits.is_empty(),
+        "overflow clearing must stay calibrated after omit_response wipes prior usage"
+    );
+    assert_eq!(checkpoints(added).len(), 1);
+    assert_eq!(host.api.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn context_event_stays_calibrated_after_clearing_commits() {
+    // 400k window: clear_at = 300k (early target 225k). Local prompt is ~210k with provider
+    // input 315k (~1.5x). Clearing `old` (~120k local) leaves ~90k local -> ~135k calibrated,
+    // which commits; the emitted Context event must report the calibrated count, not ~90k.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = settings(0);
+    config["compaction"]["enabled"] = json!(true);
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m", "contextWindow":400_000, "maxTokens":4096}]),
+        config,
+        vec![ScriptedTurn::Reply(reply_text("done"))],
+    )
+    .await;
+    let mut calibrated_reply = reply_text("ok");
+    calibrated_reply.usage.input = 315_000;
+    calibrated_reply.usage.total_tokens = 315_000;
+    let (session, ids) = seed(
+        &host.axo,
+        dir.path(),
+        vec![
+            user("inspect logs"),
+            call("old", "read", json!({"path":"old.txt"})),
+            result("old", "read", "o".repeat(420_000)),
+            assistant("a".repeat(280_000)),
+            call("newest", "read", json!({"path":"newest.txt"})),
+            result("newest", "read", "p".repeat(35_000)),
+            Message::Assistant(calibrated_reply),
+        ],
+    )
+    .await;
+    let mut events = session.subscribe();
+    let baseline = entries(&host.axo, &session).await.len();
+    assert_eq!(
+        within(session.prompt("continue")).await.unwrap(),
+        RunOutcome::Done
+    );
+    let mut saw_clear = false;
+    let mut context_after_clear = None;
+    while let Ok(event) = events.try_recv() {
+        match &*event {
+            axo::SessionEvent::Entry(seq)
+                if matches!(
+                    &*seq.entry,
+                    Entry::ContextEdit {
+                        replacement: Some(_),
+                        ..
+                    }
+                ) =>
+            {
+                saw_clear = true;
+            }
+            axo::SessionEvent::Context(usage) if saw_clear && context_after_clear.is_none() => {
+                context_after_clear = Some(usage.tokens);
+            }
+            _ => {}
+        }
+    }
+    let raw = entries(&host.axo, &session).await;
+    let added = &raw[baseline..];
+    assert_eq!(edits(added), vec![&ids[2]]);
+    let prompt_estimate = raw
+        .iter()
+        .find_map(|s| match &*s.entry {
+            Entry::Message {
+                base,
+                prompt_estimate,
+                ..
+            } if base.id == *ids.last().unwrap() => *prompt_estimate,
+            _ => None,
+        })
+        .expect("seeded reply carries prompt_estimate");
+    let requests = host.api.requests();
+    assert_eq!(requests.len(), 1);
+    let raw_local = estimated(requests[0].transcript.messages());
+    let expected =
+        (u128::from(raw_local) * 315_000u128).div_ceil(u128::from(prompt_estimate)) as u64;
+    let reported = context_after_clear.expect("clearing commit emits SessionEvent::Context");
+    assert_eq!(reported, expected);
+    assert!(reported > raw_local);
+}
+
+#[tokio::test]
+async fn clearing_protect_window_does_not_overshoot_with_second_large_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = settings(0);
+    config["compaction"]["enabled"] = json!(true);
+    // 400k window: protect_window = 40k, clear_at = 300k, early target = 225k.
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m", "contextWindow":400_000, "maxTokens":4096}]),
+        config,
+        vec![ScriptedTurn::Reply(reply_text("done"))],
+    )
+    .await;
+    let newest = "n".repeat(105_000); // ~30k tokens (protected as newest)
+    let second = "s".repeat(105_000); // ~30k tokens (30k + 30k = 60k > 40k -> must be cleared!)
+    let first = "f".repeat(700_000); // ~200k tokens (must be cleared)
+    let (session, ids) = seed(
+        &host.axo,
+        dir.path(),
+        vec![
+            user("check outputs"),
+            call("first", "read", json!({"path":"first.txt"})),
+            result("first", "read", first),
+            call("second", "read", json!({"path":"second.txt"})),
+            result("second", "read", second),
+            call("newest", "read", json!({"path":"newest.txt"})),
+            result("newest", "read", newest.clone()),
+            assistant("a".repeat(175_000)),
+        ],
+    )
+    .await;
+    let baseline = entries(&host.axo, &session).await.len();
+    assert_eq!(
+        within(session.prompt("continue")).await.unwrap(),
+        RunOutcome::Done
+    );
+    let raw = entries(&host.axo, &session).await;
+    let added = &raw[baseline..];
+    assert_eq!(edits(added), vec![&ids[2], &ids[4]]);
+    let sent = host.api.requests()[0].transcript.messages().to_vec();
+    assert!(sent.iter().any(|m| text(m) == newest));
 }

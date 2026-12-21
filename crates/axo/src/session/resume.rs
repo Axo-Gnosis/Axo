@@ -370,6 +370,7 @@ impl Session {
                             admitted_jobs,
                             delivered_jobs: Vec::new(),
                             setup: None,
+                            prompt_estimate: None,
                         }
                     })
                     .collect();

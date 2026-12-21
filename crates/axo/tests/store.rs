@@ -33,6 +33,7 @@ fn user_entry(id: &str, parent: Option<&str>, text: &str) -> Entry {
         admitted_jobs: Vec::new(),
         delivered_jobs: Vec::new(),
         setup: None,
+        prompt_estimate: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn assistant_entry(id: &str, parent: &str, text: &str) -> Entry {
         admitted_jobs: Vec::new(),
         delivered_jobs: Vec::new(),
         setup: None,
+        prompt_estimate: None,
     }
 }
 

@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-use super::{ClearGoal, Limits};
+use super::{ClearGoal, Limits, TokenScale};
 use crate::Error;
 use crate::context::skills::Skill;
 use crate::schemes::artifact::Artifacts;
@@ -92,12 +92,18 @@ pub(crate) fn prepare(
             protected.insert(index);
         }
     }
+    let scale = if clearing {
+        TokenScale::of(projection)
+    } else {
+        TokenScale::IDENTITY
+    };
     let mut recent = 0u64;
     let mut age_protected = HashSet::new();
     let window = match mode {
         ElisionMode::Clearing { limits, .. } => limits.protect_window(),
         _ => 4_000,
     };
+    let mut protected_any = false;
     for (index, message) in messages.iter().enumerate().rev() {
         if matches!(message, AgentMessage::Llm(Message::System(_))) {
             continue;
@@ -105,10 +111,16 @@ pub(crate) fn prepare(
         if clearing && !matches!(message, AgentMessage::Llm(Message::ToolResult(_))) {
             continue;
         }
-        if recent < window {
+        let count = scale.apply(super::message_tokens(message));
+        if clearing {
+            if !protected_any || recent.saturating_add(count) <= window {
+                age_protected.insert(index);
+                protected_any = true;
+            }
+        } else if recent < window {
             age_protected.insert(index);
         }
-        recent = recent.saturating_add(super::message_tokens(message));
+        recent = recent.saturating_add(count);
     }
     // Calls whose results this pass may clear: their large edit/write arguments go too.
     let aged_calls: HashSet<&str> = messages
@@ -205,7 +217,8 @@ pub(crate) fn prepare(
         replacements.push((id.clone(), ContextReplacement { content }));
     }
     if let ElisionMode::Clearing { goal, .. } = mode
-        && (replacements.is_empty() || !goal.met(initial, candidate_tokens))
+        && (replacements.is_empty()
+            || !goal.met(scale.apply(initial), scale.apply(candidate_tokens)))
     {
         return Ok(None);
     }

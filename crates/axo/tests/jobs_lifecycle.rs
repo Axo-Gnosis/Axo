@@ -170,6 +170,7 @@ async fn reopen_marks_admitted_jobs_interrupted_once() {
             admitted_jobs: admitted,
             delivered_jobs: Vec::new(),
             setup: None,
+            prompt_estimate: None,
         };
         let result = |base: EntryBase, n: u64| {
             message(
@@ -326,6 +327,7 @@ async fn job_ids_skip_every_recorded_id() {
                 admitted_jobs: Vec::new(),
                 delivered_jobs: vec!["bg_5".into()],
                 setup: None,
+                prompt_estimate: None,
             },
         ];
         for entry in rows {

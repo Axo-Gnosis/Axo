@@ -518,6 +518,7 @@ mod tests {
                 admitted_jobs: Vec::new(),
                 delivered_jobs: Vec::new(),
                 setup: None,
+                prompt_estimate: None,
             })
         }
 

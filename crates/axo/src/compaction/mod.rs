@@ -48,14 +48,19 @@ impl Limits {
         40_000.min(self.trigger / 4)
     }
 
-    /// Margin clearing must reach below its threshold.
+    /// Margin clearing must reach below the summary trigger to stand in for a summary.
     pub(crate) fn headroom(&self) -> u64 {
-        20_000.min(self.trigger / 10)
+        self.trigger / 5
     }
 
-    /// Estimate clearing must reach above the trigger to stand in for a summary.
+    /// Estimate a clearing pass must get under when the context is above the trigger (80% of trigger).
     pub(crate) fn clearing_target(&self) -> u64 {
         self.trigger - self.headroom()
+    }
+
+    /// Estimate a clearing pass must get under when the context is between `clear_at` and `trigger` (75% of `clear_at`).
+    pub(crate) fn early_clearing_target(&self) -> u64 {
+        self.clear_at - self.clear_at / 4
     }
 
     pub(crate) fn resolve(model: &Model, settings: &CompactionSettings) -> Result<Self, Error> {
@@ -126,9 +131,40 @@ fn tokens(messages: &[AgentMessage]) -> u64 {
     messages.iter().map(message_tokens).sum()
 }
 
-/// Projection has already invalidated usage by source ordering. System patches
-/// replay the current prompt without cloning the transcript or raw log.
-pub(crate) fn estimate(projection: &Projection) -> u64 {
+/// Observed provider input-tokens-per-local-estimate ratio from the path's latest
+/// calibrated reply, clamped to `[1.0, 2.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TokenScale {
+    num: u64,
+    den: u64,
+}
+
+impl TokenScale {
+    pub(crate) const IDENTITY: Self = Self { num: 1, den: 1 };
+
+    pub(crate) fn of(projection: &Projection) -> Self {
+        let Some((num, den)) = projection.calibration() else {
+            return Self::IDENTITY;
+        };
+        if den == 0 || num <= den {
+            Self::IDENTITY
+        } else if u128::from(num) > u128::from(den) * 2 {
+            Self { num: 2, den: 1 }
+        } else {
+            Self { num, den }
+        }
+    }
+
+    pub(crate) fn apply(self, tokens: u64) -> u64 {
+        if self.num == self.den || tokens == 0 {
+            return tokens;
+        }
+        let scaled = (u128::from(tokens) * u128::from(self.num)).div_ceil(u128::from(self.den));
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+}
+
+fn last_measured(projection: &Projection) -> Option<(usize, u64)> {
     for (at, message) in projection.messages.iter().enumerate().rev() {
         if let AgentMessage::Llm(Message::Assistant(assistant)) = message {
             let usage = &assistant.usage;
@@ -147,16 +183,28 @@ pub(crate) fn estimate(projection: &Projection) -> u64 {
                     StopReason::Error | StopReason::Aborted
                 )
             {
-                return measured.saturating_add(tokens(&projection.messages[at + 1..]));
+                return Some((at, measured));
             }
         }
     }
-    estimate_messages(&projection.messages)
+    None
+}
+
+/// Projection has already invalidated usage by source ordering. System patches
+/// replay the current prompt without cloning the transcript or raw log.
+pub(crate) fn estimate(projection: &Projection) -> u64 {
+    let scale = TokenScale::of(projection);
+    match last_measured(projection) {
+        Some((at, measured)) => {
+            measured.saturating_add(scale.apply(tokens(&projection.messages[at + 1..])))
+        }
+        None => scale.apply(estimate_messages(&projection.messages)),
+    }
 }
 
 // Edits invalidate provider measurements, so clearing evaluates the actual
 // candidate with the same replayed-system fallback used by projection estimates.
-pub(super) fn estimate_messages(messages: &[AgentMessage]) -> u64 {
+pub(crate) fn estimate_messages(messages: &[AgentMessage]) -> u64 {
     let prompt = replay_system_message(messages.iter().filter_map(|message| match message {
         AgentMessage::Llm(Message::System(value)) => Some(value),
         _ => None,
@@ -360,11 +408,12 @@ pub(crate) fn prepare_compaction(
     let Some(&first) = cuts.first() else {
         return Err(Error::Compaction("Nothing to compact".into()));
     };
+    let scale = TokenScale::of(projection);
     let mut cut = first;
     let mut accumulated = 0u64;
     let mut exceeded = false;
     for at in (start..sources.len()).rev() {
-        let count = tokens(messages(at));
+        let count = scale.apply(tokens(messages(at)));
         if count == 0 || is_carried(at) {
             continue;
         }
@@ -432,7 +481,7 @@ pub(crate) fn prepare_compaction(
         (cut..sources.len())
             .flat_map(&messages)
             .filter(|m| real_user(m))
-            .map(message_tokens)
+            .map(|m| scale.apply(message_tokens(m)))
             .sum(),
     );
     let mut preserved = Vec::new();
@@ -440,7 +489,7 @@ pub(crate) fn prepare_compaction(
         let Some(message) = messages(at).iter().find(|m| real_user(m)) else {
             continue;
         };
-        let count = message_tokens(message);
+        let count = scale.apply(message_tokens(message));
         if count > remaining {
             break;
         }

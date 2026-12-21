@@ -11,6 +11,7 @@ use axo_ai::{
 use indexmap::IndexMap;
 use tokio_util::sync::CancellationToken;
 
+use super::TokenScale;
 use crate::config::{PromptOverride, RetrySettings, SummaryRequest};
 use crate::context::Diagnostic;
 use crate::context::conversation::{lowered, serialize, user};
@@ -101,6 +102,7 @@ pub(crate) struct SummaryContext<'a> {
     pub thinking: ThinkingLevel,
     pub session_id: &'a str,
     pub reply: u64,
+    pub scale: TokenScale,
     pub prompts: &'a SummaryPrompts,
     pub retry: RetrySettings,
     pub events: &'a tokio::sync::broadcast::Sender<Arc<SessionEvent>>,
@@ -181,10 +183,12 @@ fn ceiling(
     transcript: &Transcript,
     live: bool,
 ) -> Result<u64, SummaryFailure> {
-    let input = transcript
-        .iter()
-        .map(estimate_message_tokens)
-        .fold(0u64, u64::saturating_add);
+    let input = context.scale.apply(
+        transcript
+            .iter()
+            .map(estimate_message_tokens)
+            .fold(0u64, u64::saturating_add),
+    );
     let output = context
         .model
         .context_window

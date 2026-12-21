@@ -11,8 +11,8 @@ use super::SessionEvent;
 use super::delivery::Claim;
 use super::journal::{self, View};
 use super::{Selection, Session, SessionHooks, detached};
-use crate::compaction::elide::ElisionMode;
-use crate::compaction::{self, ClearGoal, Limits};
+use crate::compaction::elide::{Artifact, ElisionMode};
+use crate::compaction::{self, ClearGoal, Limits, TokenScale};
 use crate::config::{CompactionSettings, SummaryRequest};
 use crate::error::Error;
 use crate::store::{CompactionReason, Entry, EntryId, SeqEntry, project};
@@ -76,6 +76,12 @@ enum MaintenanceOperation {
         target: Option<EntryId>,
         focus: Option<String>,
     },
+}
+
+struct PreparedElision {
+    artifacts: Vec<Artifact>,
+    pending: Vec<Entry>,
+    revision: u64,
 }
 
 /// Immutable operation inputs plus synchronous cancellation for Drop and dismiss.
@@ -180,8 +186,9 @@ impl SessionHooks {
         limits: &Limits,
         require_trigger: bool,
     ) -> Result<u64, Error> {
-        // ponytail: copies the entries once per maintenance commit; projecting over a
-        // borrowed prefix plus suffix would avoid it if commits ever become frequent.
+        // ponytail: clones the entry list on every candidate check (including declined
+        // clearing passes in the clear_at..trigger band); projecting over a borrowed
+        // prefix plus suffix would avoid it if profiles show it.
         let mut entries = view.entries.clone();
         let seq = entries.last().map_or(0, |entry| entry.seq);
         let mut parent = entries
@@ -246,6 +253,7 @@ impl SessionHooks {
     async fn summarize(
         &self,
         limits: Limits,
+        scale: TokenScale,
         kind: &str,
         generate: impl for<'a> AsyncFnOnce(
             compaction::summary::SummaryContext<'a>,
@@ -263,6 +271,7 @@ impl SessionHooks {
             thinking,
             session_id: &self.session_id,
             reply: limits.reply,
+            scale,
             prompts: &self.maintenance.prompts,
             retry: self.inherited.config.settings.retry.clone(),
             events: &self.events,
@@ -283,59 +292,82 @@ impl SessionHooks {
         }
     }
 
-    async fn elide(&self, mode: ElisionMode, cancel: &CancellationToken) -> Result<bool, Error> {
-        let (artifacts, pending, revision) = {
-            let view = self.journal.view();
-            let before = compaction::estimate(&view.projection);
-            let elision = compaction::elide::prepare(
-                &view.projection,
-                &view.entries,
-                self.tools.schemes.artifacts(),
-                &self.definitions.get().skills,
-                mode,
-            )?;
-            let Some(elision) = elision.filter(|elision| !elision.edits.is_empty()) else {
-                return Ok(false);
-            };
-            self.check_live(cancel)?;
-            let pending: Vec<_> = elision
-                .edits
-                .into_iter()
-                .map(|(target_id, replacement)| Entry::ContextEdit {
-                    base: journal::base(),
-                    target_id,
-                    replacement: Some(replacement),
-                })
-                .collect();
-            if let ElisionMode::Clearing { limits, goal, .. } = mode {
-                let Ok(after) = Self::candidate(&view, &pending, before, &limits, true) else {
-                    return Ok(false);
-                };
-                if !goal.met(before, after) {
-                    return Ok(false);
-                }
-            }
-            (elision.artifacts, pending, view.revision)
+    fn prepare_elision(
+        &self,
+        mode: ElisionMode,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PreparedElision>, Error> {
+        let view = self.journal.view();
+        let before = compaction::estimate(&view.projection);
+        let elision = compaction::elide::prepare(
+            &view.projection,
+            &view.entries,
+            self.tools.schemes.artifacts(),
+            &self.definitions.get().skills,
+            mode,
+        )?;
+        let Some(elision) = elision.filter(|elision| !elision.edits.is_empty()) else {
+            return Ok(None);
         };
+        self.check_live(cancel)?;
+        let pending: Vec<_> = elision
+            .edits
+            .into_iter()
+            .map(|(target_id, replacement)| Entry::ContextEdit {
+                base: journal::base(),
+                target_id,
+                replacement: Some(replacement),
+            })
+            .collect();
+        if let ElisionMode::Clearing { limits, goal, .. } = mode {
+            let Ok(after) = Self::candidate(&view, &pending, before, &limits, true) else {
+                return Ok(None);
+            };
+            if !goal.met(before, after) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(PreparedElision {
+            artifacts: elision.artifacts,
+            pending,
+            revision: view.revision,
+        }))
+    }
+
+    async fn commit_elision(
+        &self,
+        prepared: PreparedElision,
+        cancel: &CancellationToken,
+    ) -> Result<bool, Error> {
         let dir = self.tools.schemes.artifacts().dir();
-        if let Err(error) = compaction::elide::write_artifacts(dir, &artifacts).await {
-            compaction::elide::remove_artifacts(&artifacts).await;
+        if let Err(error) = compaction::elide::write_artifacts(dir, &prepared.artifacts).await {
+            compaction::elide::remove_artifacts(&prepared.artifacts).await;
             return Err(error);
         }
         let committed = match self.check_live(cancel) {
-            Ok(()) => self.append_if(revision, pending).await.map(drop),
+            Ok(()) => self
+                .append_if(prepared.revision, prepared.pending)
+                .await
+                .map(drop),
             Err(error) => Err(error),
         };
         match committed {
             Ok(()) => Ok(true),
             // Refused before anything was written: nothing names these artifacts.
             Err(error @ (Error::ContextChanged | Error::MaintenanceAborted)) => {
-                compaction::elide::remove_artifacts(&artifacts).await;
+                compaction::elide::remove_artifacts(&prepared.artifacts).await;
                 Err(error)
             }
             // A failed write may have kept entries that name them.
             Err(error) => Err(error),
         }
+    }
+
+    async fn elide(&self, mode: ElisionMode, cancel: &CancellationToken) -> Result<bool, Error> {
+        let Some(prepared) = self.prepare_elision(mode, cancel)? else {
+            return Ok(false);
+        };
+        self.commit_elision(prepared, cancel).await
     }
 
     async fn compact_inner(
@@ -364,10 +396,11 @@ impl SessionHooks {
         let mut last_error = String::new();
         for _ in 0..SUMMARY_ATTEMPTS {
             self.check_live(cancel)?;
-            let (prepared, revision, checkpoint, system) = {
+            let (prepared, revision, scale, checkpoint, system) = {
                 let view = self.journal.view();
                 // Named by the summary before it is written: the journal keeps this id.
                 let checkpoint = EntryId::generate(|id| view.has(id));
+                let scale = TokenScale::of(&view.projection);
                 let prepared = compaction::prepare_compaction(
                     &view.projection,
                     &view.entries,
@@ -383,10 +416,10 @@ impl SessionHooks {
                             _ => None,
                         }),
                 );
-                (prepared, view.revision, checkpoint, system)
+                (prepared, view.revision, scale, checkpoint, system)
             };
             match self
-                .summarize(limits, "compaction", async |context| {
+                .summarize(limits, scale, "compaction", async |context| {
                     compaction::summary::generate(
                         &context,
                         &prepared.summary,
@@ -477,11 +510,12 @@ impl SessionHooks {
             let estimate = compaction::estimate(&self.journal.view().projection);
             if estimate <= limits.trigger {
                 // Below the trigger clearing runs alone and never escalates to a summary.
-                // ponytail: re-scans each request between thresholds; remember the failed revision if profiles show it
+                // ponytail: rescans each request in the clear_at..trigger band by design so
+                // later tool results can qualify; cache the failed revision if profiles show it.
                 let goal = if estimate >= COLD_CLEAR_MIN_PROMPT && self.cache_cold() {
                     ClearGoal::Remove(COLD_CLEAR_MIN_REMOVED)
                 } else if estimate > limits.clear_at {
-                    ClearGoal::Below(limits.clear_at.saturating_sub(limits.headroom()))
+                    ClearGoal::Below(limits.early_clearing_target())
                 } else {
                     return Ok(false);
                 };
@@ -490,9 +524,14 @@ impl SessionHooks {
                     goal,
                     gemini: model.api == ApiKind::GoogleGenerativeAi,
                 };
+                // Prepare before reserving so a pass that will not commit emits no
+                // MaintenanceStart/MaintenanceEnd; there is no await between the two.
+                let Some(prepared) = self.prepare_elision(mode, cancel)? else {
+                    return Ok(false);
+                };
                 self.reserve(MaintenanceKind::Compact, false, cancel.clone())?;
                 return self
-                    .maintained(false, self.elide(mode, cancel), || {})
+                    .maintained(false, self.commit_elision(prepared, cancel), || {})
                     .await;
             }
         }
@@ -540,7 +579,7 @@ impl SessionHooks {
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
         let limits = Limits::resolve(&self.effective_model(), &self.maintenance.settings)?;
-        let (prepared, revision, from_id) = {
+        let (prepared, revision, scale, from_id) = {
             let view = self.journal.view();
             if let Some(target) = &target
                 && !view.has(target.as_str())
@@ -550,6 +589,7 @@ impl SessionHooks {
             (
                 compaction::prepare_branch(&view.projection, &view.entries, target.as_ref()),
                 view.revision,
+                TokenScale::of(&view.projection),
                 view.entries
                     .last()
                     .and_then(|seq| seq.entry.id())
@@ -561,7 +601,7 @@ impl SessionHooks {
             let mut candidate = None;
             for action in 0..SUMMARY_ATTEMPTS {
                 match self
-                    .summarize(limits, "branch_summary", async |context| {
+                    .summarize(limits, scale, "branch_summary", async |context| {
                         compaction::summary::branch(
                             &context,
                             &messages,

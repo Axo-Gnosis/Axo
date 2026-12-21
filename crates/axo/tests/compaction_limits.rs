@@ -48,6 +48,7 @@ async fn history(dir: &Path) -> std::path::PathBuf {
             admitted_jobs: Vec::new(),
             delivered_jobs: Vec::new(),
             setup: None,
+            prompt_estimate: None,
         })
         .await
         .unwrap();

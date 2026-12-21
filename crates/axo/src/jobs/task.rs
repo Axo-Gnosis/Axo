@@ -450,6 +450,7 @@ mod tests {
             admitted_jobs: std::mem::take(&mut receipts.admitted_jobs),
             delivered_jobs: Vec::new(),
             setup: None,
+            prompt_estimate: None,
         })
         .await
         .unwrap();

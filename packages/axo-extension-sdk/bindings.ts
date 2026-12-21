@@ -1491,6 +1491,11 @@ export type Entry_Deserialize =
 	 *  and in older files.
 	 */
 	setup?: ReplySetup_Deserialize | null,
+	/**
+	 *  Local token estimate of the prompt an assistant reply answered; absent on other
+	 *  messages and in older files.
+	 */
+	promptEstimate?: number | null,
 } & EntryBase_Deserialize | {
 	type: "thinking_level_change",
 } & {
@@ -1799,6 +1804,11 @@ export type Entry_Serialize =
 	 *  and in older files.
 	 */
 	setup?: ReplySetup_Serialize,
+	/**
+	 *  Local token estimate of the prompt an assistant reply answered; absent on other
+	 *  messages and in older files.
+	 */
+	promptEstimate?: number,
 } & EntryBase_Serialize | {
 	type: "thinking_level_change",
 } & {

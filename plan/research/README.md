@@ -34,6 +34,8 @@ Focused studies, made on 2026-10-22. Their line references into `core.md` point 
 
 **2026-11-27 codemode engine spike:** [`codemode.md`](codemode.md) checks QuickJS-NG heap, deadline, and host-bridge behavior on Linux and measures runtime and binary cost for the two candidate releases.
 
+**2026-12-21 clearing treadmill incident:** [`clearing-treadmill.md`](clearing-treadmill.md) documents session `01a294b7` (443 Claude turns, 8 warm automatic clearing passes causing 52.5% of cache writes), the measured Claude input-side ratios behind stored calibration, and why the 75% / 80% targets supersede A9's earlier headroom from [`efficiency.md`](efficiency.md).
+
 ## Why a new core
 
 Axome needed an agent it could own: drive richly, extend freely, and keep light. The options examined, and where each fell short:

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axo_agent::{AgentMessage, CustomMessage};
-use axo_ai::{Message, ServiceTier, ThinkingLevel, UserBlock};
+use axo_ai::{Message, ServiceTier, StopReason, ThinkingLevel, UserBlock};
 use axo_macros::expose;
 use serde_json::{Value, json};
 
@@ -50,6 +50,10 @@ pub struct Projection {
     #[serde(skip)]
     #[specta(skip)]
     processed: usize,
+    /// Latest `(input_side, prompt_estimate)` measurement on the path since the last model change.
+    #[serde(skip)]
+    #[specta(skip)]
+    calibration: Option<(u64, u64)>,
     /// Id of the entry the path ends at.
     leaf: Option<String>,
     path: Vec<usize>,
@@ -119,8 +123,31 @@ impl Projection {
             Entry::ModelChange {
                 provider, model_id, ..
             } => {
-                self.model = Some(format!("{provider}/{model_id}"));
+                let next = format!("{provider}/{model_id}");
+                if self.model.as_deref() != Some(next.as_str()) {
+                    self.calibration = None;
+                }
+                self.model = Some(next);
                 self.mode_restore = None;
+            }
+            Entry::Message {
+                message: AgentMessage::Llm(Message::Assistant(assistant)),
+                prompt_estimate: Some(estimate),
+                ..
+            } if *estimate > 0
+                && !matches!(
+                    assistant.stop_reason,
+                    StopReason::Error | StopReason::Aborted
+                ) =>
+            {
+                let input = assistant
+                    .usage
+                    .input
+                    .saturating_add(assistant.usage.cache_read)
+                    .saturating_add(assistant.usage.cache_write);
+                if input > 0 {
+                    self.calibration = Some((input, *estimate));
+                }
             }
             Entry::ThinkingLevelChange {
                 thinking_level,
@@ -142,6 +169,12 @@ impl Projection {
             }
             _ => {}
         }
+    }
+}
+
+impl Projection {
+    pub(crate) fn calibration(&self) -> Option<(u64, u64)> {
+        self.calibration
     }
 }
 

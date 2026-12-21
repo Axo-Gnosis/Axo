@@ -351,6 +351,10 @@ pub enum Entry {
         /// and in older files.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         setup: Option<ReplySetup>,
+        /// Local token estimate of the prompt an assistant reply answered; absent on other
+        /// messages and in older files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_estimate: Option<u64>,
     },
     ThinkingLevelChange {
         #[serde(flatten)]
