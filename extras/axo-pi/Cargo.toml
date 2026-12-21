@@ -12,13 +12,16 @@ async-trait.workspace = true
 axo.workspace = true
 axo-ai.workspace = true
 futures.workspace = true
+jiff.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 axo-ai = { workspace = true, features = ["testing"] }

@@ -7,7 +7,7 @@ import type { AuthType } from "@earendil-works/pi-ai";
 import { createConnection } from "node:net";
 import type { AssistantEventInput } from "../../../packages/axo-extension-sdk/bindings.ts";
 import { signIn, signInOptions, signOut } from "./login.ts";
-import { accounts, catalog, log, messageOf, open, type OpenArgs, type Pi } from "./pi.ts";
+import { accounts, auth, catalog, log, messageOf, open, type OpenArgs, type Pi } from "./pi.ts";
 import { stream, type StreamArgs } from "./stream.ts";
 
 // pi loads its subscription logins by computed path, which a bundle cannot follow; this
@@ -178,6 +178,9 @@ async function run(call: Call, name: string, args: Record<string, unknown>): Pro
       if (typeof args.provider !== "string") throw new Error("signOut needs a provider");
       await signOut(pi, args.provider, call.signal);
       return { ok: null };
+    case "auth":
+      if (typeof args.provider !== "string") throw new Error("auth needs a provider");
+      return { ok: await auth(pi, args.provider, call.signal) };
     case "stream": {
       const emit = (event: AssistantEventInput) => call.emit({ event });
       await stream(pi.runtime && (await pi.runtime), args as unknown as StreamArgs, emit, call.signal);

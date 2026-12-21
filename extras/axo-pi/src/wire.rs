@@ -1,6 +1,8 @@
 //! The helper's wire values: call arguments and replies, and the frames the helper sends.
 
-use axo_ai::{Message, Model, SimpleStreamOptions};
+use std::collections::BTreeMap;
+
+use axo_ai::{Message, Model, ModelAuth, SimpleStreamOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -52,6 +54,29 @@ pub struct Opened {
 pub struct Accounts {
     pub set_up: bool,
     pub accounts: Vec<Account>,
+}
+
+/// Request auth resolved by the helper's `auth` call.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAuth {
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+impl From<ResolvedAuth> for ModelAuth {
+    fn from(value: ResolvedAuth) -> Self {
+        Self {
+            api_key: value.api_key,
+            headers: value.headers,
+            base_url: value.base_url,
+            credential_metadata: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

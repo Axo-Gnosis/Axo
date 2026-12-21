@@ -200,3 +200,26 @@ export async function accounts(
   }
   return { setUp: true, accounts: list };
 }
+
+export interface ResolvedAuth {
+  apiKey?: string;
+  headers?: Record<string, string>;
+  baseUrl?: string;
+}
+
+/**
+ * Resolves fresh request auth for `provider` through pi's runtime, refreshing expiring OAuth
+ * tokens under pi's own credential lock. Returns `null` when pi is not set up or has no auth.
+ */
+export async function auth(pi: Pi, provider: string, signal: AbortSignal): Promise<ResolvedAuth | null> {
+  if (!pi.runtime && !existsSync(pi.files)) return null;
+  const runtime = await create(pi);
+  const result = await runtime.getAuth(provider, { signal });
+  if (!result) return null;
+  const { apiKey, headers, baseUrl } = result.auth;
+  return {
+    ...(apiKey !== undefined && { apiKey }),
+    ...(headers !== undefined && { headers }),
+    ...(baseUrl !== undefined && { baseUrl }),
+  };
+}

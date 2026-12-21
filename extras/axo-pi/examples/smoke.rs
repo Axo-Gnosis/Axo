@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 use common::Host;
 
 const USAGE: &str =
-    "usage: smoke <absolute bun path> [list | logins | <provider>/<model>] [separate]";
+    "usage: smoke <absolute bun path> [list | logins | usage | <provider>/<model>] [separate]";
 
 /// How long a sign-in may take to ask its first question.
 const FIRST_REQUEST: Duration = Duration::from_secs(30);
@@ -246,6 +246,16 @@ async fn main() {
             }
         }
         "logins" => logins(&host).await,
+        "usage" => {
+            host.pi.refresh().await.unwrap();
+            for account in host.pi.accounts() {
+                match host.models.refresh_usage(&account.provider).await {
+                    Ok(Some(report)) => println!("{}: {report:#?}", account.provider),
+                    Ok(None) => println!("{}: (no usage reported)", account.provider),
+                    Err(error) => println!("{}: ERROR: {error}", account.provider),
+                }
+            }
+        }
         selector => {
             let selector = if selector.starts_with(axo_pi::PREFIX) {
                 selector.to_owned()

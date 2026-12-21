@@ -119,7 +119,7 @@ The helper follows pi's main branch, not its npm releases: pi moves fast and its
 | Prompt-cache warming | pi's own one-token refresh, offered for models whose short cache lifetime pi knows. axo checks expected savings using [effective cache prices or fallback ratios](../../crates/axo/docs/configuration.md#prompt-caching-cachettl--cachewarming) |
 | Service tiers (fast, flex) | Not sent: pi's provider-neutral call has no tier option. See below |
 | Deferred responses | Not supported; one is reported as an error |
-| Account usage limits | Not reported: pi exports none |
+| Account usage limits | Supported for `google-ai-ultra` OAuth (fetches fresh auth through pi's runtime and queries `v1alpha:getUsagePerUserQuota`); other pi providers report none |
 | Login redirects caught by the host | Not offered: pi's `catchRedirect` has no axo login seam, so pi's own loopback listener and a pasted redirect URL serve the browser sign-in |
 | Tool-call namespaces on OpenAI Responses | Not kept across turns |
 | Amazon Bedrock | Untested through the bundle |

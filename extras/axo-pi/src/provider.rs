@@ -18,7 +18,7 @@ use crate::{Inner, Method, PREFIX, Pi};
 
 /// The axo provider for `account`. Its callbacks hold `pi` weakly: the provider lives in
 /// `Models`, which `pi` itself holds through its layer.
-pub fn provider_for(account: &Account, pi: &Weak<Inner>) -> Provider {
+pub fn provider_for(account: &Account, pi: &Weak<Inner>, http: &reqwest::Client) -> Provider {
     Provider {
         id: format!("{PREFIX}{}", account.provider),
         name: Some(account.name.clone()),
@@ -36,7 +36,7 @@ pub fn provider_for(account: &Account, pi: &Weak<Inner>) -> Provider {
             provider: account.provider.clone(),
         })),
         list_models: None,
-        usage: None,
+        usage: crate::usage::for_account(account, pi, http),
     }
 }
 

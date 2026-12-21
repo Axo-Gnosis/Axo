@@ -8,6 +8,7 @@
 mod cache;
 mod helper;
 mod provider;
+mod usage;
 mod wire;
 
 use std::path::{Path, PathBuf};
@@ -126,6 +127,7 @@ pub struct Pi {
 pub(crate) struct Inner {
     helper: Helper,
     layer: ProviderLayer,
+    http: reqwest::Client,
     dir: PathBuf,
     /// Handed to every provider's callbacks.
     this: Weak<Inner>,
@@ -168,6 +170,7 @@ impl Pi {
         let inner = Arc::new_cyclic(|this| Inner {
             helper,
             layer: models.provider_layer(),
+            http: reqwest::Client::new(),
             dir,
             this: this.clone(),
             published: Mutex::new(Vec::new()),
@@ -303,7 +306,7 @@ impl Inner {
         let entries = accounts
             .iter()
             .filter_map(|account| {
-                let provider = provider::provider_for(account, &self.this);
+                let provider = provider::provider_for(account, &self.this, &self.http);
                 match provider.validate() {
                     Ok(()) => Some((OWNER.to_owned(), provider, None)),
                     Err(error) => {
