@@ -124,9 +124,9 @@ async fn a_mid_run_persona_change_lands_whole_at_the_next_request() {
     within(session.set_agent(Some("b"))).await.unwrap();
     let setup = session.setup();
     assert_eq!(setup.selected.agent.as_deref(), Some("b"));
-    assert_eq!(setup.selected.model.id, "second");
+    assert_eq!(setup.selected.model.as_ref().unwrap().id(), "second");
     assert_eq!(setup.effective.agent.as_deref(), Some("a"));
-    assert_eq!(setup.effective.model.id, "m");
+    assert_eq!(setup.effective.model.as_ref().unwrap().id(), "m");
 
     gated.release.notify_one();
     within(run).await.unwrap().unwrap();
@@ -208,14 +208,16 @@ async fn an_idle_change_is_effective_at_once() {
     };
 
     let second = host.models.find("test/second").unwrap();
-    within(session.set_model(second)).await.unwrap();
+    within(session.set_model(axo::ActiveModel::Registry(second)))
+        .await
+        .unwrap();
     one_latched_setup("model");
     within(session.set_mode(Some("plan"))).await.unwrap();
     one_latched_setup("mode");
     within(session.set_agent(Some("b"))).await.unwrap();
     one_latched_setup("agent");
     let setup = session.setup();
-    assert_eq!(setup.effective.model.id, "second");
+    assert_eq!(setup.effective.model.as_ref().unwrap().id(), "second");
     assert_eq!(setup.effective.mode.as_deref(), Some("plan"));
     assert_eq!(setup.effective.agent.as_deref(), Some("b"));
 }
@@ -228,13 +230,15 @@ async fn a_change_during_the_final_reply_is_effective_once_the_run_settles() {
     let api = host.api.clone();
     common::start_hanging(session.prompt("go"), || api.requests().len() == 1).await;
     let second = host.models.find("test/second").unwrap();
-    within(session.set_model(second)).await.unwrap();
-    assert_eq!(session.setup().effective.model.id, "m");
+    within(session.set_model(axo::ActiveModel::Registry(second)))
+        .await
+        .unwrap();
+    assert_eq!(session.setup().effective.model.as_ref().unwrap().id(), "m");
     session.abort();
     common::runs_ended(&session, 1).await;
     let setup = session.setup();
     assert_eq!(setup.selected, setup.effective);
-    assert_eq!(setup.effective.model.id, "second");
+    assert_eq!(setup.effective.model.as_ref().unwrap().id(), "second");
 }
 
 #[tokio::test]
@@ -265,7 +269,7 @@ async fn a_queued_keyword_switches_the_model_at_the_request_that_delivers_it() {
     });
     within(gated.started.notified()).await;
     within(session.follow_up("switch please")).await.unwrap();
-    assert_eq!(session.setup().selected.model.id, "m");
+    assert_eq!(session.setup().selected.model.as_ref().unwrap().id(), "m");
     gated.release.notify_one();
     within(run).await.unwrap().unwrap();
     common::runs_ended(&session, 1).await;
@@ -320,20 +324,26 @@ async fn setup_changes_record_their_cause() {
         &json!({"type": "agent", "name": "b"})
     );
     let m = host.models.find("test/m").unwrap();
-    within(session.set_model(m.clone())).await.unwrap();
+    within(session.set_model(axo::ActiveModel::Registry(m.clone())))
+        .await
+        .unwrap();
 
     // An explicit model that lowers the level: the clamp is the model's doing.
     within(session.set_thinking(ThinkingLevel::High))
         .await
         .unwrap();
     let flat = host.models.find("test/flat").unwrap();
-    within(session.set_model(flat)).await.unwrap();
+    within(session.set_model(axo::ActiveModel::Registry(flat)))
+        .await
+        .unwrap();
     let lines = entries(&session).await;
     let model_causes = causes(&lines, "model_change");
     assert_eq!(model_causes.last().unwrap(), &Value::Null);
     let thinking = causes(&lines, "thinking_level_change");
     assert_eq!(thinking.last().unwrap(), &json!({"type": "model"}));
-    within(session.set_model(m)).await.unwrap();
+    within(session.set_model(axo::ActiveModel::Registry(m)))
+        .await
+        .unwrap();
 
     // Entering and leaving a mode with a model.
     within(session.set_mode(Some("plan"))).await.unwrap();
@@ -366,23 +376,23 @@ async fn a_mode_on_the_same_model_keeps_the_hosts_copy() {
     opts.host.definitions.modes.push(mode(Some("test/m:high")));
     let session = host.axo.create_session(opts).await.unwrap();
     let RequestSetup {
-        mut model,
-        thinking,
-        ..
+        model, thinking, ..
     } = session.setup().selected;
-    assert_ne!(thinking, ThinkingLevel::High);
-    model.context_window += 1;
+    assert_ne!(thinking, Some(ThinkingLevel::High));
+    let mut native = model.unwrap().as_registry().unwrap().clone();
+    native.context_window += 1;
+    let model = axo::ActiveModel::Registry(native);
     within(session.set_model(model.clone())).await.unwrap();
 
     within(session.set_mode(Some("plan"))).await.unwrap();
     let setup = session.setup();
-    assert_eq!(setup.selected.thinking, ThinkingLevel::High);
-    assert_eq!(setup.selected.model, model);
+    assert_eq!(setup.selected.thinking, Some(ThinkingLevel::High));
+    assert_eq!(setup.selected.model.as_ref(), Some(&model));
     within(session.set_mode(None)).await.unwrap();
     let setup = session.setup();
     assert_eq!(setup.selected.thinking, thinking);
     assert_eq!(
         (setup.selected.model, setup.effective.model),
-        (model.clone(), model)
+        (Some(model.clone()), Some(model))
     );
 }

@@ -62,12 +62,14 @@ Architecture, active plans, and runtime reference docs live in dedicated files�
 
 ## Crate Boundaries
 
-Dependency flow is strictly downward (`axo-extensions` -> `axo` -> `axo-agent` -> `axo-ai`):
+Dependency flow is strictly downward (`axo-acp` -> `axo-mcp` -> `axo` -> `axo-agent` -> `axo-ai`, and `axo-extensions` -> `axo` -> `axo-agent` -> `axo-ai`):
 
-- **`crates/axo-ai`**: LLM wire layer—message/transcript model, streaming adapters, model catalog, auth, cross-model transforms, error/overflow classification.
-- **`crates/axo-agent`**: Stateful turn loop, direct and nested tool execution (`Tool`, `Calls`), deferred-tool routing (`route`), host tool-policy hooks (`ToolHooks`), loop-driver contract (`LoopHooks`), immutable event sink (`Persist`), queues, and cancellation.
-- **`crates/axo`**: Coding-agent harness—`Axo` host, `Session`, JSONL tree store & projection, recovery, compaction, context/skills, root session modes, scoped `ToolPolicy`, deferred tools (`call`, `tool://`), `ExecEnv`, command supervision (`ProcessSupervisor`), background jobs, the command catalog, URL `schemes`, and built-in tools, including `codemode` over the public `axo::script` sandbox.
-- **`crates/axo-extensions`**: Optional extension bridge above `axo`—`Extensions` manager, static `extension.json` discovery, supervised Bun runners (`runner.ts`) and their wire protocol, provider layers, and composition over public session APIs. Nothing below may depend on it.
+- **`crates/axo-ai`**: LLM wire layer: message/transcript model, streaming adapters, model catalog, auth, cross-model transforms, error/overflow classification.
+- **`crates/axo-agent`**: Stateful turn loop, shared `ToolRuntime` and `InputQueue`, direct and nested tool execution (`Tool`, `Calls`), deferred-tool routing (`route`), host tool-policy hooks (`ToolHooks`), loop-driver contract (`LoopHooks`), immutable event sink (`Persist`), queues, and cancellation.
+- **`crates/axo`**: Coding-agent harness: `Axo` host, `Session` (`SessionBackend::Native`, `Driven`, and `Driver`), `DriverRegistry`, `SessionDriver`, JSONL tree store & projection, recovery, compaction, context/skills, root session modes, keyed `Registrations` layers, scoped `ToolPolicy`, deferred tools (`call`, `tool://`), `ExecEnv`, command supervision (`ProcessSupervisor`), background jobs, the command catalog, URL `schemes`, and built-in tools, including `codemode` over the public `axo::script` sandbox.
+- **`crates/axo-mcp`**: First-class MCP integration above `axo`. The default `server` feature exposes any `Session` or `DriverInitContext` over Streamable HTTP or stdio/async-I/O; the planned Track 5 MCP client will connect sessions to external MCP tool servers.
+- **`crates/axo-acp`**: First-class ACP integration above `axo` and `axo-mcp`. The default `client` feature implements `SessionDriverFactory` / `SessionDriver` for external ACP harnesses through `AcpAdapter` and `HookBridge`; the planned Track 6 ACP server will expose `axo` itself as an ACP agent.
+- **`crates/axo-extensions`**: Optional extension bridge above `axo`: `Extensions` manager, static `extension.json` discovery, supervised Bun runners (`runner.ts`) and their wire protocol, provider layers, and composition over public session APIs. Nothing below may depend on it.
 - **`crates/axo-macros`**: Procedural macros beside the runtime chain. `axo` and `axo-extensions` use parameterized `#[expose]` to generate JSON dispatch and type metadata from Rust method signatures, and bare `#[expose]` to validate withheld-only impls.
 
 ## Code Invariants

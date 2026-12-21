@@ -24,10 +24,170 @@ use super::modes::EnterModeTool;
 use super::spawn::{SPAWN, SpawnTool};
 use super::{Session, SessionHooks, journal};
 use crate::context::prompt::{
-    PromptShape, PromptSources, Sections, build_sections, system_message,
+    PromptShape, PromptSources, Sections, build_section_bodies, build_sections, system_message,
 };
 use crate::error::Error;
 use crate::store::Entry;
+
+/// How background job results and teammate mail reach the caller/model.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    specta::Type,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryMode {
+    /// Background results and mail arrive automatically as messages (Native, ACP with hooks).
+    #[default]
+    Push,
+    /// Caller retrieves results via `wait` or `read proc://` (standalone MCP / Driven sessions).
+    PullOnly,
+}
+
+/// How tools (and mode `yield`) are invoked by the consumer of [`SessionGuidance`].
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    specta::Type,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolInvocationStyle {
+    /// Tools are called directly by name (e.g. MCP `tools/call`).
+    #[default]
+    Direct,
+    /// Deferred tools are called through `call {"tool": ..., "args": ...}` + `tool://<name>`.
+    CallEnvelope,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Options controlling [`Session::guidance`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GuidanceOptions {
+    pub delivery: DeliveryMode,
+    pub invocation: ToolInvocationStyle,
+    /// Include the `tools` guideline section. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub include_tools: bool,
+    /// Include the `system` section. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub include_system: bool,
+}
+
+impl Default for GuidanceOptions {
+    fn default() -> Self {
+        Self {
+            delivery: DeliveryMode::Push,
+            invocation: ToolInvocationStyle::Direct,
+            include_tools: true,
+            include_system: true,
+        }
+    }
+}
+
+/// Active mode guidance returned inside [`SessionGuidance`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeGuidance {
+    pub name: String,
+    pub body: String,
+    pub tools: ToolLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<serde_json::Value>,
+    pub review: bool,
+}
+
+/// Structured session guidance (unwrapped section bodies + active mode) for MCP servers,
+/// ACP drivers, and host UIs.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGuidance {
+    /// Unwrapped section bodies in prompt order.
+    pub sections: indexmap::IndexMap<String, String>,
+    /// Active effective mode, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ModeGuidance>,
+    pub delivery: DeliveryMode,
+    pub invocation: ToolInvocationStyle,
+}
+
+pub(super) fn render_mode_block(
+    name: &str,
+    body: &str,
+    tools: &ToolLimits,
+    has_result: bool,
+    invocation: ToolInvocationStyle,
+) -> String {
+    let mut text = format!("<mode name=\"{name}\">\n{body}\n</mode>");
+    if let Some(allow) = &tools.allow {
+        text.push_str(&format!(
+            "\nOnly these tools run while this mode is active: {}.",
+            allow.join(", ")
+        ));
+    }
+    if !tools.deny.is_empty() {
+        text.push_str(&format!(
+            "\nThese tools do not run while this mode is active: {}.",
+            tools.deny.join(", ")
+        ));
+    }
+    if has_result {
+        match invocation {
+            ToolInvocationStyle::Direct => {
+                text.push_str("\nFinish this mode by calling yield with its result.");
+            }
+            ToolInvocationStyle::CallEnvelope => {
+                text.push_str(
+                    "\nFinish this mode by calling yield with its result: call {\"tool\": \"yield\", \"args\": …}; read tool://yield for the arguments.",
+                );
+            }
+        }
+    } else {
+        text.push_str("\nThis mode stays active until the user ends it.");
+    }
+    text
+}
+
+#[expose]
+impl SessionGuidance {
+    /// Renders sections as `<name>\n{body}\n</name>` blocks followed by active mode
+    /// instructions (if any), formatted for `self.invocation`.
+    #[ext(skip = "derivable from the value in TypeScript")]
+    pub fn render(&self) -> String {
+        let mut blocks: Vec<String> = self
+            .sections
+            .iter()
+            .map(|(name, body)| format!("<{name}>\n{body}\n</{name}>"))
+            .collect();
+        if let Some(mode) = &self.mode {
+            blocks.push(render_mode_block(
+                &mode.name,
+                &mode.body,
+                &mode.tools,
+                mode.result_schema.is_some(),
+                self.invocation,
+            ));
+        }
+        blocks.join("\n\n")
+    }
+}
 /// Session-owned inputs reused when deriving a new persona shape.
 #[derive(Clone)]
 pub(crate) struct ShapeBase {
@@ -456,10 +616,8 @@ impl SessionHooks {
     pub(super) fn stage_definitions(&self) -> (bool, Vec<Diagnostic>) {
         let (resolved, mut diagnostics) = {
             let layers = self.registrations();
-            merge(
-                &self.inherited.files,
-                &[&layers.layer.definitions, &layers.host.definitions],
-            )
+            let chain = layers.definitions_chain();
+            merge(&self.inherited.files, &chain)
         };
         diagnostics.extend(commands::reserved_skill_diagnostics(&resolved.skills));
         diagnostics.extend(commands::hidden_skill_diagnostics(
@@ -551,7 +709,11 @@ impl SessionHooks {
     }
 
     /// Reconciles the selected transcript with the latest prompt and tool definitions.
+    /// Native sessions only: Driven and External sessions do not write transcript system diffs.
     pub(super) async fn sync_sections(&self) -> Result<(), Error> {
+        if !self.backend.is_native() {
+            return Ok(());
+        }
         let Some(current) = self.prompt.sections() else {
             return Ok(());
         };
@@ -603,6 +765,43 @@ impl SessionHooks {
     pub(super) fn take_system(&self) -> Vec<AgentMessage> {
         self.prompt.take_pending()
     }
+
+    pub(super) fn guidance(&self, opts: GuidanceOptions) -> SessionGuidance {
+        let shape = self
+            .prompt
+            .shape
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let note = self.prompt.note();
+        let date = today();
+        let mut sections = build_section_bodies(
+            &self.prompt.sources,
+            &shape,
+            note.as_deref(),
+            &date,
+            opts.delivery,
+        );
+        if !opts.include_tools {
+            sections.shift_remove("tools");
+        }
+        if !opts.include_system {
+            sections.shift_remove("system");
+        }
+        let mode = self.effective_mode().map(|spec| ModeGuidance {
+            name: spec.name.clone(),
+            body: spec.body.clone(),
+            tools: spec.tools.clone(),
+            result_schema: spec.result.as_ref().map(|r| r.schema.clone()),
+            review: spec.result.as_ref().is_some_and(|r| r.review),
+        });
+        SessionGuidance {
+            sections,
+            mode,
+            delivery: opts.delivery,
+            invocation: opts.invocation,
+        }
+    }
 }
 
 /// Builder state and transcript state are intentionally separate; neither is a wire receipt.
@@ -645,6 +844,13 @@ impl Session {
         Ok(crate::context::skills::render_block(skill, &raw, args))
     }
 
+    /// Builds structured session guidance (unwrapped prompt sections and active mode) for
+    /// MCP servers, external harness drivers, and host UIs without modifying session state.
+    #[ext]
+    pub fn guidance(&self, opts: GuidanceOptions) -> SessionGuidance {
+        self.hooks.guidance(opts)
+    }
+
     /// Inspects local builder and recorded prompt state without rebuilding or I/O.
     #[ext]
     pub fn inspect_prompt(&self) -> PromptInspection {
@@ -669,26 +875,17 @@ impl Session {
             .context_files
             .clone();
         let view = self.hooks.journal.view();
-        let projected_nested = view
-            .projection
-            .messages
-            .iter()
-            .filter_map(|message| match message {
-                AgentMessage::Llm(Message::ToolResult(result)) => Some(result),
-                _ => None,
-            })
-            .flat_map(|result| &result.content)
-            .filter_map(|block| {
-                let axo_ai::UserBlock::Text { text } = block else {
-                    return None;
-                };
-                let (path, content) = ContextFile::parse(text)?;
-                Some(ContextFile {
+        let mut projected_nested = Vec::new();
+        crate::context::files::for_each_projected_context_file(
+            &view.entries,
+            &view.projection,
+            |path, content| {
+                projected_nested.push(ContextFile {
                     path,
                     content: content.to_owned(),
-                })
-            })
-            .collect();
+                });
+            },
+        );
         ContextFilesInspection {
             startup,
             projected_nested,

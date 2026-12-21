@@ -3,7 +3,7 @@ use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
 use axo::ext::{Caller, InvokeError, Meta};
-use axo::{EntryId, Error, ProjectAccess, PromptPart, Session};
+use axo::{EntryId, Error, ProjectAccess, PromptPart, Session, SessionBackend};
 use axo_ai::ThinkingLevel;
 use axo_macros::expose;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::{ExtensionScope, Extensions, Inner, Role};
 #[derive(Debug, Clone, Default, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SessionRequest {
+    pub backend: Option<SessionBackend>,
     pub model: Option<String>,
     pub agent: Option<String>,
     pub thinking: Option<ThinkingLevel>,

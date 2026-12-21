@@ -16,8 +16,8 @@ use crate::session::Contribution;
 use crate::{
     BridgeError, EnabledExtension, ExtensionDiagnostic, ExtensionEvent, ExtensionOrigin,
     ExtensionPackage, ExtensionPhase, ExtensionProblem, ExtensionProvider, ExtensionSet,
-    ExtensionStatus, Hidden, Inner, ProblemKind, ProviderCollision, ProviderDecl, Role,
-    RunnerMemory, deps, manifest, placement, policy, problem, proxy, run, session,
+    ExtensionStatus, Hidden, Inner, ProblemKind, ProviderCollision, ProviderDecl, RunnerMemory,
+    deps, manifest, placement, policy, problem, proxy, run, session,
 };
 
 #[derive(Default)]
@@ -259,10 +259,10 @@ impl Inner {
         self: &Arc<Self>,
     ) -> Vec<(Weak<Self>, Arc<Contribution>)> {
         let mut out = Vec::new();
-        if let Role::Scope { parent, .. } = &self.role
+        if let Some(parent) = self.parent()
             && !parent.closed.is_cancelled()
         {
-            let parent_weak = Arc::downgrade(parent);
+            let parent_weak = Arc::downgrade(&parent);
             out.extend(
                 parent
                     .lock()

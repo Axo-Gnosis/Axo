@@ -12,6 +12,7 @@ mod compaction;
 mod compaction_limits;
 mod deferred;
 mod definitions;
+mod driver;
 mod embedding;
 mod ext;
 mod file_changes;

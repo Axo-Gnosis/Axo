@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigSource;
 use crate::ext::Caller;
+use crate::session::{ActiveModel, DriverRegistry};
 use crate::{Axo, EffectiveConfig, Error, ProjectAccess};
 
 /// A single model request, independent of any session.
@@ -58,7 +59,7 @@ impl Axo {
         request: CompletionRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, AssistantEvent>, Error> {
-        stream_request(&*self.config, models, request, cancel)
+        stream_request(&*self.config, models, &self.drivers, request, cancel)
     }
 
     /// Collects one request's events into the final assistant message.
@@ -74,24 +75,36 @@ impl Axo {
         models: &Arc<Models>,
         request: CompletionRequest,
     ) -> Result<AssistantMessage, Error> {
-        complete(&*self.config, models, request).await
+        complete(&*self.config, models, &self.drivers, request).await
     }
 }
 
 fn stream_request(
     config: &dyn ConfigSource,
     models: &Arc<Models>,
+    drivers: &DriverRegistry,
     request: CompletionRequest,
     cancel: CancellationToken,
 ) -> Result<BoxStream<'static, AssistantEvent>, Error> {
     // `modelRoles` is user-only, so the project layer (and with it the cwd) never matters.
     let settings =
         EffectiveConfig::resolve(config, Path::new(""), Some(ProjectAccess::Ignore))?.settings;
-    let choice = settings.resolve_model(models, &request.model)?;
-    let model = choice.model.ok_or_else(|| Error::InvalidModelSelector {
-        selector: request.model.clone(),
-        message: "a completion needs a model, not only a thinking level".into(),
-    })?;
+    let choice = settings.resolve_target(models, drivers, &request.model)?;
+    let model = match choice.target {
+        Some(ActiveModel::Registry(model)) => model,
+        Some(ActiveModel::Driver(driver)) => {
+            return Err(Error::UnsupportedByBackend {
+                capability: "stream".into(),
+                backend: driver.driver,
+            });
+        }
+        None => {
+            return Err(Error::InvalidModelSelector {
+                selector: request.model.clone(),
+                message: "a completion needs a model, not only a thinking level".into(),
+            });
+        }
+    };
     Ok(models.stream(
         &model,
         Transcript::new(request.messages),
@@ -110,10 +123,11 @@ fn stream_request(
 async fn complete(
     config: &dyn ConfigSource,
     models: &Arc<Models>,
+    drivers: &DriverRegistry,
     request: CompletionRequest,
 ) -> Result<AssistantMessage, Error> {
     let cancel = CancellationToken::new();
-    let stream = stream_request(config, models, request, cancel.clone())?;
+    let stream = stream_request(config, models, drivers, request, cancel.clone())?;
     collect_completion(stream, cancel).await
 }
 
@@ -139,6 +153,7 @@ async fn collect_completion(
 
 pub(crate) struct ModelsTarget {
     pub(crate) models: Arc<Models>,
+    pub(crate) drivers: Arc<DriverRegistry>,
     pub(crate) config: Arc<dyn ConfigSource>,
 }
 
@@ -207,6 +222,12 @@ impl ModelsWire<'_> {
     /// Sends a one-off request and returns the final assistant message.
     #[ext]
     pub async fn complete(&self, request: CompletionRequest) -> Result<AssistantMessage, Error> {
-        complete(&*self.target.config, &self.target.models, request).await
+        complete(
+            &*self.target.config,
+            &self.target.models,
+            &self.target.drivers,
+            request,
+        )
+        .await
     }
 }

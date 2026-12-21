@@ -122,7 +122,10 @@ async fn model_switch_validates_limits_only_when_compacting() {
         let mut invalid = model.clone();
         invalid.context_window = window;
         invalid.max_tokens = output;
-        session.set_model(invalid).await.unwrap();
+        session
+            .set_model(axo::ActiveModel::Registry(invalid))
+            .await
+            .unwrap();
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(
             within(session.compact(None)).await,
@@ -134,13 +137,19 @@ async fn model_switch_validates_limits_only_when_compacting() {
     // One token above the retained-tail boundary is valid, not an off-by-one rejection.
     let mut valid = model.clone();
     valid.context_window = 3001;
-    session.set_model(valid).await.unwrap();
+    session
+        .set_model(axo::ActiveModel::Registry(valid))
+        .await
+        .unwrap();
     if let Err(Error::Compaction(message)) = within(session.compact(None)).await {
         assert!(!message.contains("must be positive"));
         assert!(!message.contains("reserve must be smaller"));
         assert!(!message.contains("retained-tail budget must be smaller"));
     }
-    session.set_model(model.clone()).await.unwrap();
+    session
+        .set_model(axo::ActiveModel::Registry(model.clone()))
+        .await
+        .unwrap();
     assert_eq!(
         within(session.prompt("continue")).await.unwrap(),
         RunOutcome::Done

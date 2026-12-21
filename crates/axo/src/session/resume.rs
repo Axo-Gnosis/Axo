@@ -9,13 +9,14 @@ use axo_ai::{
 };
 
 use super::delivery::enqueue;
+use super::driver::SessionBackend;
 use super::journal::{self, View};
-use super::{RecoveryPolicy, RunRequest, Session};
+use super::{RecoveryPolicy, RunRequest, SessionHooks};
 use crate::compaction::Limits;
 use crate::error::Error;
 use crate::input::{PromptPart, render};
 use crate::jobs::JobId;
-use crate::recovery::{self, RecoveryPlan, plan_recovery};
+use crate::recovery::{self, RecoveryPlan, open_run, plan_recovery, unconsumed_submissions};
 use crate::schemes::artifact::{command_log_tail, command_logs};
 use crate::store::{self, Entry, EntryId, SeqEntry, SubmissionKind};
 
@@ -65,20 +66,19 @@ struct RecoveredResponse {
     /// The run is settled and only its `run_end` is missing.
     finished: bool,
 }
-impl Session {
+impl SessionHooks {
     /// Ends each admitted job a closed session left unfinished: writes its `JobEnd` once
     /// and makes the interrupted result pending. Delivery waits for the next prompt, a
     /// resumed run's steering, or `wait`; opening never starts a run for it.
     pub(super) async fn reconcile_jobs(&self, unfinished: Vec<JobId>) -> Result<(), Error> {
-        self.hooks
-            .tools
+        self.tools
             .runner
             .jobs
             .reconcile(
                 unfinished,
-                &self.hooks.journal.view().entries,
-                self.hooks.tools.schemes.artifacts(),
-                &*self.hooks,
+                &self.journal.view().entries,
+                self.tools.schemes.artifacts(),
+                self,
             )
             .await
     }
@@ -117,7 +117,7 @@ impl Session {
                     // Recorded names, not a re-match: the journal and the injected text
                     // agree even when keyword settings changed since. A name whose
                     // definition is gone is skipped.
-                    let defs = self.hooks.definitions.get();
+                    let defs = self.definitions.get();
                     let keywords: Vec<_> = names
                         .iter()
                         .filter_map(|name| {
@@ -128,7 +128,7 @@ impl Session {
                         })
                         .collect();
                     AgentMessage::Llm(Message::User(UserMessage {
-                        content: render(&parts, &defs.skills, &keywords, &self.hooks.tools).await,
+                        content: render(&parts, &defs.skills, &keywords, &self.tools).await,
                         timestamp: now_ms(),
                     }))
                 };
@@ -175,7 +175,7 @@ impl Session {
         {
             let state = recovery::failure_state(&log.entries, &log.projection, &response, model)?;
             let completed =
-                Limits::resolve(model, &self.hooks.maintenance.settings).is_ok_and(|limits| {
+                Limits::resolve(model, &self.maintenance.settings).is_ok_and(|limits| {
                     recovery::checkpoint_completed(&log.entries, &log.projection, &state, &limits)
                 });
             let later_input = log.projection.path().iter().any(|&index| {
@@ -223,16 +223,121 @@ impl Session {
         })
     }
 
+    /// Recovery for `SessionBackend::Driver`: admits pending tool-spawned children,
+    /// closes any open `RunStart` as `Interrupted`, deduplicates any submission matching
+    /// `DriverState.last_dispatched_submission_id`, and requeues remaining unconsumed
+    /// submissions when `policy == RecoveryPolicy::Resume`.
+    async fn recover_external(&self, policy: RecoveryPolicy) -> Result<Option<Resumption>, Error> {
+        let jobs = &self.tools.runner.jobs;
+        let pending_children = jobs.all_pending_children();
+        if !pending_children.is_empty() {
+            let mut receipts = Vec::new();
+            let mut by_call: BTreeMap<String, Vec<JobId>> = BTreeMap::new();
+            for (call_id, job_id) in pending_children {
+                by_call.entry(call_id).or_default().push(job_id);
+            }
+            let mut admitted_ids = Vec::new();
+            for (call_id, ids) in by_call {
+                let admitted_jobs: Vec<String> = ids.iter().map(ToString::to_string).collect();
+                admitted_ids.extend(ids);
+                receipts.push(Entry::JobReceipt {
+                    base: journal::base(),
+                    call_id,
+                    admitted_jobs,
+                    delivered_jobs: Vec::new(),
+                });
+            }
+            self.append(receipts).await?;
+            for id in admitted_ids {
+                jobs.admit_child(id).await;
+            }
+        }
+
+        let (open_run_id, remaining, wake) = {
+            let log = self.journal.view();
+            let last_dispatched = log
+                .projection
+                .driver_state
+                .as_ref()
+                .and_then(|(_, _, last)| last.as_deref());
+            let open_run_id = open_run(&log.entries, &log.projection).map(|(_, id)| id.clone());
+            let mut wake = false;
+            let mut remaining = Vec::new();
+            for (held, seq) in unconsumed_submissions(&log.entries) {
+                if let Entry::Submission {
+                    submission_id,
+                    kind,
+                    ..
+                } = &*seq.entry
+                {
+                    if last_dispatched == Some(submission_id.as_str()) {
+                        continue;
+                    }
+                    wake |= !held && matches!(kind, SubmissionKind::Prompt | SubmissionKind::Mail);
+                    remaining.push(seq.clone());
+                }
+            }
+            (open_run_id, remaining, wake)
+        };
+
+        if let Some(run_id) = open_run_id {
+            let held = if policy == RecoveryPolicy::Resume {
+                remaining
+            } else {
+                Vec::new()
+            };
+            let queued = held
+                .iter()
+                .filter_map(|seq| match &*seq.entry {
+                    Entry::Submission { submission_id, .. } => Some(submission_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.append(vec![Entry::RunEnd {
+                base: journal::base(),
+                usage: Some(store::run_usage(&self.journal.view().entries, &run_id)),
+                run_id,
+                outcome: store::RunOutcome::Interrupted,
+                reason: Some("interrupted".into()),
+                queued,
+            }])
+            .await?;
+            if policy == RecoveryPolicy::Resume && !held.is_empty() {
+                for (kind, message) in self.requeued(held).await {
+                    enqueue(self, kind, message);
+                }
+            }
+            return Ok(None);
+        }
+
+        if policy == RecoveryPolicy::MarkInterrupted || remaining.is_empty() {
+            return Ok(None);
+        }
+        let queued = self.requeued(remaining).await;
+        if wake {
+            self.activity
+                .send_modify(|activity| activity.running = true);
+        }
+        Ok(Some(Resumption::Requeue { queued, wake }))
+    }
+
     /// Acts on the recovery plan; returns what to run when a run resumes or requeued
     /// input is left.
     pub(super) async fn recover(
         &self,
         policy: RecoveryPolicy,
     ) -> Result<Option<Resumption>, Error> {
-        let log = self.hooks.journal.view();
-        let model = self.hooks.effective_model();
-        let tools = self.hooks.declared_tools();
-        let catalog = self.hooks.catalog();
+        match &self.backend {
+            SessionBackend::Driven => return Ok(None),
+            SessionBackend::Driver { .. } => return self.recover_external(policy).await,
+            SessionBackend::Native => {}
+        }
+        let log = self.journal.view();
+        let model = self.effective_registry_model().ok_or_else(|| {
+            Error::InvalidHistory("Native recovery without registry model".into())
+        })?;
+        let tools = self.declared_tools();
+        let catalog = self.catalog();
         let replay_of = |call: &ToolCall| {
             axo_agent::route(&tools, &catalog, call)
                 .map_or(Replay::Never, |routed| routed.tool.replay(&routed.call))
@@ -258,8 +363,7 @@ impl Session {
                 }
                 let queued = self.requeued(requeue).await;
                 if wake {
-                    self.hooks
-                        .activity
+                    self.activity
                         .send_modify(|activity| activity.running = true);
                 }
                 return Ok(Some(Resumption::Requeue { queued, wake }));
@@ -285,7 +389,7 @@ impl Session {
                 }) => {
                     self.claim_resume(run_id, attempt).await?;
                     for (kind, message) in self.requeued(requeue).await {
-                        enqueue(&self.agent, &self.hooks, kind, message);
+                        enqueue(self, kind, message);
                     }
                     return Ok(Some(Resumption::RecoverResponse(
                         RunRequest::RecoverResponse {
@@ -311,7 +415,7 @@ impl Session {
                 rerun,
                 requeue,
             } => {
-                let outputs = command_logs(self.hooks.tools.schemes.artifacts().dir());
+                let outputs = command_logs(self.tools.schemes.artifacts().dir());
                 let routed = |call: ToolCall| match axo_agent::route(&tools, &catalog, &call) {
                     Ok(routed) => routed.call.into_owned(),
                     Err(_) => call,
@@ -330,7 +434,7 @@ impl Session {
                     // Calls that would have been rerun are not run either.
                     calls.extend(rerun.into_iter().map(routed).map(|call| (call, None)));
                 }
-                let jobs = &self.hooks.tools.runner.jobs;
+                let jobs = &self.tools.runner.jobs;
                 let mut admitted = Vec::new();
                 let results: Vec<Entry> = calls
                     .into_iter()
@@ -342,7 +446,7 @@ impl Session {
                         if let Some(n) = artifact {
                             text.push_str(&format!(" Output so far: artifact://{n}"));
                         }
-                        self.hooks.journal.read(|view| {
+                        self.journal.read(|view| {
                             report_finished_nested_calls(&mut text, &view.entries, &call.id);
                         });
                         // Admit the children started directly or through a nested call.
@@ -375,7 +479,7 @@ impl Session {
                     })
                     .collect();
                 if !results.is_empty() {
-                    self.hooks.append(results).await?;
+                    self.append(results).await?;
                 }
                 for id in admitted {
                     jobs.admit_child(id).await;
@@ -401,41 +505,35 @@ impl Session {
                 _ => None,
             })
             .collect();
-        self.hooks
-            .append(vec![Entry::RunEnd {
-                base: journal::base(),
-                usage: Some(store::run_usage(
-                    &self.hooks.journal.view().entries,
-                    &run_id,
-                )),
-                run_id,
-                outcome,
-                reason,
-                queued,
-            }])
-            .await?;
+        self.append(vec![Entry::RunEnd {
+            base: journal::base(),
+            usage: Some(store::run_usage(&self.journal.view().entries, &run_id)),
+            run_id,
+            outcome,
+            reason,
+            queued,
+        }])
+        .await?;
         for (kind, message) in self.requeued(held).await {
-            enqueue(&self.agent, &self.hooks, kind, message);
+            enqueue(self, kind, message);
         }
         Ok(None)
     }
 
     async fn claim_resume(&self, run_id: String, attempt: u32) -> Result<(), Error> {
-        self.hooks
-            .append(vec![Entry::RunResumed {
-                base: journal::base(),
-                run_id: run_id.clone(),
-                attempt,
-            }])
-            .await?;
-        let usage = store::run_usage(&self.hooks.journal.view().entries, &run_id);
+        self.append(vec![Entry::RunResumed {
+            base: journal::base(),
+            run_id: run_id.clone(),
+            attempt,
+        }])
+        .await?;
+        let usage = store::run_usage(&self.journal.view().entries, &run_id);
         {
-            let mut live = self.hooks.live();
+            let mut live = self.live();
             live.run_id = Some(run_id);
             live.usage = usage;
         }
-        self.hooks
-            .activity
+        self.activity
             .send_modify(|activity| activity.running = true);
         Ok(())
     }

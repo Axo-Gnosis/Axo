@@ -1,10 +1,13 @@
 use axo_agent::RunOutcome;
+use axo_ai::JsonMap;
 use axo_macros::expose;
 use serde::Serialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     HostMessage, LiveSnapshot, PromptRequest, PromptResult, Session, SpawnRequest, TeamRequest,
+    ToolCallOutcome,
 };
 use crate::coordination::SubmissionProvenance;
 use crate::ext::{Base64, Caller};
@@ -225,6 +228,18 @@ impl SessionWire<'_> {
                 more,
             }
         })
+    }
+
+    /// Executes one top-level tool call directly through this session's tool pipeline.
+    #[ext]
+    pub async fn call_tool(
+        &self,
+        name: String,
+        arguments: JsonMap,
+    ) -> Result<ToolCallOutcome, Error> {
+        let cancel = CancellationToken::new();
+        let _drop = cancel.clone().drop_guard();
+        self.session.call_tool(&name, arguments, cancel).await
     }
 
     /// Takes a snapshot of the current live session state.

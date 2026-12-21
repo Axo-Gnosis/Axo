@@ -475,6 +475,7 @@ fn scan(dir: &Path, infos: &Mutex<HashMap<PathBuf, InfoScan>>) -> Result<Vec<Tim
                     cwd: header.cwd,
                     parent_session: header.parent_session,
                     spawn: header.spawn,
+                    backend: header.backend,
                     name: scan.name,
                     icon: scan.icon,
                     source: scan.source,

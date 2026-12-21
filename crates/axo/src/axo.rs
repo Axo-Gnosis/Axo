@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axo_ai::thinking::clamp_level;
-use axo_ai::{Models, Streamer};
+use axo_ai::{Models, Streamer, ThinkingLevel};
 use axo_macros::expose;
 use serde_json::Value;
 
@@ -30,7 +30,8 @@ use crate::schemes::{Scheme, SchemeContext, Schemes};
 use crate::session::children::SessionTable;
 use crate::session::transfer::{self, Packed, Unpacked};
 use crate::session::{
-    AttributedChange, ChangeScope, CollectedChanges, Inherited, Layers, RecoveryPolicy, Session,
+    ActiveModel, AttributedChange, ChangeScope, CollectedChanges, DriverModel, DriverRegistry,
+    Inherited, Layers, RecoveryPolicy, Session, SessionBackend, SessionDriverFactory,
     SessionOptions, SessionSetup, SquashedTreeChange, session_schemes,
 };
 use crate::store::{
@@ -38,9 +39,320 @@ use crate::store::{
 };
 use crate::tools::{FileChange, SnapshotStore, SquashedChange};
 
+/// Resolves a recorded `<driver>/<id>` selector against `settings`/`drivers`, falling back
+/// to a synthetic `DriverModel` seeded from `projection` when the model is no longer registered.
+/// Returns `(model, thinking_suffix)` where `thinking_suffix` is populated ONLY when the
+/// resolved target belongs to `driver` (preventing native `:high` leakage into driver sessions).
+pub(crate) fn resolve_recorded_driver_model(
+    settings: &crate::config::Settings,
+    models: &Models,
+    drivers: &DriverRegistry,
+    driver: &str,
+    selector: &str,
+    projection: &Projection,
+) -> Result<(Option<DriverModel>, Option<ThinkingLevel>), Error> {
+    match settings.recorded_target(models, drivers, selector) {
+        Ok(choice) => match choice.target {
+            Some(ActiveModel::Driver(dm)) if dm.driver == driver => Ok((Some(dm), choice.thinking)),
+            _ => Ok((None, None)),
+        },
+        Err(Error::ModelNotFound(_)) => Ok((
+            selector
+                .split_once('/')
+                .filter(|(d, _)| *d == driver)
+                .map(|(_, id)| DriverModel {
+                    driver: driver.to_owned(),
+                    id: id.to_owned(),
+                    name: projection
+                        .model_name
+                        .clone()
+                        .unwrap_or_else(|| id.to_owned()),
+                    context_window: projection.context_window,
+                    thinking_levels: Vec::new(),
+                }),
+            None,
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolves `config.default_model()` through `settings.resolve_target`.
+pub(crate) fn default_target(
+    config: &EffectiveConfig,
+    models: &Models,
+    drivers: &DriverRegistry,
+) -> Result<Option<crate::config::TargetChoice>, Error> {
+    let Some(selector) = config.default_model()? else {
+        return Ok(None);
+    };
+    config
+        .settings
+        .resolve_target(models, drivers, &selector)
+        .map(Some)
+}
+
+struct BackendSelection {
+    backend: SessionBackend,
+    driver_factory: Option<Arc<dyn SessionDriverFactory>>,
+    model: Option<ActiveModel>,
+    thinking: Option<ThinkingLevel>,
+    tier: Option<axo_ai::ServiceTier>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_backend_selection(
+    config: &EffectiveConfig,
+    models: &Models,
+    drivers: &DriverRegistry,
+    target_backend: Option<SessionBackend>,
+    model: Option<&str>,
+    thinking: Option<ThinkingLevel>,
+    agent: Option<&crate::context::agents::AgentSpec>,
+    projection: &Projection,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<BackendSelection, Error> {
+    let settings = &config.settings;
+    match target_backend {
+        Some(SessionBackend::Driven) => {
+            if model.is_some() {
+                return Err(Error::UnsupportedByBackend {
+                    capability: "model".into(),
+                    backend: "driven".into(),
+                });
+            }
+            if thinking.is_some() {
+                return Err(Error::UnsupportedByBackend {
+                    capability: "thinking".into(),
+                    backend: "driven".into(),
+                });
+            }
+            Ok(BackendSelection {
+                backend: SessionBackend::Driven,
+                driver_factory: None,
+                model: None,
+                thinking: None,
+                tier: None,
+            })
+        }
+        Some(SessionBackend::Driver { driver }) => {
+            let factory = drivers
+                .get(&driver)
+                .ok_or_else(|| Error::DriverNotFound(driver.clone()))?;
+            let mut chosen: Option<DriverModel> = None;
+            let mut suffix = None;
+            if let Some(selector) = model {
+                let choice = settings.resolve_target(models, drivers, selector)?;
+                match choice.target {
+                    Some(ActiveModel::Driver(dm)) if dm.driver == driver => {
+                        chosen = Some(dm);
+                        suffix = suffix.or(choice.thinking);
+                    }
+                    Some(other) => {
+                        return Err(Error::CrossBackendSwitch {
+                            from: driver,
+                            to: other.backend().label(),
+                        });
+                    }
+                    None => suffix = suffix.or(choice.thinking),
+                }
+            }
+            if chosen.is_none()
+                && let Some(selector) = projection.model.as_deref()
+            {
+                let (recorded, recorded_thinking) = resolve_recorded_driver_model(
+                    settings, models, drivers, &driver, selector, projection,
+                )?;
+                if recorded.is_some() {
+                    chosen = recorded;
+                    suffix = suffix.or(recorded_thinking);
+                }
+            }
+            if chosen.is_none()
+                && let Some(agent_sel) = agent.and_then(|spec| spec.model.as_deref())
+                && let Ok(choice) = settings.resolve_target(models, drivers, agent_sel)
+                && let Some(ActiveModel::Driver(dm)) = choice.target
+                && dm.driver == driver
+            {
+                chosen = Some(dm);
+                suffix = suffix.or(choice.thinking);
+            }
+            if chosen.is_none()
+                && let Ok(Some(choice)) = default_target(config, models, drivers)
+                && let Some(ActiveModel::Driver(dm)) = choice.target
+                && dm.driver == driver
+            {
+                chosen = Some(dm);
+                suffix = suffix.or(choice.thinking);
+            }
+            let level = thinking
+                .or(suffix)
+                .or(projection.thinking)
+                .map(|level| chosen.as_ref().map_or(level, |dm| dm.clamp_thinking(level)));
+            Ok(BackendSelection {
+                backend: SessionBackend::Driver { driver },
+                driver_factory: Some(factory),
+                model: chosen.map(ActiveModel::Driver),
+                thinking: level,
+                tier: None,
+            })
+        }
+        Some(SessionBackend::Native) => {
+            let mut cascade = settings.first_target(models, drivers, [model])?;
+            if let Some(ActiveModel::Driver(dm)) = &cascade.target {
+                return Err(Error::CrossBackendSwitch {
+                    from: "native".into(),
+                    to: dm.driver.clone(),
+                });
+            }
+            let mut missing_model = None;
+            if cascade.target.is_none()
+                && let Some(selector) = projection.model.as_deref()
+            {
+                match settings.recorded_target(models, drivers, selector) {
+                    Ok(choice) => match choice.target {
+                        Some(ActiveModel::Registry(m)) => {
+                            cascade.target = Some(ActiveModel::Registry(m));
+                            cascade.thinking = cascade.thinking.or(choice.thinking);
+                            cascade.tier = cascade.tier.or(choice.tier);
+                        }
+                        Some(ActiveModel::Driver(_)) => {
+                            // Explicit Native takeover over a driver session: fall through.
+                            missing_model = Some(selector);
+                        }
+                        None => {
+                            cascade.thinking = cascade.thinking.or(choice.thinking);
+                            cascade.tier = cascade.tier.or(choice.tier);
+                        }
+                    },
+                    Err(Error::ModelNotFound(_)) => missing_model = Some(selector),
+                    Err(error) => return Err(error),
+                }
+            }
+            if cascade.target.is_none() {
+                let agent_model = agent.and_then(|spec| spec.model.as_deref());
+                let choice = settings.first_target(models, drivers, [agent_model])?;
+                if let Some(ActiveModel::Driver(dm)) = &choice.target {
+                    return Err(Error::CrossBackendSwitch {
+                        from: "native".into(),
+                        to: dm.driver.clone(),
+                    });
+                }
+                cascade.target = choice.target;
+                cascade.thinking = cascade.thinking.or(choice.thinking);
+                cascade.tier = cascade.tier.or(choice.tier);
+            }
+            let mut suffix = cascade.thinking;
+            let mut tier_suffix = cascade.tier;
+            let native_model = match cascade.target {
+                Some(ActiveModel::Registry(model)) => model,
+                _ => {
+                    let choice = default_target(config, models, drivers)?.ok_or(Error::NoModel)?;
+                    suffix = suffix.or(choice.thinking);
+                    tier_suffix = tier_suffix.or(choice.tier);
+                    match choice.target {
+                        Some(ActiveModel::Registry(model)) => model,
+                        Some(ActiveModel::Driver(dm)) => {
+                            return Err(Error::CrossBackendSwitch {
+                                from: "native".into(),
+                                to: dm.driver,
+                            });
+                        }
+                        None => return Err(Error::NoModel),
+                    }
+                }
+            };
+            if let Some(selector) = missing_model {
+                diagnostics.push(Diagnostic {
+                    origin: None,
+                    message: format!(
+                        "model \"{selector}\" from the session is unavailable; using {}/{}",
+                        native_model.provider, native_model.id
+                    ),
+                });
+            }
+            let tier = settings.service_tier.on_model_change.select_tier(
+                projection.model.as_deref().and_then(|s| s.split_once('/')),
+                &native_model.provider,
+                &native_model.id,
+                projection.tier.unwrap_or_default(),
+                tier_suffix,
+            );
+            let level = clamp_level(
+                &native_model,
+                thinking
+                    .or(suffix)
+                    .or(projection.thinking)
+                    .unwrap_or(settings.default_thinking_level),
+            );
+            Ok(BackendSelection {
+                backend: SessionBackend::Native,
+                driver_factory: None,
+                model: Some(ActiveModel::Registry(native_model)),
+                thinking: Some(level),
+                tier: Some(tier),
+            })
+        }
+        None => {
+            // New session with inferred backend from target cascade.
+            let agent_model = agent.and_then(|spec| spec.model.as_deref());
+            let mut cascade = settings.first_target(models, drivers, [model, agent_model])?;
+            let mut suffix = cascade.thinking;
+            let mut tier_suffix = cascade.tier;
+            let target = match cascade.target.take() {
+                Some(target) => target,
+                None => {
+                    let choice = default_target(config, models, drivers)?.ok_or(Error::NoModel)?;
+                    suffix = suffix.or(choice.thinking);
+                    tier_suffix = tier_suffix.or(choice.tier);
+                    choice.target.ok_or(Error::NoModel)?
+                }
+            };
+            match target {
+                ActiveModel::Registry(native_model) => {
+                    let tier = settings.service_tier.on_model_change.select_tier(
+                        None,
+                        &native_model.provider,
+                        &native_model.id,
+                        axo_ai::ServiceTier::Standard,
+                        tier_suffix,
+                    );
+                    let level = clamp_level(
+                        &native_model,
+                        thinking
+                            .or(suffix)
+                            .unwrap_or(settings.default_thinking_level),
+                    );
+                    Ok(BackendSelection {
+                        backend: SessionBackend::Native,
+                        driver_factory: None,
+                        model: Some(ActiveModel::Registry(native_model)),
+                        thinking: Some(level),
+                        tier: Some(tier),
+                    })
+                }
+                ActiveModel::Driver(dm) => {
+                    let factory = drivers
+                        .get(&dm.driver)
+                        .ok_or_else(|| Error::DriverNotFound(dm.driver.clone()))?;
+                    let level = thinking.or(suffix).map(|level| dm.clamp_thinking(level));
+                    let driver = dm.driver.clone();
+                    Ok(BackendSelection {
+                        backend: SessionBackend::Driver { driver },
+                        driver_factory: Some(factory),
+                        model: Some(ActiveModel::Driver(dm)),
+                        thinking: level,
+                        tier: None,
+                    })
+                }
+            }
+        }
+    }
+}
+
 pub struct Axo {
     name: String,
     models: Arc<Models>,
+    pub(crate) drivers: Arc<DriverRegistry>,
     /// Test/host override for streaming; when `None`, each session or completion streams
     /// through its own `Models` (the host's or its scoped view).
     pub(crate) store: Arc<dyn SessionStore>,
@@ -97,6 +409,7 @@ pub struct Catalog {
 pub struct AxoBuilder {
     name: String,
     models: Arc<Models>,
+    drivers: Arc<DriverRegistry>,
     store: Arc<dyn SessionStore>,
     config: Option<Arc<dyn ConfigSource>>,
     cache_dir: Option<PathBuf>,
@@ -160,6 +473,14 @@ impl AxoBuilder {
         self
     }
 
+    /// Registers an external [`SessionDriverFactory`] (e.g. an ACP harness).
+    /// Fails if the factory's id is empty or contains `:`, `/`, or whitespace.
+    #[ext(skip = "host construction")]
+    pub fn driver(self, factory: Arc<dyn SessionDriverFactory>) -> Result<Self, Error> {
+        self.drivers.register(factory)?;
+        Ok(self)
+    }
+
     #[ext(skip = "host construction")]
     pub fn build(self) -> Axo {
         let base_env = StaticEnv::host().0;
@@ -169,6 +490,7 @@ impl AxoBuilder {
         Axo {
             name: self.name,
             models: self.models,
+            drivers: self.drivers,
             store: self.store,
             config: self.config.unwrap_or_else(|| Arc::new(NoConfig)),
             cache_dir: self.cache_dir,
@@ -187,6 +509,7 @@ impl Axo {
         AxoBuilder {
             name: "axo".into(),
             models,
+            drivers: DriverRegistry::new(),
             store,
             config: None,
             cache_dir: None,
@@ -199,6 +522,12 @@ impl Axo {
     #[ext(skip = "live registry; reached through the models object")]
     pub fn models(&self) -> &Arc<Models> {
         &self.models
+    }
+
+    /// The host's external session driver registry.
+    #[ext(skip = "live registry; host manages external drivers")]
+    pub fn drivers(&self) -> &Arc<DriverRegistry> {
+        &self.drivers
     }
 
     /// Calls an extension-accessible host method with positional JSON arguments.
@@ -224,6 +553,7 @@ impl Axo {
     ) -> Result<Value, InvokeError> {
         let target = crate::models::ModelsTarget {
             models,
+            drivers: self.drivers.clone(),
             config: self.config.clone(),
         };
         MODELS.invoke(&target, method, args, caller).await
@@ -244,18 +574,7 @@ impl Axo {
         skip = "returns an owned session; host.createSession and host.openSession go through the host's lifecycle hook"
     )]
     pub async fn create_session(&self, options: SessionOptions) -> Result<Session, Error> {
-        let header = Header::new(options.cwd.clone(), None, None);
-        let session_id = header.id.clone();
-        let writer = self.store.create(header).await?;
-        self.start(
-            options,
-            session_id,
-            writer,
-            Vec::new(),
-            Projection::default(),
-            None,
-        )
-        .await
+        self.start_new(options).await
     }
 
     /// Opens a saved session for writing (`Error::SessionBusy` while another writer holds
@@ -285,16 +604,17 @@ impl Axo {
         }
         let projection = project(&entries, None);
         let recovery = options.recovery;
-        self.start(
+        self.start_existing(
             SessionOptions {
                 cwd: header.cwd,
                 ..options
             },
             header.id,
+            header.backend,
             writer,
             entries,
             projection,
-            Some(recovery),
+            recovery,
         )
         .await
     }
@@ -498,19 +818,85 @@ impl Axo {
         self.cache_dir.as_ref().map(|cache| cache.join("docs"))
     }
 
-    /// Resolves the effective configuration, model, thinking level and exec environment
-    /// for a session over `entries` and starts it.
-    async fn start(
+    async fn start_new(&self, options: SessionOptions) -> Result<Session, Error> {
+        let resolved = self.resolve_start(options, None, &Projection::default())?;
+        let mut header = Header::new(resolved.inherited.cwd.clone(), None, None);
+        header.backend = resolved.backend.clone();
+        let session_id = header.id.clone();
+        let writer = self.store.create(header).await?;
+        Session::start(SessionSetup {
+            inherited: resolved.inherited,
+            layers: resolved.layers,
+            merged: Some(resolved.merged),
+            backend: resolved.backend,
+            driver_factory: resolved.driver_factory,
+            driver_resume: None,
+            model: resolved.model,
+            thinking: resolved.thinking,
+            tier: resolved.tier,
+            session_id,
+            writer,
+            entries: Vec::new(),
+            projection: Projection::default(),
+            recovery: None,
+            link: None,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_existing(
         &self,
         options: SessionOptions,
         session_id: String,
+        saved_backend: SessionBackend,
         writer: Box<dyn SessionWriter>,
         entries: Vec<SeqEntry>,
         projection: Projection,
-        recovery: Option<RecoveryPolicy>,
+        recovery: RecoveryPolicy,
     ) -> Result<Session, Error> {
+        let resolved = self.resolve_start(options, Some(saved_backend), &projection)?;
+        let driver_resume = if resolved.driver_factory.is_some() {
+            Some(
+                projection
+                    .driver_state
+                    .as_ref()
+                    .map(|(_, state, _)| state.clone()),
+            )
+        } else {
+            None
+        };
+        Session::start(SessionSetup {
+            inherited: resolved.inherited,
+            layers: resolved.layers,
+            merged: Some(resolved.merged),
+            backend: resolved.backend,
+            driver_factory: resolved.driver_factory,
+            driver_resume,
+            model: resolved.model,
+            thinking: resolved.thinking,
+            tier: resolved.tier,
+            session_id,
+            writer,
+            entries,
+            projection,
+            recovery: Some(recovery),
+            link: None,
+        })
+        .await
+    }
+
+    /// Resolves effective configuration, backend, driver factory, model, thinking level,
+    /// service tier and exec environment for a session.
+    fn resolve_start(
+        &self,
+        options: SessionOptions,
+        saved_backend: Option<SessionBackend>,
+        projection: &Projection,
+    ) -> Result<ResolvedStart, Error> {
         let SessionOptions {
             cwd,
+            backend: requested_backend,
             model,
             models,
             agent,
@@ -520,7 +906,7 @@ impl Axo {
             project_access,
             exec_env,
             host,
-            layer,
+            layers: extra_layers,
             recovery: _,
         } = options;
         let models = models.unwrap_or_else(|| self.models.clone());
@@ -532,7 +918,12 @@ impl Axo {
             project_access,
         )?);
         let (files, mut definition_diagnostics) = load_files(&config, &cwd, keywords_enabled);
-        let (resolved, merge_diagnostics) = merge(&files, &[&layer.definitions, &host.definitions]);
+        let layers = Layers {
+            host,
+            layers: extra_layers,
+        };
+        let def_chain = layers.definitions_chain();
+        let (resolved, merge_diagnostics) = merge(&files, &def_chain);
         let explicit_agent = agent.is_some();
         let agent = match agent.as_ref().or(projection.agent.as_ref()) {
             Some(name) => {
@@ -560,65 +951,40 @@ impl Axo {
         };
         let settings = &config.settings;
 
-        // The recorded model resolves with `recorded_model`, so a session whose model a
-        // policy layer now blocks still opens; its next request fails instead. A recorded
-        // model the registry no longer has is skipped, so the next source applies.
-        let mut cascade = settings.first_model(&models, [model.as_deref()])?;
-        let mut missing_model = None;
-        if cascade.model.is_none()
-            && let Some(selector) = projection.model.as_deref()
-        {
-            match settings.recorded_model(&models, selector) {
-                Ok(choice) => {
-                    cascade.model = choice.model;
-                    cascade.thinking = cascade.thinking.or(choice.thinking);
-                    cascade.tier = cascade.tier.or(choice.tier);
-                }
-                Err(Error::ModelNotFound(_)) => missing_model = Some(selector),
-                Err(error) => return Err(error),
+        // Determine the effective backend constraint from saved header + requested override.
+        let target_backend: Option<SessionBackend> = match (saved_backend, requested_backend) {
+            (None, req) => req,
+            (Some(saved), None) => Some(saved),
+            (Some(SessionBackend::Driver { .. }), Some(SessionBackend::Native)) => {
+                // Explicit Native takeover when opening a driver session without its driver.
+                Some(SessionBackend::Native)
             }
-        }
-        if cascade.model.is_none() {
-            let agent_model = agent.as_ref().and_then(|spec| spec.model.as_deref());
-            let choice = settings.first_model(&models, [agent_model])?;
-            cascade.model = choice.model;
-            cascade.thinking = cascade.thinking.or(choice.thinking);
-            cascade.tier = cascade.tier.or(choice.tier);
-        }
-        let mut suffix = cascade.thinking;
-        let mut tier_suffix = cascade.tier;
-        let model = match cascade.model {
-            Some(model) => model,
-            None => {
-                let selector = config.default_model()?.ok_or(Error::NoModel)?;
-                let choice = settings.resolve_model(&models, &selector)?;
-                suffix = suffix.or(choice.thinking);
-                tier_suffix = tier_suffix.or(choice.tier);
-                choice.model.ok_or(Error::NoModel)?
+            (Some(saved), Some(req)) if saved == req => Some(req),
+            (Some(saved), Some(req)) => {
+                return Err(Error::CrossBackendSwitch {
+                    from: saved.label(),
+                    to: req.label(),
+                });
             }
         };
-        if let Some(selector) = missing_model {
-            definition_diagnostics.push(Diagnostic {
-                origin: None,
-                message: format!(
-                    "model \"{selector}\" from the session is unavailable; using {}/{}",
-                    model.provider, model.id
-                ),
-            });
-        }
-        let tier = settings.service_tier.on_model_change.select_tier(
-            projection.model.as_deref().and_then(|s| s.split_once('/')),
-            &model,
-            projection.tier.unwrap_or_default(),
-            tier_suffix,
-        );
-        let thinking = clamp_level(
-            &model,
-            thinking
-                .or(suffix)
-                .or(projection.thinking)
-                .unwrap_or(settings.default_thinking_level),
-        );
+
+        let BackendSelection {
+            backend,
+            driver_factory,
+            model: resolved_model,
+            thinking: resolved_thinking,
+            tier: resolved_tier,
+        } = resolve_backend_selection(
+            &config,
+            &models,
+            &self.drivers,
+            target_backend,
+            model.as_deref(),
+            thinking,
+            agent.as_ref(),
+            projection,
+            &mut definition_diagnostics,
+        )?;
 
         let mode = settings.bash.dev_shell;
         let host_exec = || -> Arc<dyn ExecEnv> { Arc::new(StaticEnv(self.base_env.clone())) };
@@ -643,7 +1009,7 @@ impl Axo {
         let run_slots = Arc::new(tokio::sync::Semaphore::new(
             settings.subagents.max_concurrent.max(1),
         ));
-        Session::start(SessionSetup {
+        Ok(ResolvedStart {
             inherited: Arc::new(Inherited {
                 cwd,
                 config,
@@ -654,6 +1020,7 @@ impl Axo {
                 agent,
                 streamer,
                 models,
+                drivers: self.drivers.clone(),
                 exec,
                 supervisor: self.supervisor.clone(),
                 script_pool: self.script_pool.clone(),
@@ -663,18 +1030,24 @@ impl Axo {
                 run_slots,
                 docs: None,
             }),
-            layers: Layers { host, layer },
-            merged: Some((resolved, merge_diagnostics)),
-            model,
-            thinking,
-            tier,
-            session_id,
-            writer,
-            entries,
-            projection,
-            recovery,
-            link: None,
+            layers,
+            merged: (resolved, merge_diagnostics),
+            backend,
+            driver_factory,
+            model: resolved_model,
+            thinking: resolved_thinking,
+            tier: resolved_tier,
         })
-        .await
     }
+}
+
+struct ResolvedStart {
+    inherited: Arc<Inherited>,
+    layers: Layers,
+    merged: (ResolvedDefinitions, Vec<Diagnostic>),
+    backend: SessionBackend,
+    driver_factory: Option<Arc<dyn SessionDriverFactory>>,
+    model: Option<ActiveModel>,
+    thinking: Option<axo_ai::ThinkingLevel>,
+    tier: Option<axo_ai::ServiceTier>,
 }

@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use axo_agent::{
     AfterToolCallContext, AfterToolCallResult, Agent, AgentConfig, AgentContext, AgentEvent,
     AgentMessage, BeforeToolCallContext, Blocked, CancelReason, ExecutionMode, HookError,
-    LoopHooks, MessageOrigin, Persist, PersistError, QueuedMessage, RunOutcome, Tool,
-    ToolCallDecision, ToolContext, ToolError, ToolHooks, ToolInvocationId, ToolOutput, TurnContext,
-    TurnFinish,
+    InputQueue, LoopHooks, MessageOrigin, Persist, PersistError, QueueMode, QueuedMessage,
+    RunOutcome, SteerSignal, Tool, ToolCallDecision, ToolContext, ToolError, ToolHooks,
+    ToolInvocationId, ToolOutput, ToolRuntime, TurnContext, TurnFinish, execute_top_level_call,
 };
 use axo_ai::testing::{reply_text, reply_tool_calls, scripted_model};
 use axo_ai::{
@@ -770,7 +770,7 @@ fn setup(
     let mut config = AgentConfig::new(api.clone(), scripted_model());
     config.tools = tools;
     config.hooks = rec.clone();
-    config.tool_hooks = vec![rec.clone()];
+    config.runtime = ToolRuntime::new(vec![rec.clone()]);
     config.persist = Some(rec.clone());
     let agent = Agent::new(config);
     rec.agent.set(Arc::downgrade(&agent)).unwrap();
@@ -2510,7 +2510,7 @@ async fn no_call_starts_before_the_batch_is_cleared() {
         ran: ran.clone(),
         schema: json!({ "type": "object" }),
     })];
-    config.tool_hooks = vec![hooks.clone()];
+    config.runtime = ToolRuntime::new(vec![hooks.clone()]);
     let agent = Agent::new(config);
     let outcome = tokio::time::timeout(SETTLE, agent.prompt(vec![user("go").into()]))
         .await
@@ -2801,13 +2801,16 @@ impl ToolHooks for NestedPolicy {
             return Ok(ToolCallDecision::Allow);
         }
         assert_eq!(cx.parent, Some("outer"));
-        let original = cx.assistant_message.tool_calls().next().unwrap();
+        let assistant_message = cx
+            .assistant_message
+            .expect("model-driven nested call carries assistant_message");
+        let original = assistant_message.tool_calls().next().unwrap();
         assert_eq!(
             (original.id.as_str(), original.name.as_str()),
             ("outer", "outer")
         );
         assert!(cx.context.messages.iter().any(|message| {
-            matches!(message, AgentMessage::Llm(Message::Assistant(assistant)) if assistant == cx.assistant_message)
+            matches!(message, AgentMessage::Llm(Message::Assistant(assistant)) if assistant == assistant_message)
         }));
         Ok(ToolCallDecision::Block {
             reason: Some("blocked by test".into()),
@@ -3117,4 +3120,567 @@ async fn nested_structured_content_reaches_the_caller_but_not_events() {
         })
         .expect("nested end event");
     assert!(nested.structured_content.is_none());
+}
+
+#[tokio::test]
+async fn shared_input_queue_tracks_steering_two_phase_ack_rollback_and_follow_up() {
+    let queue = InputQueue::new(QueueMode::OneAtATime, QueueMode::OneAtATime);
+    let steer_signal = queue.steer_signal();
+    assert!(!steer_signal.is_pending());
+    assert!(queue.is_empty());
+
+    // Follow-ups never raise steer_pending.
+    queue.follow_up(QueuedMessage {
+        message: user("f1"),
+        id: Some("f1".into()),
+    });
+    assert!(!steer_signal.is_pending());
+    assert!(!queue.is_empty());
+
+    // Steering raises steer_pending; rollback toggles it cleanly.
+    queue.steer(QueuedMessage {
+        message: user("s1"),
+        id: Some("s1".into()),
+    });
+    queue.steer(QueuedMessage {
+        message: user("s2"),
+        id: Some("s2".into()),
+    });
+    assert!(steer_signal.is_pending());
+    assert_eq!(queue.queued_ids(), labels(&["s1", "s2", "f1"]));
+
+    let removed_s1 = queue.remove_queued("s1").expect("s1 present");
+    assert!(steer_signal.is_pending());
+    let removed_s2 = queue.remove_queued("s2").expect("s2 present");
+    assert!(!steer_signal.is_pending());
+    assert_eq!(queue.queued_ids(), labels(&["f1"]));
+
+    queue.restore_queued(removed_s2);
+    queue.restore_queued(removed_s1);
+    assert!(steer_signal.is_pending());
+    assert_eq!(queue.queued_ids(), labels(&["s1", "s2", "f1"]));
+
+    // Two-phase peek leaves steers queued on fail-open hook failures; ack removes only matched ids.
+    let peeked = queue.peek_steering();
+    assert_eq!(peeked.len(), 1);
+    assert_eq!(peeked[0].id.as_deref(), Some("s1"));
+    assert!(steer_signal.is_pending());
+    assert_eq!(queue.queued_ids(), labels(&["s1", "s2", "f1"]));
+
+    let acked = queue.ack_steering_ids(&["s1".into()]);
+    assert_eq!(acked.len(), 1);
+    assert_eq!(acked[0].id.as_deref(), Some("s1"));
+    assert!(steer_signal.is_pending());
+    assert_eq!(queue.queued_ids(), labels(&["s2", "f1"]));
+
+    let acked = queue.ack_steering_ids(&["s2".into()]);
+    assert_eq!(acked.len(), 1);
+    assert_eq!(acked[0].id.as_deref(), Some("s2"));
+    assert!(!steer_signal.is_pending());
+    assert_eq!(queue.queued_ids(), labels(&["f1"]));
+
+    // QueueMode::All preserves concurrently arriving steers when earlier peeked ids are acked.
+    let all_queue = InputQueue::new(QueueMode::All, QueueMode::All);
+    let all_signal = all_queue.steer_signal();
+    all_queue.steer(QueuedMessage {
+        message: user("a"),
+        id: Some("a".into()),
+    });
+    all_queue.steer(QueuedMessage {
+        message: user("b"),
+        id: Some("b".into()),
+    });
+    let batch = all_queue.peek_steering();
+    let batch_ids: Vec<String> = batch.iter().filter_map(|m| m.id.clone()).collect();
+    assert_eq!(batch_ids, labels(&["a", "b"]));
+    all_queue.steer(QueuedMessage {
+        message: user("c"),
+        id: Some("c".into()),
+    });
+    let acked = all_queue.ack_steering_ids(&batch_ids);
+    assert_eq!(
+        acked
+            .iter()
+            .filter_map(|m| m.id.as_deref())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert!(all_signal.is_pending());
+    assert_eq!(all_queue.queued_ids(), labels(&["c"]));
+    assert_eq!(all_queue.ack_steering_ids(&["c".into()]).len(), 1);
+    assert!(!all_signal.is_pending());
+
+    // Agent sharing the InputQueue drains follow-ups queued directly on the shared queue.
+    let api = Arc::new(ScriptedApi::new(vec![text("first"), text("second")]));
+    let agent = Agent::new(AgentConfig {
+        queue: queue.clone(),
+        ..AgentConfig::new(api.clone(), scripted_model())
+    });
+    assert!(Arc::ptr_eq(agent.queue(), &queue));
+    let outcome = agent
+        .prompt(vec![user("start").into()])
+        .await
+        .expect("prompt succeeds");
+    assert_eq!(outcome, RunOutcome::Done);
+    assert!(queue.is_empty());
+    let requests = api.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        convo(requests[1].transcript.messages()),
+        labels(&["user:start", "assistant:Stop", "user:f1"])
+    );
+}
+
+struct TopLevelHookCheck {
+    seen_before: Mutex<Vec<(String, Option<String>)>>,
+    seen_after: Mutex<Vec<(String, Option<String>)>>,
+}
+
+#[async_trait]
+impl ToolHooks for TopLevelHookCheck {
+    async fn before_tool_call(
+        &self,
+        cx: BeforeToolCallContext<'_>,
+        _: &CancellationToken,
+    ) -> Result<ToolCallDecision, ToolError> {
+        assert!(
+            cx.assistant_message.is_none(),
+            "top-level and its nested calls have no assistant_message"
+        );
+        self.seen_before
+            .lock()
+            .unwrap()
+            .push((cx.tool_call.name.clone(), cx.parent.map(str::to_owned)));
+        Ok(ToolCallDecision::Allow)
+    }
+
+    async fn after_tool_call(
+        &self,
+        cx: AfterToolCallContext<'_>,
+        _: &CancellationToken,
+    ) -> Result<Option<AfterToolCallResult>, ToolError> {
+        assert!(
+            cx.assistant_message.is_none(),
+            "top-level and its nested calls have no assistant_message"
+        );
+        self.seen_after
+            .lock()
+            .unwrap()
+            .push((cx.tool_call.name.clone(), cx.parent.map(str::to_owned)));
+        Ok(None)
+    }
+}
+
+struct NonNestableSequentialCaller {
+    entered: Arc<Notify>,
+    schema: Value,
+}
+
+#[async_trait]
+impl Tool for NonNestableSequentialCaller {
+    fn name(&self) -> &str {
+        "codemode"
+    }
+
+    fn description(&self) -> &str {
+        "non-nestable sequential tool that runs nested calls"
+    }
+
+    fn parameters(&self) -> &Value {
+        &self.schema
+    }
+
+    fn nestable(&self) -> bool {
+        false
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
+    }
+
+    async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        self.entered.notify_one();
+        // Run both sequential and parallel nested calls while holding top-level gate.write().
+        let serial = cx
+            .calls
+            .call("serial", JsonMap::from_iter([("ms".into(), json!(10))]))
+            .await;
+        assert!(!serial.is_error);
+        let (p1, p2) = tokio::join!(
+            cx.calls
+                .call("parallel", JsonMap::from_iter([("ms".into(), json!(20))])),
+            cx.calls
+                .call("parallel", JsonMap::from_iter([("ms".into(), json!(20))])),
+        );
+        assert!(!p1.is_error && !p2.is_error);
+        Ok(ToolOutput {
+            content: vec![UserBlock::Text {
+                text: "codemode done".into(),
+            }],
+            structured_content: Some(json!({ "nested": "ok" })),
+            ..ToolOutput::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn top_level_call_gates_sequential_vs_parallel_and_nested_calls_never_deadlock() {
+    let serial_probe = Arc::new(Probe::default());
+    let parallel_probe = Arc::new(Probe::default());
+    let entered = Arc::new(Notify::new());
+    let events = Arc::new(NestedEvents::default());
+    let hook_check = Arc::new(TopLevelHookCheck {
+        seen_before: Mutex::new(Vec::new()),
+        seen_after: Mutex::new(Vec::new()),
+    });
+
+    let agent = Agent::new(AgentConfig {
+        tools: vec![
+            probe_tool("serial", ExecutionMode::Sequential, &serial_probe),
+            probe_tool("parallel", ExecutionMode::Parallel, &parallel_probe),
+            Arc::new(NonNestableSequentialCaller {
+                entered: entered.clone(),
+                schema: json!({ "type": "object" }),
+            }),
+        ],
+        runtime: ToolRuntime::new(vec![hook_check.clone()]),
+        persist: Some(events.clone()),
+        ..AgentConfig::new(Arc::new(ScriptedApi::new(Vec::new())), scripted_model())
+    });
+
+    let call_top = |id: &str, name: &str, args: JsonMap| {
+        execute_top_level_call(
+            agent.clone(),
+            ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args,
+                arguments_error: None,
+                thought_signature: None,
+            },
+            SteerSignal::never(),
+            CancellationToken::new(),
+        )
+    };
+    let ms_args = |ms: u64| JsonMap::from_iter([("ms".into(), json!(ms))]);
+
+    // 1. Two parallel top-level calls overlap; two sequential top-level calls never overlap.
+    let (p1, p2) = tokio::join!(
+        call_top("p1", "parallel", ms_args(50)),
+        call_top("p2", "parallel", ms_args(50)),
+    );
+    assert!(!p1.output.is_error && !p2.output.is_error);
+    assert_eq!(parallel_probe.max_running.load(Ordering::SeqCst), 2);
+    drop((p1, p2));
+
+    let (s1, s2) = tokio::join!(
+        call_top("s1", "serial", ms_args(40)),
+        call_top("s2", "serial", ms_args(40)),
+    );
+    assert!(!s1.output.is_error && !s2.output.is_error);
+    assert_eq!(serial_probe.max_running.load(Ordering::SeqCst), 1);
+    drop((s1, s2));
+
+    // 2. Sequential non-nestable tool holding top-level gate.write() invokes nested Calls
+    //    without self-deadlocking, while blocking another top-level call on the same gate.
+    events.events.lock().unwrap().clear();
+    let cm_future = call_top("cm", "codemode", JsonMap::new());
+    let waiter_future = async {
+        entered.notified().await;
+        call_top("after_cm", "parallel", ms_args(5)).await
+    };
+    let (cm_res, after_res) =
+        tokio::time::timeout(TIMEOUT, async { tokio::join!(cm_future, waiter_future) })
+            .await
+            .expect("sequential tool with nested calls must not deadlock on top-level gate");
+
+    assert!(!cm_res.output.is_error);
+    assert_eq!(cm_res.name, "codemode");
+    assert_eq!(
+        cm_res.output.structured_content,
+        Some(json!({ "nested": "ok" }))
+    );
+    assert!(!after_res.output.is_error);
+
+    // Events: cm starts and finishes before after_cm starts; cm end strips structured_content
+    // and carries cm's invocation id.
+    let cm_guard_id = cm_res
+        .guard
+        .as_ref()
+        .expect("executed call holds guard")
+        .id();
+    let recorded = events.events.lock().unwrap();
+    let cm_end_pos = recorded
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AgentEvent::ToolExecutionEnd {
+                    call_id,
+                    parent_call_id: None,
+                    result,
+                    invocation,
+                    ..
+                } if call_id == "cm"
+                    && result.structured_content.is_none()
+                    && *invocation == Some(cm_guard_id)
+            )
+        })
+        .expect("cm ToolExecutionEnd with stripped structured_content and matching invocation");
+    let after_start_pos = recorded
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AgentEvent::ToolExecutionStart {
+                    call_id,
+                    parent_call_id: None,
+                    ..
+                } if call_id == "after_cm"
+            )
+        })
+        .expect("after_cm ToolExecutionStart");
+    assert!(
+        cm_end_pos < after_start_pos,
+        "after_cm must wait until sequential cm finishes"
+    );
+    assert!(recorded.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolExecutionEnd {
+            parent_call_id: Some(parent),
+            ..
+        } if parent == "cm"
+    )));
+    drop(recorded);
+
+    // Hooks observed assistant_message == None for both top-level and nested calls.
+    let before = hook_check.seen_before.lock().unwrap();
+    assert!(before.contains(&("codemode".into(), None)));
+    assert!(before.contains(&("serial".into(), Some("cm".into()))));
+    assert!(before.contains(&("parallel".into(), Some("cm".into()))));
+    let after = hook_check.seen_after.lock().unwrap();
+    assert!(after.contains(&("codemode".into(), None)));
+    assert!(after.contains(&("serial".into(), Some("cm".into()))));
+}
+
+struct WaitCancelTool {
+    name: &'static str,
+    started: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+    schema: Value,
+}
+
+#[async_trait]
+impl Tool for WaitCancelTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "waits until cancelled"
+    }
+
+    fn parameters(&self) -> &Value {
+        &self.schema
+    }
+
+    async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        self.started.notify_one();
+        cx.cancel.cancelled().await;
+        self.cancelled.store(true, Ordering::SeqCst);
+        Err(ToolError("cancelled".into()))
+    }
+}
+
+struct SpawnNestedAndWaitTool {
+    outer_started: Arc<Notify>,
+    outer_cancelled: Arc<AtomicBool>,
+    schema: Value,
+}
+
+#[async_trait]
+impl Tool for SpawnNestedAndWaitTool {
+    fn name(&self) -> &str {
+        "outer_wait"
+    }
+
+    fn description(&self) -> &str {
+        "spawns nested wait tool and waits for cancel"
+    }
+
+    fn parameters(&self) -> &Value {
+        &self.schema
+    }
+
+    async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let nested = cx.calls.call("inner_wait", JsonMap::new());
+        self.outer_started.notify_one();
+        cx.cancel.cancelled().await;
+        self.outer_cancelled.store(true, Ordering::SeqCst);
+        let nested_out = nested.await;
+        assert!(nested_out.is_error);
+        Err(ToolError("outer cancelled".into()))
+    }
+}
+
+#[tokio::test]
+async fn independent_guard_lifetime_and_runtime_stop_cancels_top_level_and_nested_calls() {
+    let runtime = ToolRuntime::new(Vec::new());
+    let inner_started = Arc::new(Notify::new());
+    let inner_cancelled = Arc::new(AtomicBool::new(false));
+    let outer_started = Arc::new(Notify::new());
+    let outer_cancelled = Arc::new(AtomicBool::new(false));
+    let probe = Arc::new(Probe::default());
+
+    let agent = Agent::new(AgentConfig {
+        runtime: runtime.clone(),
+        tools: vec![
+            probe_tool("quick", ExecutionMode::Parallel, &probe),
+            Arc::new(WaitCancelTool {
+                name: "inner_wait",
+                started: inner_started.clone(),
+                cancelled: inner_cancelled.clone(),
+                schema: json!({ "type": "object" }),
+            }),
+            Arc::new(SpawnNestedAndWaitTool {
+                outer_started: outer_started.clone(),
+                outer_cancelled: outer_cancelled.clone(),
+                schema: json!({ "type": "object" }),
+            }),
+        ],
+        ..AgentConfig::new(Arc::new(ScriptedApi::new(Vec::new())), scripted_model())
+    });
+    assert!(Arc::ptr_eq(agent.runtime(), &runtime));
+
+    let make_call = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: JsonMap::new(),
+        arguments_error: None,
+        thought_signature: None,
+    };
+
+    // 1. IndependentGuard keeps the invocation active until explicitly dropped.
+    let result = execute_top_level_call(
+        agent.clone(),
+        make_call("q1", "quick"),
+        SteerSignal::never(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!result.output.is_error);
+    let guard = result.guard.expect("executed call holds guard");
+    let id = guard.id();
+    assert!(runtime.is_independent_active(id));
+    drop(guard);
+    assert!(!runtime.is_independent_active(id));
+
+    // 2. ToolRuntime::stop() cancels both active top-level and nested calls even when
+    //    the caller's CancellationToken is never cancelled.
+    let stop_token = runtime.stop_token();
+    assert!(!runtime.is_stopped());
+    assert!(!stop_token.is_cancelled());
+
+    let caller_cancel = CancellationToken::new();
+    let call_fut = execute_top_level_call(
+        agent.clone(),
+        make_call("o1", "outer_wait"),
+        SteerSignal::never(),
+        caller_cancel.clone(),
+    );
+    let stop_fut = async {
+        outer_started.notified().await;
+        inner_started.notified().await;
+        runtime.stop();
+    };
+    let (res, ()) = tokio::time::timeout(TIMEOUT, async { tokio::join!(call_fut, stop_fut) })
+        .await
+        .expect("ToolRuntime::stop() cancels active top-level and nested calls");
+
+    assert!(runtime.is_stopped());
+    assert!(stop_token.is_cancelled());
+    assert!(!caller_cancel.is_cancelled());
+    assert!(outer_cancelled.load(Ordering::SeqCst));
+    assert!(inner_cancelled.load(Ordering::SeqCst));
+    assert!(res.output.is_error);
+    drop(res.guard);
+
+    // Subsequent calls and prompts after runtime.stop() abort immediately.
+    let before_count = probe.started().len();
+    let aborted = execute_top_level_call(
+        agent.clone(),
+        make_call("q2", "quick"),
+        SteerSignal::never(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(aborted.output.is_error);
+    assert!(aborted.guard.is_none());
+    assert_eq!(first_text(&aborted.output.content), "Operation aborted");
+    assert_eq!(probe.started().len(), before_count);
+
+    let prompt_outcome = agent
+        .prompt(vec![user("after stop").into()])
+        .await
+        .expect("prompt returns cancelled outcome");
+    assert_eq!(prompt_outcome, RunOutcome::Aborted(CancelReason::Shutdown));
+}
+
+#[tokio::test]
+async fn top_level_nested_calls_survive_outer_caller_cancel() {
+    let runtime = ToolRuntime::new(Vec::new());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    struct ExportCalls(
+        Mutex<Option<tokio::sync::oneshot::Sender<axo_agent::Calls>>>,
+        Value,
+    );
+    #[async_trait]
+    impl Tool for ExportCalls {
+        fn name(&self) -> &str {
+            "export"
+        }
+        fn description(&self) -> &str {
+            "exports nested calls handle"
+        }
+        fn parameters(&self) -> &Value {
+            &self.1
+        }
+        async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+            let _ = self.0.lock().unwrap().take().unwrap().send(cx.calls);
+            Ok(ToolOutput::default())
+        }
+    }
+    let probe = Arc::new(Probe::default());
+    let agent = Agent::new(AgentConfig {
+        runtime: runtime.clone(),
+        tools: vec![
+            Arc::new(ExportCalls(
+                Mutex::new(Some(tx)),
+                json!({ "type": "object" }),
+            )),
+            probe_tool("quick", ExecutionMode::Parallel, &probe),
+        ],
+        ..AgentConfig::new(Arc::new(ScriptedApi::new(Vec::new())), scripted_model())
+    });
+    let caller_cancel = CancellationToken::new();
+    let res = execute_top_level_call(
+        agent.clone(),
+        ToolCall {
+            id: "exp".into(),
+            name: "export".into(),
+            arguments: JsonMap::new(),
+            arguments_error: None,
+            thought_signature: None,
+        },
+        SteerSignal::never(),
+        caller_cancel.clone(),
+    )
+    .await;
+    assert!(!res.output.is_error);
+    let calls = rx.await.expect("calls handle");
+    caller_cancel.cancel();
+    let nested = calls.call("quick", JsonMap::new()).await;
+    assert!(!nested.is_error, "{}", first_text(&nested.content));
+    assert_eq!(probe.started().len(), 1);
+    drop(agent);
 }

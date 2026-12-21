@@ -231,7 +231,9 @@ pub enum RecoveryPlan {
 /// pending (an open run's own prompt is written before its `run_start`); earlier
 /// leftovers not named by that `run_end` were dropped with their run. A delivered or
 /// withdrawn submission is consumed wherever its `message` or tombstone sits.
-fn unconsumed_submissions(entries: &[SeqEntry]) -> impl Iterator<Item = (bool, &SeqEntry)> {
+pub(crate) fn unconsumed_submissions(
+    entries: &[SeqEntry],
+) -> impl Iterator<Item = (bool, &SeqEntry)> {
     let end = entries
         .iter()
         .rposition(|seq| matches!(*seq.entry, Entry::RunEnd { .. }));
@@ -270,7 +272,10 @@ fn unconsumed_submissions(entries: &[SeqEntry]) -> impl Iterator<Item = (bool, &
         })
 }
 
-fn open_run<'a>(entries: &'a [SeqEntry], projection: &Projection) -> Option<(usize, &'a String)> {
+pub(crate) fn open_run<'a>(
+    entries: &'a [SeqEntry],
+    projection: &Projection,
+) -> Option<(usize, &'a String)> {
     entries
         .iter()
         .enumerate()

@@ -412,11 +412,14 @@ async fn the_layer_and_host_registrations_change_independently() {
     let weak = Arc::downgrade(&first);
     let mut opts = options(dir.path());
     opts.host.sections = vec![section("lab_a", "A1")];
-    opts.layer = Registrations {
-        sections: vec![section("lab_b", "B")],
-        tool_policies: vec![first.clone() as Arc<dyn ToolPolicy>],
-        ..Registrations::default()
-    };
+    opts.layers.insert(
+        "test".into(),
+        Registrations {
+            sections: vec![section("lab_b", "B")],
+            tool_policies: vec![first.clone() as Arc<dyn ToolPolicy>],
+            ..Registrations::default()
+        },
+    );
     let session = host.axo.create_session(opts).await.unwrap();
     drop(first);
     let built = session.inspect_prompt().latest_built.unwrap();
@@ -428,11 +431,14 @@ async fn the_layer_and_host_registrations_change_independently() {
         .unwrap();
     let second = Arc::new(Counter::default());
     session
-        .set_layer(Registrations {
-            sections: vec![section("lab_c", "C")],
-            tool_policies: vec![second.clone() as Arc<dyn ToolPolicy>],
-            ..Registrations::default()
-        })
+        .set_layer(
+            "test",
+            Registrations {
+                sections: vec![section("lab_c", "C")],
+                tool_policies: vec![second.clone() as Arc<dyn ToolPolicy>],
+                ..Registrations::default()
+            },
+        )
         .await
         .unwrap();
     assert!(weak.upgrade().is_none());
@@ -440,10 +446,13 @@ async fn the_layer_and_host_registrations_change_independently() {
     // A bad section name rejects the whole layer and keeps the one in place.
     assert!(
         session
-            .set_layer(Registrations {
-                sections: vec![section("Bad Name", "x")],
-                ..Registrations::default()
-            })
+            .set_layer(
+                "test",
+                Registrations {
+                    sections: vec![section("Bad Name", "x")],
+                    ..Registrations::default()
+                },
+            )
             .await
             .is_err()
     );

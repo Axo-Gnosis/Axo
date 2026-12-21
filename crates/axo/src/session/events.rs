@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use super::delivery::queued_inputs;
+use super::driver::{SessionBackend, SessionCapabilities};
 use super::side::{LiveSide, SideUpdate};
 use super::{
     Activity, MaintenanceKind, PendingResult, QueuedInput, Session, SetupSnapshot, entries_usage,
@@ -71,6 +72,8 @@ pub enum SessionEvent {
     },
     /// The selected or effective setup changed.
     Setup(SetupSnapshot),
+    /// The session's tool catalog or promoted tools changed.
+    ToolsChanged,
     /// A mode result. With `awaiting_review` it stays pending until `ModeResultResolved`.
     ModeResult {
         call_id: String,
@@ -119,6 +122,7 @@ pub enum SessionEventKind {
     Context,
     AutoPaused,
     Setup,
+    ToolsChanged,
     ModeResult,
     ModeResultResolved,
     TreeUsage,
@@ -146,6 +150,7 @@ impl SessionEvent {
             Self::Context(_) => SessionEventKind::Context,
             Self::AutoPaused { .. } => SessionEventKind::AutoPaused,
             Self::Setup(_) => SessionEventKind::Setup,
+            Self::ToolsChanged => SessionEventKind::ToolsChanged,
             Self::ModeResult { .. } => SessionEventKind::ModeResult,
             Self::ModeResultResolved { .. } => SessionEventKind::ModeResultResolved,
             Self::TreeUsage { .. } => SessionEventKind::TreeUsage,
@@ -165,14 +170,17 @@ pub enum ResultResolution {
     Superseded,
 }
 
-/// Estimated context size and effective compaction limits, in tokens.
+/// Estimated context size and optional effective compaction limits, in tokens.
+/// `trigger` and `reserve` are `None` for external drivers that manage their own context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub tokens: u64,
     pub window: u64,
-    pub trigger: u64,
-    pub reserve: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<u64>,
 }
 
 /// A client's view when attaching: what it missed, the live state, and the events from
@@ -223,6 +231,8 @@ pub struct LiveSnapshot {
     pub tree_usage: Usage,
     /// The selected setup and the one requests run with.
     pub setup: SetupSnapshot,
+    pub backend: SessionBackend,
+    pub capabilities: SessionCapabilities,
     pub context: Option<ContextUsage>,
     pub auto_paused: bool,
     /// Side requests being answered now.
@@ -263,10 +273,10 @@ impl Session {
     #[ext(skip = "returns a live receiver; use entries, live and subscribe")]
     pub async fn attach(&self, from: Option<u64>) -> Attach {
         // Entries publish under the journal lock, live updates relay under the live lock,
-        // setup changes publish under the setup lock, job rows announce under the registry
-        // lock, tree totals emit under `last_tree` and side requests announce under their
-        // watch lock: subscribing inside all six splits every event into before (in the
-        // snapshot) or after (received).
+        // setup and tool changes publish after installing tools, job rows announce under
+        // the registry lock, tree totals emit under `last_tree` and side requests announce
+        // under their watch lock: subscribing inside all six splits every event into before
+        // (in the snapshot) or after (received).
         let activity = self.hooks.activity.borrow();
         let sides = self.hooks.sides.borrow();
         self.hooks.journal.read(|view| {
@@ -274,7 +284,7 @@ impl Session {
             let pending_result = self.hooks.pending_result_in(view);
             let live = self.hooks.live();
             let setup = self.hooks.setup();
-            let queued = queued_inputs(&view.entries, self.agent.queued_ids());
+            let queued = queued_inputs(&view.entries, self.hooks.queue.queued_ids());
             let _tree = self
                 .hooks
                 .last_tree
@@ -297,9 +307,12 @@ impl Session {
                     maintenance: activity.maintenance,
                     running: activity.running,
                     setup: setup.snapshot(),
-                    context: self
-                        .hooks
-                        .context_usage_for(&setup.effective.selection.model, &view.projection),
+                    backend: self.hooks.backend.clone(),
+                    capabilities: self.hooks.capabilities(),
+                    context: self.hooks.context_usage_for(
+                        setup.effective.selection.model.as_ref(),
+                        &view.projection,
+                    ),
                     auto_paused: self.hooks.auto_paused.load(Ordering::Acquire),
                     streaming: live.streaming.as_ref().and_then(Accumulator::snapshot),
                     streaming_tool_args: live

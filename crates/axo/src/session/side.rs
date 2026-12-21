@@ -5,14 +5,16 @@ use std::sync::atomic::Ordering;
 
 use axo_agent::AgentMessage;
 use axo_ai::{
-    AssistantBlock, AssistantEvent, AssistantMessage, CacheRetention, Message, Model, ServiceTier,
-    SimpleStreamOptions, StopReason, SystemMessage, TextBlock, ThinkingLevel, Transcript, Usage,
+    ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, CacheRetention, Message, Model,
+    ServiceTier, SimpleStreamOptions, StopReason, SystemMessage, TextBlock, ThinkingLevel,
+    ToolCall, ToolResultMessage, Transcript, Usage,
 };
 use axo_macros::expose;
 use futures::FutureExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use super::driver::{ActiveModel, DriverSideRequest, SessionBackend, SessionDriver};
 use super::{Session, SessionEvent, SessionHooks, detached, journal, normalize_focus};
 use crate::compaction::message_tokens;
 use crate::context::conversation::{lowered, serialize, user};
@@ -145,17 +147,56 @@ pub(super) struct SideSlot {
     cancel: CancellationToken,
 }
 
+enum SideTarget {
+    Native {
+        model: Box<Model>,
+        thinking: ThinkingLevel,
+        tier: ServiceTier,
+        /// The answering model is the session's live native model: replay its own request.
+        live: bool,
+    },
+    External {
+        driver: Arc<dyn SessionDriver>,
+        provider: String,
+        model_id: String,
+        /// Optional model override to pass to `SessionDriver::side`.
+        request_model_id: Option<String>,
+        /// Optional thinking override to pass to `SessionDriver::side`.
+        thinking: Option<ThinkingLevel>,
+    },
+}
+
+enum SchemaDecision {
+    Done(String, Option<Value>),
+    Repair(String),
+}
+
+fn check_side_output(
+    text: String,
+    validator: Option<&jsonschema::Validator>,
+    repaired: bool,
+) -> Result<SchemaDecision, Error> {
+    let Some(validator) = validator else {
+        return Ok(SchemaDecision::Done(text, None));
+    };
+    match checked(&text, validator) {
+        Ok(value) => Ok(SchemaDecision::Done(text, Some(value))),
+        Err(problem) if !repaired => Ok(SchemaDecision::Repair(format!(
+            "That reply does not match the schema: {problem}\nReply with only the corrected JSON value."
+        ))),
+        Err(problem) => Err(Error::Side(format!(
+            "Side response does not match the output schema: {problem}"
+        ))),
+    }
+}
+
 /// A side request checked, registered and holding the context it was asked from.
 pub(super) struct PreparedSide {
     id: String,
     request: SideRequest,
     label: Option<String>,
     validator: Option<jsonschema::Validator>,
-    model: Model,
-    thinking: ThinkingLevel,
-    tier: ServiceTier,
-    /// The answering model is the session's live model: replay its own request.
-    live: bool,
+    target: SideTarget,
     /// The journal as it was when the request was asked; its messages are the context.
     view: Arc<journal::View>,
     /// Earlier `(prompt, text)` exchanges of the thread, oldest first.
@@ -170,6 +211,20 @@ impl PreparedSide {
         match &self.label {
             Some(label) => format!("side:{label}"),
             None => "side".to_owned(),
+        }
+    }
+
+    fn provider(&self) -> &str {
+        match &self.target {
+            SideTarget::Native { model, .. } => &model.provider,
+            SideTarget::External { provider, .. } => provider,
+        }
+    }
+
+    fn model_id(&self) -> &str {
+        match &self.target {
+            SideTarget::Native { model, .. } => &model.id,
+            SideTarget::External { model_id, .. } => model_id,
         }
     }
 }
@@ -207,6 +262,65 @@ fn assistant(model: &Model, text: String) -> Message {
         }],
         ..AssistantMessage::empty(model)
     })
+}
+
+/// Builds the conversation excerpt for another model, including projected `HostToolCall`
+/// entries from `Driven` sessions so side questions see standalone tool invocations.
+fn excerpt_view(view: &journal::View, budget: u64) -> String {
+    let mut messages = Vec::with_capacity(view.projection.messages.len());
+    for source in &view.projection.sources {
+        if !source.messages.is_empty() {
+            messages.extend(
+                view.projection.messages[source.messages.clone()]
+                    .iter()
+                    .cloned(),
+            );
+        } else if let Entry::HostToolCall {
+            call_id,
+            name,
+            arguments,
+            content,
+            details,
+            is_error,
+            ..
+        } = &*view.entries[source.entry_index].entry
+        {
+            messages.push(AgentMessage::Llm(Message::Assistant(AssistantMessage {
+                content: vec![AssistantBlock::ToolCall(ToolCall {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                })],
+                api: ApiKind::ProviderEncoded,
+                provider: "driven".into(),
+                model: "host".into(),
+                response_model: None,
+                response_id: None,
+                provider_thinking_level: None,
+                thinking_level: None,
+                service_tier: ServiceTier::Standard,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                failure: None,
+                raw_stop_reason: None,
+                timestamp: 0,
+                duration_ms: None,
+            })));
+            messages.push(AgentMessage::Llm(Message::ToolResult(ToolResultMessage {
+                tool_call_id: call_id.clone(),
+                tool_name: name.clone(),
+                content: content.clone(),
+                details: details.clone(),
+                is_error: *is_error,
+                timestamp: 0,
+                duration_ms: None,
+            })));
+        }
+    }
+    excerpt(&messages, budget)
 }
 
 /// The first user message plus the most recent messages that fit `budget` tokens,
@@ -277,6 +391,176 @@ fn checked(text: &str, validator: &jsonschema::Validator) -> Result<Value, Strin
 }
 
 impl SessionHooks {
+    fn external_side_target(
+        &self,
+        driver_id: &str,
+        model_id: String,
+        request_model_id: Option<String>,
+        thinking: Option<ThinkingLevel>,
+    ) -> Result<SideTarget, Error> {
+        if !self.capabilities().can_side {
+            return Err(Error::UnsupportedByBackend {
+                capability: "side".into(),
+                backend: driver_id.to_owned(),
+            });
+        }
+        let driver = self
+            .external_driver()
+            .ok_or_else(|| Error::DriverNotFound(driver_id.to_owned()))?;
+        Ok(SideTarget::External {
+            driver,
+            provider: driver_id.to_owned(),
+            model_id,
+            request_model_id,
+            thinking,
+        })
+    }
+
+    fn native_side_target(
+        &self,
+        live: &super::Selection,
+        model: Model,
+        thinking: Option<ThinkingLevel>,
+        tier: Option<ServiceTier>,
+        same: bool,
+    ) -> SideTarget {
+        let thinking = thinking.unwrap_or(if same {
+            live.thinking.unwrap_or_default()
+        } else {
+            ThinkingLevel::default()
+        });
+        let tier = tier.unwrap_or(if same {
+            live.tier.unwrap_or_default()
+        } else {
+            ServiceTier::default()
+        });
+        SideTarget::Native {
+            model: Box::new(model),
+            thinking,
+            tier,
+            live: same,
+        }
+    }
+
+    fn resolve_side_target(&self, selector: Option<&str>) -> Result<SideTarget, Error> {
+        // Gate external side requests against the applied selection (avoiding mid-run
+        // effective_selection() desync with the driver).
+        let live = self.selection();
+        let caps = self.capabilities();
+        let Some(selector) = selector else {
+            return match &self.backend {
+                SessionBackend::Native => {
+                    let model = live
+                        .model
+                        .clone()
+                        .and_then(|m| match m {
+                            ActiveModel::Registry(m) => Some(m),
+                            ActiveModel::Driver(_) => None,
+                        })
+                        .ok_or(Error::NoModel)?;
+                    Ok(self.native_side_target(&live, model, None, None, true))
+                }
+                SessionBackend::Driven => Err(Error::UnsupportedByBackend {
+                    capability: "side".into(),
+                    backend: "driven".into(),
+                }),
+                SessionBackend::Driver { driver: driver_id } => {
+                    let model_id = live
+                        .model
+                        .as_ref()
+                        .map_or_else(|| driver_id.clone(), |m| m.id().to_owned());
+                    self.external_side_target(driver_id, model_id, None, None)
+                }
+            };
+        };
+        let choice = self.resolve_target(selector)?;
+        match choice.target {
+            Some(ActiveModel::Registry(model)) => {
+                let same = self.backend.is_native()
+                    && live.model.as_ref().is_some_and(|m| {
+                        m.as_registry()
+                            .is_some_and(|l| l.provider == model.provider && l.id == model.id)
+                    });
+                Ok(self.native_side_target(&live, model, choice.thinking, choice.tier, same))
+            }
+            Some(ActiveModel::Driver(dm)) => match &self.backend {
+                SessionBackend::Driver { driver: driver_id } if *driver_id == dm.driver => {
+                    if choice.tier.is_some() && !caps.can_switch_tier {
+                        return Err(Error::UnsupportedByBackend {
+                            capability: "set_service_tier".into(),
+                            backend: driver_id.clone(),
+                        });
+                    }
+                    if choice.thinking.is_some() && !caps.can_switch_thinking {
+                        return Err(Error::UnsupportedByBackend {
+                            capability: "set_thinking".into(),
+                            backend: driver_id.clone(),
+                        });
+                    }
+                    let same_model = live
+                        .model
+                        .as_ref()
+                        .and_then(ActiveModel::as_driver)
+                        .is_some_and(|current| current.driver == dm.driver && current.id == dm.id);
+                    if !same_model && !caps.can_switch_model {
+                        return Err(Error::UnsupportedByBackend {
+                            capability: "set_model".into(),
+                            backend: driver_id.clone(),
+                        });
+                    }
+                    let request_model_id = caps.can_switch_model.then(|| dm.id.clone());
+                    let thinking = choice.thinking.map(|level| dm.clamp_thinking(level));
+                    self.external_side_target(driver_id, dm.id, request_model_id, thinking)
+                }
+                _ => Err(Error::UnsupportedByBackend {
+                    capability: "side".into(),
+                    backend: dm.driver,
+                }),
+            },
+            None => match &self.backend {
+                SessionBackend::Native => {
+                    let model = live
+                        .model
+                        .clone()
+                        .and_then(|m| match m {
+                            ActiveModel::Registry(m) => Some(m),
+                            ActiveModel::Driver(_) => None,
+                        })
+                        .ok_or(Error::NoModel)?;
+                    Ok(self.native_side_target(&live, model, choice.thinking, choice.tier, true))
+                }
+                SessionBackend::Driver { driver: driver_id } => {
+                    if choice.tier.is_some() && !caps.can_switch_tier {
+                        return Err(Error::UnsupportedByBackend {
+                            capability: "set_service_tier".into(),
+                            backend: driver_id.clone(),
+                        });
+                    }
+                    if choice.thinking.is_some() && !caps.can_switch_thinking {
+                        return Err(Error::UnsupportedByBackend {
+                            capability: "set_thinking".into(),
+                            backend: driver_id.clone(),
+                        });
+                    }
+                    let model_id = live
+                        .model
+                        .as_ref()
+                        .map_or_else(|| driver_id.clone(), |m| m.id().to_owned());
+                    let thinking = choice.thinking.map(|level| {
+                        live.model
+                            .as_ref()
+                            .map_or(level, |m| m.clamp_thinking(level))
+                    });
+                    self.external_side_target(driver_id, model_id, None, thinking)
+                }
+                SessionBackend::Driven => Err(Error::UnsupportedByBackend {
+                    capability: "side".into(),
+                    backend: self.backend.label(),
+                }),
+            },
+        }
+    }
+
     /// Validates `request`, resolves its model and context, and registers it as running.
     pub(super) fn prepare_side(&self, request: SideRequest) -> Result<PreparedSide, Error> {
         if request.prompt.trim().is_empty() {
@@ -288,26 +572,7 @@ impl SessionHooks {
             .map(jsonschema::validator_for)
             .transpose()
             .map_err(|error| Error::InvalidInput(format!("Invalid output schema: {error}")))?;
-        let live = self.effective_selection();
-        let (model, thinking, tier, same) = match &request.model {
-            None => (live.model, live.thinking, live.tier, true),
-            Some(selector) => {
-                let choice = self.resolve_model(selector)?;
-                let model = choice.model.unwrap_or_else(|| live.model.clone());
-                let same = model.provider == live.model.provider && model.id == live.model.id;
-                let thinking = choice.thinking.unwrap_or(if same {
-                    live.thinking
-                } else {
-                    ThinkingLevel::default()
-                });
-                let tier = choice.tier.unwrap_or(if same {
-                    live.tier
-                } else {
-                    ServiceTier::default()
-                });
-                (model, thinking, tier, same)
-            }
-        };
+        let target = self.resolve_side_target(request.model.as_deref())?;
         let view = self.journal.view();
         let mut thread = Vec::new();
         let mut next = request.reply_to.clone();
@@ -346,12 +611,18 @@ impl SessionHooks {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let label = normalize_focus(request.label.clone());
         let cancel = CancellationToken::new();
+        let model_label = match &target {
+            SideTarget::Native { model, .. } => format!("{}/{}", model.provider, model.id),
+            SideTarget::External {
+                provider, model_id, ..
+            } => format!("{provider}/{model_id}"),
+        };
         let live_side = LiveSide {
             id: id.clone(),
             prompt: request.prompt.clone(),
             reply_to: request.reply_to.clone(),
             label: label.clone(),
-            model: format!("{}/{}", model.provider, model.id),
+            model: model_label,
             text: String::new(),
         };
         let mut duplicate = false;
@@ -395,10 +666,7 @@ impl SessionHooks {
             request,
             label,
             validator,
-            model,
-            thinking,
-            tier,
-            live: same,
+            target,
             view,
             thread,
             asked_at,
@@ -410,14 +678,17 @@ impl SessionHooks {
     /// Always unregisters it and sends `End`, even when answering panics.
     pub(super) async fn run_side(self: Arc<Self>, side: PreparedSide) -> Result<SideResult, Error> {
         let mut usage = Usage::default();
-        let settled = std::panic::AssertUnwindSafe(self.settle_side(&side, &mut usage))
-            .catch_unwind()
-            .await;
+        let mut actual_model_id: Option<String> = None;
+        let settled =
+            std::panic::AssertUnwindSafe(self.settle_side(&side, &mut usage, &mut actual_model_id))
+                .catch_unwind()
+                .await;
         let (result, panic) = match settled {
             Ok(result) => (result, None),
             Err(panic) => {
                 let error = Error::Side("Side request panicked".into());
-                self.record_side_failure(&side, &usage, &error).await;
+                self.record_side_failure(&side, actual_model_id.as_deref(), &usage, &error)
+                    .await;
                 (Err(error), Some(panic))
             }
         };
@@ -454,8 +725,9 @@ impl SessionHooks {
         &self,
         side: &PreparedSide,
         usage: &mut Usage,
+        actual_model_id: &mut Option<String>,
     ) -> Result<(String, Option<Value>, Option<SeqEntry>), Error> {
-        let answer = match self.answer_side(side, usage).await {
+        let answer = match self.answer_side(side, usage, actual_model_id).await {
             // A cancel that arrived after the answer still wins until it is saved.
             Ok(_) if side.cancel.is_cancelled() => Err(Error::SideAborted),
             answer => answer,
@@ -463,12 +735,16 @@ impl SessionHooks {
         let (text, value) = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                self.record_side_failure(side, usage, &error).await;
+                self.record_side_failure(side, actual_model_id.as_deref(), usage, &error)
+                    .await;
                 return Err(error);
             }
         };
+        let model_id = actual_model_id
+            .as_deref()
+            .unwrap_or_else(|| side.model_id());
         if !side.request.record {
-            self.record_usage(&side.kind(), &side.model, usage.clone(), None)
+            self.record_usage_by(&side.kind(), side.provider(), model_id, usage.clone(), None)
                 .await?;
             return Ok((text, value, None));
         }
@@ -482,25 +758,33 @@ impl SessionHooks {
                 reply_to: side.request.reply_to.clone(),
                 label: side.label.clone(),
                 asked_at: side.asked_at.clone(),
-                provider: side.model.provider.clone(),
-                model: side.model.id.clone(),
+                provider: side.provider().to_owned(),
+                model: model_id.to_owned(),
                 usage: usage.clone(),
             }])
             .await;
         match saved {
             Ok(mut appended) => Ok((text, value, Some(appended.remove(0)))),
             Err(error) => {
-                self.record_side_failure(side, usage, &error).await;
+                self.record_side_failure(side, actual_model_id.as_deref(), usage, &error)
+                    .await;
                 Err(error)
             }
         }
     }
 
     /// Records the usage of a request that ended without a saved answer, noting why.
-    async fn record_side_failure(&self, side: &PreparedSide, usage: &Usage, error: &Error) {
+    async fn record_side_failure(
+        &self,
+        side: &PreparedSide,
+        actual_model_id: Option<&str>,
+        usage: &Usage,
+        error: &Error,
+    ) {
+        let model_id = actual_model_id.unwrap_or_else(|| side.model_id());
         let note = Some(error.to_string());
         if let Err(saving) = self
-            .record_usage(&side.kind(), &side.model, usage.clone(), note)
+            .record_usage_by(&side.kind(), side.provider(), model_id, usage.clone(), note)
             .await
         {
             tracing::warn!(%saving, "failed to record side request usage");
@@ -513,16 +797,82 @@ impl SessionHooks {
         &self,
         side: &PreparedSide,
         usage: &mut Usage,
+        actual_model_id: &mut Option<String>,
     ) -> Result<(String, Option<Value>), Error> {
         let rules = self.side_rules.as_str();
-        let context = &side.view.projection.messages;
         let mut ask = side.request.prompt.clone();
         if let Some(schema) = &side.request.output {
             ask.push_str(&format!(
                 "\n\nReply with only a JSON value that matches this JSON Schema. No other text and no code fence.\n{schema}"
             ));
         }
-        let mut messages = if side.live {
+        let streams = side.request.output.is_none();
+        let (model, thinking, tier, live) = match &side.target {
+            SideTarget::Native {
+                model,
+                thinking,
+                tier,
+                live,
+            } => (model.as_ref(), *thinking, *tier, *live),
+            SideTarget::External {
+                driver,
+                request_model_id,
+                thinking,
+                ..
+            } => {
+                let mut thread = side.thread.clone();
+                let mut prompt = ask;
+                let mut repaired = false;
+                loop {
+                    let req = DriverSideRequest {
+                        prompt: prompt.clone(),
+                        system_rules: rules.to_owned(),
+                        thread: thread.clone(),
+                        output_schema: side.request.output.clone(),
+                        max_tokens: side.request.max_tokens,
+                        model_id: request_model_id.clone(),
+                        thinking: *thinking,
+                    };
+                    let hooks_weak = self.this.clone();
+                    let side_id = side.id.clone();
+                    let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
+                        if streams
+                            && !delta.is_empty()
+                            && let Some(hooks) = hooks_weak.upgrade()
+                        {
+                            hooks.update_side(&side_id, |live| {
+                                live.text.push_str(&delta);
+                                SideUpdate::Delta { text: delta }
+                            });
+                        }
+                    });
+                    let answer = driver.side(&req, on_delta, side.cancel.clone()).await?;
+                    *usage += &answer.usage;
+                    if let Some(model_id) = answer.model_id {
+                        *actual_model_id = Some(model_id);
+                    }
+                    if side.cancel.is_cancelled() {
+                        return Err(Error::SideAborted);
+                    }
+                    let text = answer.text;
+                    if text.trim().is_empty() {
+                        return Err(Error::Side("Side response is empty".into()));
+                    }
+                    match check_side_output(text.clone(), side.validator.as_ref(), repaired)? {
+                        SchemaDecision::Done(text, value) => return Ok((text, value)),
+                        SchemaDecision::Repair(repair_prompt) => {
+                            repaired = true;
+                            self.restart_side(&side.id);
+                            thread.push((prompt, text));
+                            prompt = repair_prompt;
+                        }
+                    }
+                }
+            }
+        };
+
+        let context = &side.view.projection.messages;
+        let mut messages = if live {
             lowered(context)
         } else {
             vec![Message::System(SystemMessage {
@@ -532,7 +882,7 @@ impl SessionHooks {
                 ..Default::default()
             })]
         };
-        let preface = if side.live {
+        let preface = if live {
             format!("<side-request>\n{rules}\n</side-request>\n\n")
         } else {
             let budget = side
@@ -541,7 +891,7 @@ impl SessionHooks {
                 .unwrap_or(SEPARATE_CONTEXT_TOKENS);
             format!(
                 "<conversation>\n{}\n</conversation>\n\n",
-                excerpt(context, budget)
+                excerpt_view(&side.view, budget)
             )
         };
         let mut preface = Some(preface);
@@ -553,26 +903,22 @@ impl SessionHooks {
         };
         for (prompt, text) in &side.thread {
             turn(&mut messages, prompt);
-            messages.push(assistant(&side.model, text.clone()));
+            messages.push(assistant(model, text.clone()));
         }
         turn(&mut messages, &ask);
         let mut transcript = Transcript::new(messages);
 
         let options = SimpleStreamOptions {
-            thinking: side.thinking,
-            service_tier: side.tier,
-            max_tokens: if side.live {
-                None
-            } else {
-                side.request.max_tokens
-            },
-            session_id: Some(if side.live {
+            thinking,
+            service_tier: tier,
+            max_tokens: if live { None } else { side.request.max_tokens },
+            session_id: Some(if live {
                 self.session_id.clone()
             } else {
                 uuid::Uuid::now_v7().to_string()
             }),
-            cache_retention: if side.live {
-                self.cache_policy(&side.model).retention
+            cache_retention: if live {
+                self.cache_policy(model).retention
             } else {
                 CacheRetention::None
             },
@@ -580,10 +926,9 @@ impl SessionHooks {
         };
         let oneshot = OneShot {
             streamer: self.inherited.streamer.as_ref(),
-            model: &side.model,
+            model,
             retry: &self.inherited.config.settings.retry,
         };
-        let streams = side.request.output.is_none();
         let mut repaired = false;
         loop {
             let sent = oneshot
@@ -612,7 +957,7 @@ impl SessionHooks {
                 Failure::Unfinished => Error::Side("Side request ended without a response".into()),
                 Failure::Overflow => Error::Side(format!(
                     "The session context does not fit {}/{}'s context window",
-                    side.model.provider, side.model.id
+                    model.provider, model.id
                 )),
                 Failure::Provider(message) => Error::completion(*message, "side request failed"),
             })?;
@@ -630,25 +975,15 @@ impl SessionHooks {
                     "Side response is empty".into()
                 }));
             }
-            let Some(validator) = &side.validator else {
-                return Ok((text, None));
-            };
-            match checked(&text, validator) {
-                Ok(value) => return Ok((text, Some(value))),
-                Err(problem) if !repaired => {
+            match check_side_output(text.clone(), side.validator.as_ref(), repaired)? {
+                SchemaDecision::Done(text, value) => return Ok((text, value)),
+                SchemaDecision::Repair(repair_prompt) => {
                     repaired = true;
                     self.restart_side(&side.id);
                     let mut messages = transcript.into_messages();
-                    messages.push(assistant(&side.model, text));
-                    messages.push(user(format!(
-                        "That reply does not match the schema: {problem}\nReply with only the corrected JSON value."
-                    )));
+                    messages.push(assistant(model, text));
+                    messages.push(user(repair_prompt));
                     transcript = Transcript::new(messages);
-                }
-                Err(problem) => {
-                    return Err(Error::Side(format!(
-                        "Side response does not match the output schema: {problem}"
-                    )));
                 }
             }
         }

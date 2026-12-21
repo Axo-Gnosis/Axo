@@ -17,7 +17,8 @@ use serde_json::Value;
 use crate::context::agents::AgentSpec;
 use crate::context::modes::{BashAccess, ToolLimits};
 use crate::input::PromptPart;
-use crate::tools::{FileChange, FileRecord, WriteScope};
+use crate::session::SessionBackend;
+use crate::tools::{self, FileChange, FileRecord, WriteScope};
 
 /// The `version` written into new session headers.
 pub const FORMAT_VERSION: u32 = 1;
@@ -90,6 +91,9 @@ pub struct Header {
     pub forked_from: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn: Option<SpawnLink>,
+    /// Execution backend that owns this session (`native`, `driven`, or external driver).
+    #[serde(default)]
+    pub backend: SessionBackend,
 }
 
 /// How a child session was spawned; stored in its header.
@@ -230,6 +234,7 @@ impl Header {
             parent_session,
             forked_from,
             spawn: None,
+            backend: SessionBackend::Native,
         }
     }
 }
@@ -377,6 +382,10 @@ pub enum Entry {
         base: EntryBase,
         provider: String,
         model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<ChangeCause>,
     },
@@ -698,6 +707,44 @@ pub enum Entry {
         base: EntryBase,
         changes: Vec<FileChange>,
     },
+    /// One top-level tool call executed outside the model turn loop (such as in a `Driven`
+    /// session or via `Session::call_tool`); never in model context.
+    HostToolCall {
+        #[serde(flatten)]
+        base: EntryBase,
+        call_id: String,
+        name: String,
+        arguments: JsonMap,
+        content: Vec<UserBlock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        admitted_jobs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delivered_jobs: Vec<String>,
+    },
+    /// Background-job admission and delivery receipts settled immediately during an
+    /// external driver tool call before its round commits; never in model context.
+    JobReceipt {
+        #[serde(flatten)]
+        base: EntryBase,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        admitted_jobs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delivered_jobs: Vec<String>,
+    },
+    /// Opaque external-driver resume state (such as a remote session id); never in context.
+    /// Drivers MUST NEVER store secrets, tokens, or credentials here.
+    DriverState {
+        #[serde(flatten)]
+        base: EntryBase,
+        driver: String,
+        state: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_dispatched_submission_id: Option<String>,
+    },
     #[serde(untagged)]
     Unknown(#[specta(type = RawEntry)] Value),
 }
@@ -705,14 +752,43 @@ pub enum Entry {
 #[expose]
 impl Entry {
     /// Whether this entry makes a session worth keeping: a submission, a non-system
-    /// message, a spawned child or a file restore. The seed system prompt alone is not.
+    /// message, a spawned child, a file restore, a host tool call, or a job receipt.
+    /// The seed system prompt and driver state alone are not.
     pub(crate) fn persists_session(&self) -> bool {
         match self {
-            Entry::Submission { .. } | Entry::ChildStart { .. } | Entry::FileRestore { .. } => true,
+            Entry::Submission { .. }
+            | Entry::ChildStart { .. }
+            | Entry::FileRestore { .. }
+            | Entry::HostToolCall { .. }
+            | Entry::JobReceipt { .. } => true,
             Entry::Message { message, .. } => {
                 !matches!(message, AgentMessage::Llm(Message::System(_)))
             }
-            _ => false,
+            Entry::ThinkingLevelChange { .. }
+            | Entry::ServiceTierChange { .. }
+            | Entry::ModelChange { .. }
+            | Entry::AgentChange { .. }
+            | Entry::ModeChange { .. }
+            | Entry::Usage { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::Custom { .. }
+            | Entry::ScriptStore { .. }
+            | Entry::CustomMessage { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::Label { .. }
+            | Entry::SessionInfo { .. }
+            | Entry::Side { .. }
+            | Entry::Leaf { .. }
+            | Entry::RunStart { .. }
+            | Entry::RunEnd { .. }
+            | Entry::RunResumed { .. }
+            | Entry::SubmissionWithdrawn { .. }
+            | Entry::JobStart { .. }
+            | Entry::JobEnd { .. }
+            | Entry::NestedToolCall { .. }
+            | Entry::DriverState { .. }
+            | Entry::Unknown(_) => false,
         }
     }
 
@@ -741,7 +817,9 @@ impl Entry {
             | Entry::JobStart { .. }
             | Entry::ChildStart { .. }
             | Entry::JobEnd { .. }
-            | Entry::FileRestore { .. } => true,
+            | Entry::FileRestore { .. }
+            | Entry::JobReceipt { .. }
+            | Entry::DriverState { .. } => true,
             Entry::Message {
                 admitted_jobs,
                 delivered_jobs,
@@ -751,8 +829,176 @@ impl Entry {
                 admitted_jobs,
                 delivered_jobs,
                 ..
+            }
+            | Entry::HostToolCall {
+                admitted_jobs,
+                delivered_jobs,
+                ..
             } => !admitted_jobs.is_empty() || !delivered_jobs.is_empty(),
-            _ => false,
+            Entry::ThinkingLevelChange { .. }
+            | Entry::ServiceTierChange { .. }
+            | Entry::ModelChange { .. }
+            | Entry::AgentChange { .. }
+            | Entry::ModeChange { .. }
+            | Entry::Usage { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::Custom { .. }
+            | Entry::ScriptStore { .. }
+            | Entry::CustomMessage { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::Label { .. }
+            | Entry::SessionInfo { .. }
+            | Entry::Side { .. }
+            | Entry::Leaf { .. }
+            | Entry::RunResumed { .. }
+            | Entry::Submission { .. }
+            | Entry::SubmissionWithdrawn { .. }
+            | Entry::Unknown(_) => false,
+        }
+    }
+
+    /// Background-job admission and delivery receipts carried by this entry, if any.
+    pub(crate) fn job_receipts(&self) -> Option<(&[String], &[String])> {
+        match self {
+            Entry::Message {
+                admitted_jobs,
+                delivered_jobs,
+                ..
+            }
+            | Entry::NestedToolCall {
+                admitted_jobs,
+                delivered_jobs,
+                ..
+            }
+            | Entry::HostToolCall {
+                admitted_jobs,
+                delivered_jobs,
+                ..
+            }
+            | Entry::JobReceipt {
+                admitted_jobs,
+                delivered_jobs,
+                ..
+            } => Some((admitted_jobs, delivered_jobs)),
+            Entry::ThinkingLevelChange { .. }
+            | Entry::ServiceTierChange { .. }
+            | Entry::ModelChange { .. }
+            | Entry::AgentChange { .. }
+            | Entry::ModeChange { .. }
+            | Entry::Usage { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::Custom { .. }
+            | Entry::ScriptStore { .. }
+            | Entry::CustomMessage { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::Label { .. }
+            | Entry::SessionInfo { .. }
+            | Entry::Side { .. }
+            | Entry::Leaf { .. }
+            | Entry::RunStart { .. }
+            | Entry::RunEnd { .. }
+            | Entry::RunResumed { .. }
+            | Entry::Submission { .. }
+            | Entry::SubmissionWithdrawn { .. }
+            | Entry::JobStart { .. }
+            | Entry::ChildStart { .. }
+            | Entry::JobEnd { .. }
+            | Entry::FileRestore { .. }
+            | Entry::DriverState { .. }
+            | Entry::Unknown(_) => None,
+        }
+    }
+
+    /// File access/mutation records carried by this entry (excluding `FileRestore` changes).
+    pub(crate) fn file_records(&self) -> Vec<FileRecord> {
+        match self {
+            Entry::Message { message, .. } => tools::message_file_records(message),
+            Entry::CustomMessage { details, .. }
+            | Entry::NestedToolCall { details, .. }
+            | Entry::HostToolCall { details, .. } => tools::file_records_in(details.as_ref()),
+            Entry::JobEnd { files, .. } => files.clone(),
+            Entry::ThinkingLevelChange { .. }
+            | Entry::ServiceTierChange { .. }
+            | Entry::ModelChange { .. }
+            | Entry::AgentChange { .. }
+            | Entry::ModeChange { .. }
+            | Entry::Usage { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::Custom { .. }
+            | Entry::ScriptStore { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::Label { .. }
+            | Entry::SessionInfo { .. }
+            | Entry::Side { .. }
+            | Entry::Leaf { .. }
+            | Entry::RunStart { .. }
+            | Entry::RunEnd { .. }
+            | Entry::RunResumed { .. }
+            | Entry::Submission { .. }
+            | Entry::SubmissionWithdrawn { .. }
+            | Entry::JobStart { .. }
+            | Entry::ChildStart { .. }
+            | Entry::FileRestore { .. }
+            | Entry::JobReceipt { .. }
+            | Entry::DriverState { .. }
+            | Entry::Unknown(_) => Vec::new(),
+        }
+    }
+
+    /// `(call_id, is_error, details)` when this entry is a `yield` tool result.
+    pub(crate) fn yield_result(&self) -> Option<(&str, bool, Option<&Value>)> {
+        match self {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::ToolResult(result)),
+                ..
+            } if result.tool_name == crate::tools::output::YIELD => Some((
+                result.tool_call_id.as_str(),
+                result.is_error,
+                result.details.as_ref(),
+            )),
+            Entry::HostToolCall {
+                call_id,
+                name,
+                is_error,
+                details,
+                ..
+            } if name == crate::tools::output::YIELD => {
+                Some((call_id.as_str(), *is_error, details.as_ref()))
+            }
+            Entry::Message { .. }
+            | Entry::HostToolCall { .. }
+            | Entry::ThinkingLevelChange { .. }
+            | Entry::ServiceTierChange { .. }
+            | Entry::ModelChange { .. }
+            | Entry::AgentChange { .. }
+            | Entry::ModeChange { .. }
+            | Entry::Usage { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::Custom { .. }
+            | Entry::ScriptStore { .. }
+            | Entry::CustomMessage { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::Label { .. }
+            | Entry::SessionInfo { .. }
+            | Entry::Side { .. }
+            | Entry::Leaf { .. }
+            | Entry::RunStart { .. }
+            | Entry::RunEnd { .. }
+            | Entry::RunResumed { .. }
+            | Entry::Submission { .. }
+            | Entry::SubmissionWithdrawn { .. }
+            | Entry::JobStart { .. }
+            | Entry::ChildStart { .. }
+            | Entry::JobEnd { .. }
+            | Entry::NestedToolCall { .. }
+            | Entry::FileRestore { .. }
+            | Entry::JobReceipt { .. }
+            | Entry::DriverState { .. }
+            | Entry::Unknown(_) => None,
         }
     }
 
@@ -796,7 +1042,10 @@ impl Entry {
             | Entry::ChildStart { base, .. }
             | Entry::JobEnd { base, .. }
             | Entry::NestedToolCall { base, .. }
-            | Entry::FileRestore { base, .. } => Some(base),
+            | Entry::FileRestore { base, .. }
+            | Entry::HostToolCall { base, .. }
+            | Entry::JobReceipt { base, .. }
+            | Entry::DriverState { base, .. } => Some(base),
             Entry::Unknown(_) => None,
         }
     }
@@ -830,7 +1079,10 @@ impl Entry {
             | Entry::ChildStart { base, .. }
             | Entry::JobEnd { base, .. }
             | Entry::NestedToolCall { base, .. }
-            | Entry::FileRestore { base, .. } => Some(base),
+            | Entry::FileRestore { base, .. }
+            | Entry::HostToolCall { base, .. }
+            | Entry::JobReceipt { base, .. }
+            | Entry::DriverState { base, .. } => Some(base),
             Entry::Unknown(_) => None,
         }
     }
@@ -933,6 +1185,7 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
     pub parent_session: Option<PathBuf>,
     pub spawn: Option<SpawnLink>,
+    pub backend: SessionBackend,
     pub name: Option<String>,
     pub icon: Option<String>,
     pub source: Option<NameSource>,

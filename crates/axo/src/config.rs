@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use axo_agent::QueueMode;
-use axo_ai::{CacheRetention, Model, Models, ServiceTier, ThinkingLevel};
+use axo_ai::{CacheRetention, Models, ServiceTier, ThinkingLevel};
 use axo_macros::expose;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -13,6 +13,7 @@ use crate::context::agents::ContextFiles;
 use crate::context::keywords::KeywordSettings;
 use crate::context::project_root;
 use crate::error::Error;
+use crate::session::{ActiveModel, DriverRegistry};
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -227,13 +228,13 @@ impl TierOnModelChange {
     pub(crate) fn select_tier(
         self,
         previous: Option<(&str, &str)>,
-        model: &Model,
+        provider: &str,
+        model_id: &str,
         chosen: ServiceTier,
         explicit: Option<ServiceTier>,
     ) -> ServiceTier {
         explicit.unwrap_or_else(|| {
-            if self == Self::Keep || previous == Some((model.provider.as_str(), model.id.as_str()))
-            {
+            if self == Self::Keep || previous == Some((provider, model_id)) {
                 chosen
             } else {
                 ServiceTier::Standard
@@ -293,20 +294,22 @@ pub enum SubagentTier {
     Inherit,
 }
 
-/// What a model selector picks: a model, a thinking level, or both (never neither).
+/// What a unified target selector picks across `Models` and [`DriverRegistry`]:
+/// a registry or driver model, a thinking level, a service tier, or a combination.
 #[derive(Debug, Clone)]
-pub struct ModelChoice {
-    /// The selected model, if the selector names one.
-    pub model: Option<Model>,
+pub struct TargetChoice {
+    /// The selected registry or external driver model, if the selector names one.
+    pub target: Option<ActiveModel>,
     /// The selected thinking level, if the selector names one.
     pub thinking: Option<ThinkingLevel>,
     /// The service tier, if the selector names one; `Standard` when it says `:standard`.
     pub tier: Option<ServiceTier>,
 }
 
-/// What a list of selectors picks: the first one naming a model wins; the first thinking suffix seen up to it is kept.
-pub(crate) struct Cascade<'a> {
-    pub model: Option<Model>,
+/// What a list of target selectors picks: the first one naming a model wins; the first
+/// thinking/tier suffix seen up to it is kept.
+pub(crate) struct TargetCascade<'a> {
+    pub target: Option<ActiveModel>,
     pub thinking: Option<ThinkingLevel>,
     pub tier: Option<ServiceTier>,
     pub selector: Option<&'a str>,
@@ -314,23 +317,24 @@ pub(crate) struct Cascade<'a> {
 
 #[expose]
 impl Settings {
-    pub(crate) fn first_model<'a>(
+    pub(crate) fn first_target<'a>(
         &self,
         models: &Models,
+        drivers: &DriverRegistry,
         selectors: impl IntoIterator<Item = Option<&'a str>>,
-    ) -> Result<Cascade<'a>, Error> {
-        let mut cascade = Cascade {
-            model: None,
+    ) -> Result<TargetCascade<'a>, Error> {
+        let mut cascade = TargetCascade {
+            target: None,
             thinking: None,
             tier: None,
             selector: None,
         };
         for selector in selectors.into_iter().flatten() {
-            let choice = self.resolve_model(models, selector)?;
+            let choice = self.resolve_target(models, drivers, selector)?;
             cascade.thinking = cascade.thinking.or(choice.thinking);
             cascade.tier = cascade.tier.or(choice.tier);
-            if choice.model.is_some() {
-                cascade.model = choice.model;
+            if choice.target.is_some() {
+                cascade.target = choice.target;
                 cascade.selector = Some(selector);
                 break;
             }
@@ -338,13 +342,42 @@ impl Settings {
         Ok(cascade)
     }
 
-    /// Resolves a model selector, expanding a user-defined `@role` if present.
+    /// Resolves a selector across both `axo-ai`'s `Models` registry and `DriverRegistry`,
+    /// expanding a user-defined `@role` if present.
     #[ext(
-        skip = "takes the live registry; the model command via session.runCommand and both models.complete and models.stream resolve selectors"
+        skip = "takes live registries; the model command via session.runCommand and models.complete/stream resolve selectors"
     )]
-    pub fn resolve_model(&self, models: &Models, selector: &str) -> Result<ModelChoice, Error> {
+    pub fn resolve_target(
+        &self,
+        models: &Models,
+        drivers: &DriverRegistry,
+        selector: &str,
+    ) -> Result<TargetChoice, Error> {
+        self.resolve_target_with(models, drivers, None, selector)
+    }
+
+    /// Resolves a selector like [`Self::resolve_target`], falling back to live models
+    /// advertised by `driver_id` when the registry does not contain the model.
+    pub(crate) fn resolve_target_for_driver(
+        &self,
+        models: &Models,
+        drivers: &DriverRegistry,
+        driver_id: &str,
+        live_models: &[crate::session::DriverModel],
+        selector: &str,
+    ) -> Result<TargetChoice, Error> {
+        self.resolve_target_with(models, drivers, Some((driver_id, live_models)), selector)
+    }
+
+    fn resolve_target_with(
+        &self,
+        models: &Models,
+        drivers: &DriverRegistry,
+        live_driver: Option<(&str, &[crate::session::DriverModel])>,
+        selector: &str,
+    ) -> Result<TargetChoice, Error> {
         let Some(rest) = selector.strip_prefix('@') else {
-            return plain(models, selector);
+            return plain_target(models, drivers, live_driver, selector);
         };
         let mut parts = rest.split(':');
         let name = parts.next().expect("split always yields a first part");
@@ -359,28 +392,29 @@ impl Settings {
                 message: format!("model role \"{name}\" names another role"),
             });
         }
-        let mut choice = plain(models, value).map_err(|error| match error {
-            Error::ModelBlocked { model, by, .. } => Error::ModelBlocked {
-                model,
-                role: Some(name.to_owned()),
-                by,
-            },
-            error => error,
-        })?;
+        let mut choice =
+            plain_target(models, drivers, live_driver, value).map_err(|error| match error {
+                Error::ModelBlocked { model, by, .. } => Error::ModelBlocked {
+                    model,
+                    role: Some(name.to_owned()),
+                    by,
+                },
+                error => error,
+            })?;
         choice.thinking = suffixes.thinking.or(choice.thinking);
         choice.tier = suffixes.tier.or(choice.tier);
         Ok(choice)
     }
 
-    /// Resolves a session's recorded model like `resolve_model`, but keeps a model a policy
-    /// layer now blocks, so the session still opens and its next request fails with
-    /// `Error::ModelBlocked`.
-    pub(crate) fn recorded_model(
+    /// Resolves a session's recorded target like [`Self::resolve_target`], keeping a
+    /// registry model a policy layer now blocks so the session still opens.
+    pub(crate) fn recorded_target(
         &self,
         models: &Models,
+        drivers: &DriverRegistry,
         selector: &str,
-    ) -> Result<ModelChoice, Error> {
-        match self.resolve_model(models, selector) {
+    ) -> Result<TargetChoice, Error> {
+        match self.resolve_target(models, drivers, selector) {
             Err(Error::ModelBlocked { model, role, by }) => {
                 let found = models.blocked().into_iter().find(|blocked| {
                     model.split_once('/').is_some_and(|(provider, id)| {
@@ -388,8 +422,8 @@ impl Settings {
                     })
                 });
                 match found {
-                    Some(blocked) => Ok(ModelChoice {
-                        model: Some(blocked.model.as_ref().clone()),
+                    Some(blocked) => Ok(TargetChoice {
+                        target: Some(ActiveModel::Registry(blocked.model.as_ref().clone())),
                         thinking: None,
                         tier: None,
                     }),
@@ -439,18 +473,23 @@ impl Suffixes {
     }
 }
 
-fn plain(models: &Models, selector: &str) -> Result<ModelChoice, Error> {
+fn plain_target(
+    models: &Models,
+    drivers: &DriverRegistry,
+    live_driver: Option<(&str, &[crate::session::DriverModel])>,
+    selector: &str,
+) -> Result<TargetChoice, Error> {
     if let Some(rest) = selector.strip_prefix(':') {
         let suffixes = Suffixes::parse(selector, rest.split(':'))?;
-        return Ok(ModelChoice {
-            model: None,
+        return Ok(TargetChoice {
+            target: None,
             thinking: suffixes.thinking,
             tier: suffixes.tier,
         });
     }
     if let Some((model, suffixes)) = candidates(selector, |candidate| models.find(candidate)) {
-        return Ok(ModelChoice {
-            model: Some(model),
+        return Ok(TargetChoice {
+            target: Some(ActiveModel::Registry(model)),
             thinking: suffixes.thinking,
             tier: suffixes.tier,
         });
@@ -465,6 +504,21 @@ fn plain(models: &Models, selector: &str) -> Result<ModelChoice, Error> {
             model,
             role: None,
             by,
+        });
+    }
+    if let Some((model, suffixes)) = candidates(selector, |candidate| {
+        let (driver, id) = candidate.split_once('/')?;
+        drivers.find_model(driver, id).or_else(|| {
+            let (live_id, live_models) = live_driver?;
+            (driver == live_id)
+                .then(|| live_models.iter().find(|m| m.id == id).cloned())
+                .flatten()
+        })
+    }) {
+        return Ok(TargetChoice {
+            target: Some(ActiveModel::Driver(model)),
+            thinking: suffixes.thinking,
+            tier: suffixes.tier,
         });
     }
     Err(Error::ModelNotFound(selector.to_owned()))

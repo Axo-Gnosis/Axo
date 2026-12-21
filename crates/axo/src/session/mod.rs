@@ -5,6 +5,7 @@ pub(crate) mod children;
 mod codemode;
 pub(crate) mod coordination;
 pub(crate) mod delivery;
+pub(crate) mod driver;
 pub(crate) mod events;
 pub(crate) mod fork;
 pub(crate) mod journal;
@@ -34,11 +35,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use axo_agent::{Agent, AgentMessage, CancelReason, QueuedMessage, ToolHooks};
-use axo_ai::{Message, Model, Models, ThinkingLevel, Usage};
+use axo_agent::{
+    Agent, AgentMessage, CancelReason, ExecutionMode, InputQueue, QueuedMessage, ToolHooks,
+    ToolRuntime,
+};
+use axo_ai::{JsonMap, Message, Model, Models, ThinkingLevel, Usage};
 use axo_macros::expose;
+use indexmap::IndexMap;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
 
 pub use self::changes::{
     AttributedChange, ChangeAnchor, ChangeOutcome, ChangeScope, CollectedChanges,
@@ -48,6 +54,11 @@ use self::children::{ChildState, SessionTable};
 use self::delivery::ActivityState;
 pub use self::delivery::{
     Activity, HostDelivery, HostMessage, PromptRequest, PromptResult, QueuedInput,
+};
+pub use self::driver::{
+    ActiveModel, DriverInfo, DriverInitContext, DriverModel, DriverRegistry, DriverRun,
+    DriverSideAnswer, DriverSideRequest, DriverToolOutcome, MidTurnAck, PendingMidTurn, RunCancel,
+    SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
 };
 pub use self::events::{
     Attach, ContextUsage, LiveSnapshot, PendingNestedCall, ResultResolution, SessionEvent,
@@ -61,13 +72,17 @@ pub(crate) use self::modes::MODE_NOTICE;
 pub use self::modes::{AcceptResultOptions, PendingResult};
 use self::policy::ScopeCell;
 pub use self::policy::{ToolPolicy, ToolScope};
-pub use self::prompt::{ContextFilesInspection, PromptInspection};
+pub use self::prompt::{
+    ContextFilesInspection, DeliveryMode, GuidanceOptions, ModeGuidance, PromptInspection,
+    SessionGuidance, ToolInvocationStyle,
+};
 use self::prompt::{SessionPrompt, ShapeBase};
 pub(crate) use self::registrations::Layers;
 pub use self::restore::{
     ExpectedDisk, RestoreConflict, RestoreError, RestoreFile, RestoreRequest, RestoreResult,
     RestoreTarget,
 };
+pub use self::run::ToolCallOutcome;
 use self::run::{LiveRun, RunRequest, run_to_settle};
 use self::selection::Selection;
 use self::setup::SetupState;
@@ -104,7 +119,11 @@ use crate::tools::{self, Answer, Exposure, PendingQuestions, SessionTools};
 pub struct SessionOptions {
     /// Ignored by `Axo::open_session`, which uses the cwd in the session header.
     pub cwd: PathBuf,
-    /// A model selector (`provider/model`, `@role`, or thinking and tier suffixes alone);
+    /// Execution backend for a new session, or explicit `Native` takeover on `open_session`.
+    /// When `None` on `create_session`, inferred from the resolved target model (`Registry`
+    /// => `Native`, `Driver` => `Driver { driver }`).
+    pub backend: Option<SessionBackend>,
+    /// A model selector (`provider/model`, `driver/model`, `@role`, or thinking and tier suffixes alone);
     /// falls back to the session's last model, then the root agent's `model`, then `defaultModel`.
     pub model: Option<String>,
     /// Overrides the host's model registry for this session, its forks,
@@ -126,11 +145,12 @@ pub struct SessionOptions {
     pub project_access: Option<ProjectAccess>,
     /// Overrides the environment provider built from settings.
     pub exec_env: Option<Arc<dyn ExecEnv>>,
-    /// Host registrations. Definitions rank files → layer → host; other lists apply host → layer.
+    /// Host registrations. Definitions rank files → layers (in insertion order) → host;
+    /// other lists apply host → layers.
     pub host: Registrations,
-    /// A second registration set, replaced live by `Session::set_layer` for a composer such
-    /// as an extension manager.
-    pub layer: Registrations,
+    /// Keyed registration layers, each updated independently via `Session::set_layer(key, ...)`
+    /// and `Session::remove_layer(key)` (e.g. `"extensions"`, `"mcp"`).
+    pub layers: IndexMap<String, Registrations>,
     /// What `Axo::open_session` does with a run left unfinished.
     pub recovery: RecoveryPolicy,
 }
@@ -140,6 +160,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             cwd: std::env::current_dir().unwrap_or_default(),
+            backend: None,
             model: None,
             models: None,
             agent: None,
@@ -149,7 +170,7 @@ impl Default for SessionOptions {
             project_access: None,
             exec_env: None,
             host: Registrations::default(),
-            layer: Registrations::default(),
+            layers: IndexMap::new(),
             recovery: RecoveryPolicy::default(),
         }
     }
@@ -181,10 +202,37 @@ pub struct SessionToolInfo {
     pub allowed_in_mode: bool,
     /// Who registered it (`HostTool::origin`); `None` for built-ins and unlabeled host tools.
     pub origin: Option<String>,
+    /// Guidance lines contributed by this tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_guidelines: Vec<String>,
+    /// JSON Schema for top-level `structured_content`; `None` when the tool only emits
+    /// structured output on nested calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    /// JSON Schema for nested (script) `structured_content` return values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_output_schema: Option<Value>,
+    /// Concurrency constraint (`Parallel` vs `Sequential`).
+    pub execution_mode: ExecutionMode,
+}
+
+/// Active execution backend owned by [`Session`].
+#[derive(Clone)]
+pub(crate) enum Engine {
+    Native(Arc<Agent>),
+    Driven,
+    External(Arc<dyn SessionDriver>),
+}
+
+/// Weak reference to [`Engine`] held by [`SessionHooks`] to avoid reference cycles.
+pub(crate) enum EngineWeak {
+    Native(Weak<Agent>),
+    Driven,
+    External(Weak<dyn SessionDriver>),
 }
 
 pub struct Session {
-    agent: Arc<Agent>,
+    engine: Engine,
     hooks: Arc<SessionHooks>,
     inherited: Arc<Inherited>,
     diagnostics: Vec<Diagnostic>,
@@ -194,6 +242,18 @@ pub struct Session {
 pub(crate) struct SessionHooks {
     events: broadcast::Sender<Arc<SessionEvent>>,
     inherited: Arc<Inherited>,
+    pub(super) backend: SessionBackend,
+    pub(super) capabilities: OnceLock<SessionCapabilities>,
+    pub(super) engine: OnceLock<EngineWeak>,
+    pub(super) queue: Arc<InputQueue>,
+    pub(super) runtime: Arc<ToolRuntime>,
+    /// True only while an actual turn run (Native or External) is executing, NOT during
+    /// host maintenance claims (`accept_result`, `restore_files`, standalone compaction).
+    pub(super) run_active: AtomicBool,
+    /// Currently executing external driver run handle + cancellation handle, if any.
+    pub(super) active_driver_run: Mutex<Option<(Arc<DriverRun>, RunCancel)>>,
+    /// Latest context usage reported by an external driver (or seeded from journal).
+    pub(super) driver_context: Mutex<Option<ContextUsage>>,
     child: Option<ChildState>,
     /// The header id and lazily created session file.
     session_id: String,
@@ -247,8 +307,6 @@ pub(crate) struct SessionHooks {
     /// Set by a Stop while the session is claimed; the next run start honors it, so a Stop
     /// before the run begins is not lost.
     stop_requested: AtomicBool,
-    /// Set once in `Session::start`; weak, since the agent holds these hooks.
-    agent: OnceLock<Weak<Agent>>,
     /// These hooks, for tasks that deliver job results.
     this: Weak<SessionHooks>,
     /// Σ `Entry::usage` over this session's journal; seeded at start, grown by `after_append`.
@@ -324,7 +382,7 @@ fn entry_has_file_change(entry: &Entry) -> bool {
             details,
             ..
         } => custom_type != crate::jobs::JOB_RESULT && details_has_file_change(details.as_ref()),
-        Entry::NestedToolCall { name, details, .. } => {
+        Entry::NestedToolCall { name, details, .. } | Entry::HostToolCall { name, details, .. } => {
             name != "wait" && details_has_file_change(details.as_ref())
         }
         Entry::JobEnd { files, .. } => files.iter().any(|record| record.change.is_some()),
@@ -334,6 +392,74 @@ fn entry_has_file_change(entry: &Entry) -> bool {
 }
 
 impl SessionHooks {
+    pub(super) fn native_agent(&self) -> Option<Arc<Agent>> {
+        match self.engine.get()? {
+            EngineWeak::Native(agent) => agent.upgrade(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn external_driver(&self) -> Option<Arc<dyn SessionDriver>> {
+        match self.engine.get()? {
+            EngineWeak::External(driver) => driver.upgrade(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn engine_strong(&self) -> Option<Engine> {
+        match self.engine.get()? {
+            EngineWeak::Native(agent) => agent.upgrade().map(Engine::Native),
+            EngineWeak::Driven => Some(Engine::Driven),
+            EngineWeak::External(driver) => driver.upgrade().map(Engine::External),
+        }
+    }
+
+    pub(super) fn capabilities(&self) -> SessionCapabilities {
+        self.capabilities
+            .get()
+            .copied()
+            .unwrap_or_else(|| match self.backend {
+                SessionBackend::Native => SessionCapabilities::native(),
+                SessionBackend::Driven => SessionCapabilities::driven(),
+                SessionBackend::Driver { .. } => SessionCapabilities::default(),
+            })
+    }
+
+    pub(super) fn is_run_active(&self) -> bool {
+        self.run_active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn active_driver_run(&self) -> Option<Arc<DriverRun>> {
+        self.active_driver_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(run, _)| run.clone())
+    }
+
+    pub(super) fn cancel_driver_run(&self, reason: CancelReason) {
+        if let Some((_, cancel)) = self
+            .active_driver_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.cancel(reason);
+        }
+    }
+
+    pub(super) fn notify_driver_steer(&self) {
+        if let Some(driver) = self.external_driver() {
+            driver.notify_steer();
+        }
+    }
+
+    pub(super) fn notify_driver_setup_changed(&self) {
+        if let Some(driver) = self.external_driver() {
+            driver.notify_setup_changed();
+        }
+    }
+
     /// The parent's registry when this session is a child whose parent is live.
     fn parent_registry(&self) -> Option<Arc<JobRegistry>> {
         let child = self.child.as_ref()?;
@@ -388,8 +514,12 @@ impl SessionHooks {
     fn after_append(&self, appended: &[SeqEntry]) {
         if appended.iter().any(|seq| seq.entry.rewrites_context()) {
             let view = self.journal.view();
-            self.tools.ledger.restore(&view.projection.messages);
-            self.tools.context.restore(&view.projection.messages);
+            self.tools
+                .ledger
+                .restore_from_projection(&view.entries, &view.projection);
+            self.tools
+                .context
+                .restore_from_projection(&view.entries, &view.projection);
         }
         if appended.iter().any(|seq| {
             seq.entry.rewrites_context()
@@ -420,39 +550,83 @@ impl SessionHooks {
         if appended.iter().any(|seq| entry_has_file_change(&seq.entry)) {
             JobHost::tree_files_changed(self, &self.session_id);
         }
-        if appended.iter().any(|seq| match &*seq.entry {
-            Entry::ModeChange { .. } | Entry::Leaf { .. } | Entry::BranchSummary { .. } => true,
-            Entry::Message {
-                message: AgentMessage::Llm(Message::ToolResult(result)),
-                ..
-            } => result.tool_name == crate::tools::output::YIELD,
-            _ => false,
+        if appended.iter().any(|seq| {
+            matches!(
+                &*seq.entry,
+                Entry::ModeChange { .. } | Entry::Leaf { .. } | Entry::BranchSummary { .. }
+            ) || seq.entry.yield_result().is_some()
         }) {
             self.sync_pending_result();
         }
     }
 
     fn context_usage(&self) -> Option<ContextUsage> {
-        self.context_usage_for(&self.effective_model(), &self.journal.view().projection)
+        let model = self.effective_model();
+        self.context_usage_for(model.as_ref(), &self.journal.view().projection)
     }
 
-    fn context_usage_for(&self, model: &Model, projection: &Projection) -> Option<ContextUsage> {
-        let limits = Limits::resolve(model, &self.maintenance.settings).ok()?;
-        Some(ContextUsage {
-            tokens: compaction::estimate(projection),
-            window: limits.window,
-            trigger: limits.trigger,
-            reserve: limits.reserve,
-        })
+    fn context_usage_for(
+        &self,
+        model: Option<&ActiveModel>,
+        projection: &Projection,
+    ) -> Option<ContextUsage> {
+        match &self.backend {
+            SessionBackend::Native => {
+                let model = model?.as_registry()?;
+                let limits = Limits::resolve(model, &self.maintenance.settings).ok()?;
+                Some(ContextUsage {
+                    tokens: compaction::estimate(projection),
+                    window: limits.window,
+                    trigger: Some(limits.trigger),
+                    reserve: Some(limits.reserve),
+                })
+            }
+            SessionBackend::Driver { .. } => *self
+                .driver_context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            SessionBackend::Driven => None,
+        }
     }
 
     fn emit_context(&self) {
         let model = self.effective_model();
         self.journal.read(|view| {
-            if let Some(usage) = self.context_usage_for(&model, &view.projection) {
+            if let Some(usage) = self.context_usage_for(model.as_ref(), &view.projection) {
                 let _ = self.events.send(Arc::new(SessionEvent::Context(usage)));
             }
         });
+    }
+
+    pub(super) fn latest_info<T>(
+        &self,
+        field: impl Fn(&Option<String>, &Option<String>, &Option<NameSource>) -> Option<T>,
+    ) -> Option<T> {
+        self.journal.read(|view| {
+            view.entries.iter().rev().find_map(|seq| match &*seq.entry {
+                Entry::SessionInfo {
+                    name, icon, source, ..
+                } => Some(field(name, icon, source)),
+                _ => None,
+            })
+        })?
+    }
+
+    pub(super) async fn append_session_info(
+        &self,
+        name: Option<String>,
+        icon: Option<String>,
+        source: NameSource,
+    ) -> Result<SeqEntry, Error> {
+        let mut appended = self
+            .append(vec![Entry::SessionInfo {
+                base: journal::base(),
+                name,
+                icon,
+                source: Some(source),
+            }])
+            .await?;
+        Ok(appended.remove(0))
     }
 
     fn set_auto_paused(&self, paused: bool) {
@@ -553,6 +727,24 @@ impl Session {
         &self.hooks.session_id
     }
 
+    /// Which execution backend owns this session (`Native`, `Driven`, or `Driver`).
+    #[ext]
+    pub fn backend(&self) -> SessionBackend {
+        self.hooks.backend.clone()
+    }
+
+    /// Operations supported by this session's backend.
+    #[ext]
+    pub fn capabilities(&self) -> SessionCapabilities {
+        self.hooks.capabilities()
+    }
+
+    /// The currently active external [`DriverRun`], if an external driver turn is in progress.
+    #[ext(skip = "driver runtime handle")]
+    pub fn active_driver_run(&self) -> Option<Arc<DriverRun>> {
+        self.hooks.active_driver_run()
+    }
+
     /// The spawn link of a child session; `None` for root sessions and forks.
     #[ext]
     pub fn spawn_link(&self) -> Option<&store::SpawnLink> {
@@ -584,49 +776,27 @@ impl Session {
         source: NameSource,
     ) -> Result<SeqEntry, Error> {
         let name = normalize_focus(name.map(|name| name.replace(['\r', '\n'], " ")));
-        let mut appended = self
-            .hooks
-            .append(vec![Entry::SessionInfo {
-                base: journal::base(),
-                name,
-                icon: normalize_focus(icon),
-                source: Some(source),
-            }])
-            .await?;
-        Ok(appended.remove(0))
+        self.hooks
+            .append_session_info(name, normalize_focus(icon), source)
+            .await
     }
 
     /// The latest session name in file order, independent of the selected branch.
     #[ext]
     pub fn name(&self) -> Option<String> {
-        self.latest_info(|name, _, _| name.clone())
+        self.hooks.latest_info(|name, _, _| name.clone())
     }
 
     /// The latest session icon in file order, independent of the selected branch.
     #[ext]
     pub fn icon(&self) -> Option<String> {
-        self.latest_info(|_, icon, _| icon.clone())
+        self.hooks.latest_info(|_, icon, _| icon.clone())
     }
 
     /// Who set the latest name and icon; `None` when unset or unrecorded.
     #[ext]
     pub fn name_source(&self) -> Option<NameSource> {
-        self.latest_info(|_, _, source| *source)
-    }
-
-    /// Reads one field of the latest `session_info` entry in file order.
-    fn latest_info<T>(
-        &self,
-        field: impl Fn(&Option<String>, &Option<String>, &Option<NameSource>) -> Option<T>,
-    ) -> Option<T> {
-        self.hooks.journal.read(|view| {
-            view.entries.iter().rev().find_map(|seq| match &*seq.entry {
-                Entry::SessionInfo {
-                    name, icon, source, ..
-                } => Some(field(name, icon, source)),
-                _ => None,
-            })
-        })?
+        self.hooks.latest_info(|_, _, source| *source)
     }
 
     /// Appends branch-scoped host state without adding a context message.
@@ -760,6 +930,41 @@ impl Session {
         self.hooks.tool_infos()
     }
 
+    /// Tools this session exposes with descriptions/guidelines tailored to `delivery`.
+    #[ext]
+    pub fn tools_for(&self, delivery: DeliveryMode) -> Vec<SessionToolInfo> {
+        self.hooks.tool_infos_for(delivery)
+    }
+
+    /// Executes one top-level tool call directly through this session's tool policy,
+    /// file ledger, job registry, and journal (`Entry::HostToolCall`).
+    #[ext(skip = "takes CancellationToken; see the wire method")]
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: JsonMap,
+        cancel: CancellationToken,
+    ) -> Result<ToolCallOutcome, Error> {
+        self.hooks
+            .call_tool_with_id(None, name, arguments, cancel)
+            .await
+    }
+
+    /// Routes a tool call through the active [`DriverRun`] when an external driver turn is
+    /// running, otherwise executes it as a standalone `HostToolCall`.
+    #[ext(skip = "host tool execution with explicit call id")]
+    pub async fn execute_tool(
+        &self,
+        call_id: Option<String>,
+        name: String,
+        arguments: JsonMap,
+        cancel: CancellationToken,
+    ) -> Result<DriverToolOutcome, Error> {
+        self.hooks
+            .execute_tool(call_id, name, arguments, cancel)
+            .await
+    }
+
     /// This session's URL schemes: recognize with `exact`, resolve files with `resolve`,
     /// or read UTF-8 text from either file or virtual targets with `read`.
     #[ext(
@@ -770,11 +975,16 @@ impl Session {
     }
 
     /// The commands a host may offer: built-ins, modes, registered commands, then skills whose
-    /// names none of those take.
+    /// names none of those take, filtered by this session's capabilities.
     #[ext]
     pub fn commands(&self) -> Vec<CommandInfo> {
         let defs = self.hooks.definitions.get();
-        commands::catalog(&defs.skills, &defs.modes, &self.hooks.commands())
+        commands::catalog_for(
+            &defs.skills,
+            &defs.modes,
+            &self.hooks.commands(),
+            self.capabilities(),
+        )
     }
 
     /// The mode definitions in force now; empty for children.
@@ -868,11 +1078,7 @@ impl Session {
             }
             Command::Compact { focus } => self.compact(focus).await,
             Command::Shake { mode } => self.shake(mode).await,
-            Command::Model { model } => {
-                let choice = self.hooks.resolve_model(&model)?;
-                let hooks = self.hooks.clone();
-                detached(async move { hooks.select_choice(choice, None).await }).await
-            }
+            Command::Model { model } => self.select_model(&model).await,
             Command::Thinking { level } => self.set_thinking(level).await.map(drop),
             Command::Tier { tier } => self.set_service_tier(tier).await.map(drop),
             Command::Navigate {
@@ -899,17 +1105,28 @@ impl Session {
             false
         });
         self.hooks.cancel_maintenance(false);
-        self.agent.cancel(CancelReason::User);
+        match &self.engine {
+            Engine::Native(agent) => agent.cancel(CancelReason::User),
+            Engine::External(_) => self.hooks.cancel_driver_run(CancelReason::User),
+            Engine::Driven => {}
+        }
     }
 
     /// Stops the session as a host does before exiting: the active run, and any run started
     /// later, is cancelled with `CancelReason::Shutdown`, so nothing is recorded as aborted
     /// and the run resumes when the session is next opened. Then every command job is
-    /// killed. Returns once the run settled and every job task finished.
+    /// killed and any external driver is shut down. Returns once the run settled and every
+    /// job task finished.
     #[ext(skip = "lifecycle belongs to the host")]
     pub async fn shutdown(&self) {
+        self.hooks.shutdown.store(true, Ordering::Release);
+        self.hooks.runtime.stop();
         // Record CancelReason::Shutdown before cancelling the shared maintenance token.
-        self.agent.shutdown();
+        match &self.engine {
+            Engine::Native(agent) => agent.shutdown(),
+            Engine::External(_) => self.hooks.cancel_driver_run(CancelReason::Shutdown),
+            Engine::Driven => {}
+        }
         self.hooks.cancel_maintenance(true);
         self.hooks.cancel_sides();
         let _ = self
@@ -940,6 +1157,9 @@ impl Session {
         futures::future::join_all(children.iter().map(|child| Box::pin(child.shutdown()))).await;
         self.inherited.sessions.remove(&ids);
         self.hooks.tools.runner.jobs.shutdown().await;
+        if let Engine::External(driver) = &self.engine {
+            driver.shutdown().await;
+        }
     }
 
     /// Switches the root persona, applying its model selector when present: from the next
@@ -970,28 +1190,58 @@ impl Session {
         let hooks = self.hooks.clone();
         detached(async move {
             let _order = hooks.selection_order.lock().await;
-            let choice = spec
-                .as_ref()
-                .and_then(|spec| spec.model.as_deref())
-                .map(|selector| hooks.resolve_model(selector))
-                .transpose()?;
+            let choice = if hooks.backend.is_driven() {
+                None
+            } else {
+                spec.as_ref()
+                    .and_then(|spec| spec.model.as_deref())
+                    .map(|selector| hooks.resolve_target(selector))
+                    .transpose()?
+            };
+            if let Some(choice) = &choice
+                && let Some(target) = &choice.target
+            {
+                hooks.check_model_backend(target)?;
+            }
             let name = spec.as_ref().map(|spec| spec.name.clone());
             let mut entries = vec![Entry::AgentChange {
                 base: journal::base(),
                 agent: name.clone(),
                 cause: None,
             }];
-            let target = choice.map(|choice| {
-                let current = hooks.selection();
-                let model = choice.model.unwrap_or_else(|| current.model.clone());
-                let target = hooks.target_selection(&current, model, choice.thinking, choice.tier);
-                let cause = store::ChangeCause::Agent {
-                    name: name.clone().unwrap_or_default(),
-                };
-                let asked = (choice.thinking.is_some(), choice.tier.is_some());
-                entries.extend(target.entries_from(&current, true, Some(&cause), asked));
-                target
-            });
+            let target = match choice {
+                Some(choice) => {
+                    let current = hooks.selection();
+                    let explicit_model = choice.target.is_some();
+                    let model = choice.target.or_else(|| current.model.clone());
+                    let asked = (choice.thinking.is_some(), choice.tier.is_some());
+                    match model {
+                        Some(model) => {
+                            let desired = hooks.target_selection(
+                                &current,
+                                model,
+                                choice.thinking,
+                                choice.tier,
+                            );
+                            let applied = hooks
+                                .apply_driver_selection(&current, desired, explicit_model, asked.0)
+                                .await?;
+                            let cause = store::ChangeCause::Agent {
+                                name: name.clone().unwrap_or_default(),
+                            };
+                            entries.extend(applied.entries_from(
+                                &current,
+                                explicit_model,
+                                Some(&cause),
+                                asked,
+                            ));
+                            Some(applied)
+                        }
+                        None => None,
+                    }
+                }
+                None => None,
+            };
             hooks.append(entries).await?;
             let changed = hooks.select(|setup| {
                 setup.agent = spec;
@@ -1023,7 +1273,13 @@ impl Session {
 /// lock, and every command job's container is killed.
 impl Drop for Session {
     fn drop(&mut self) {
-        self.agent.shutdown();
+        self.hooks.shutdown.store(true, Ordering::Release);
+        self.hooks.runtime.stop();
+        match &self.engine {
+            Engine::Native(agent) => agent.shutdown(),
+            Engine::External(_) => self.hooks.cancel_driver_run(CancelReason::Shutdown),
+            Engine::Driven => {}
+        }
         self.hooks.cancel_maintenance(true);
         self.hooks.cancel_sides();
         self.hooks.tools.runner.jobs.kill_all();

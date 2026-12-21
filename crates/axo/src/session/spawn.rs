@@ -9,8 +9,7 @@ use async_trait::async_trait;
 use axo_agent::{
     QueuedMessage, Replay, Tool, ToolContext, ToolError, ToolInvocationId, ToolOutput,
 };
-use axo_ai::thinking::clamp_level;
-use axo_ai::{Model, ServiceTier, ThinkingLevel, ToolCall, UserBlock};
+use axo_ai::{ServiceTier, ThinkingLevel, ToolCall, UserBlock};
 use axo_macros::expose;
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -19,11 +18,9 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::children::ChildSeed;
+use super::driver::{ActiveModel, SessionBackend};
 use super::modes::ENTER_MODE;
-use super::{
-    Inherited, Layers, Registrations, RunRequest, Session, SessionHooks, SessionSetup,
-    run_to_settle,
-};
+use super::{Engine, Inherited, Layers, Registrations, Session, SessionHooks, SessionSetup};
 use crate::config::{SubagentSettings, SubagentTier};
 use crate::context::agents::{AgentDef, AgentSpec, member_name_problem};
 use crate::context::definitions::FileDefinitions;
@@ -182,7 +179,7 @@ pub struct SpawnContext<'a> {
     pub bash: BashAccess,
     /// The parent's effective write scope, under `mode`; the child's ceiling, never loosened below.
     pub writes: Option<&'a WriteScope>,
-    pub model: &'a Model,
+    pub model: &'a ActiveModel,
     pub thinking: ThinkingLevel,
     /// The child's chosen service tier; it applies only on models that support it.
     pub service_tier: ServiceTier,
@@ -240,6 +237,7 @@ pub(super) fn child_seed(hooks: &SessionHooks, path: PathBuf, link: SpawnLink) -
         agent: Some(link.spec.clone()),
         streamer: parent.streamer.clone(),
         models: parent.models.clone(),
+        drivers: parent.drivers.clone(),
         exec: parent.exec.clone(),
         supervisor: parent.supervisor.clone(),
         script_pool: parent.script_pool.clone(),
@@ -285,7 +283,7 @@ pub(super) struct ToolAdmission {
 struct Resolved {
     spec: AgentSpec,
     agent: Option<String>,
-    model: Model,
+    model: ActiveModel,
     thinking: ThinkingLevel,
     tier: ServiceTier,
     selector: Option<String>,
@@ -408,8 +406,9 @@ impl SessionHooks {
         let (bash, writes) = self.restrictions_with(persona.as_ref(), mode.as_deref());
         normalize(&mut spec, &settings.subagents);
         let select = |spec: &AgentSpec| -> Result<_, Error> {
-            let cascade = settings.first_model(
+            let cascade = settings.first_target(
                 &self.inherited.models,
+                &self.inherited.drivers,
                 [
                     requested_model,
                     agent
@@ -422,18 +421,33 @@ impl SessionHooks {
             )?;
             let parent = self.selection();
             let selector = cascade
-                .model
+                .target
                 .as_ref()
                 .and(cascade.selector)
                 .map(str::to_owned);
-            let model = cascade.model.unwrap_or(parent.model);
-            let thinking = clamp_level(&model, cascade.thinking.unwrap_or(parent.thinking));
-            let tier = cascade
-                .tier
-                .unwrap_or(match settings.subagents.service_tier {
-                    SubagentTier::Inherit => parent.tier,
-                    SubagentTier::Standard => ServiceTier::Standard,
-                });
+            let mut extra_thinking = cascade.thinking;
+            let mut extra_tier = cascade.tier;
+            let model = match cascade.target.or(parent.model) {
+                Some(model) => model,
+                None => {
+                    let choice = crate::axo::default_target(
+                        &self.inherited.config,
+                        &self.inherited.models,
+                        &self.inherited.drivers,
+                    )?
+                    .ok_or(Error::NoModel)?;
+                    extra_thinking = extra_thinking.or(choice.thinking);
+                    extra_tier = extra_tier.or(choice.tier);
+                    choice.target.ok_or(Error::NoModel)?
+                }
+            };
+            let parent_thinking = parent.thinking.unwrap_or(settings.default_thinking_level);
+            let parent_tier = parent.tier.unwrap_or(ServiceTier::Standard);
+            let thinking = model.clamp_thinking(extra_thinking.unwrap_or(parent_thinking));
+            let tier = extra_tier.unwrap_or(match settings.subagents.service_tier {
+                SubagentTier::Inherit => parent_tier,
+                SubagentTier::Standard => ServiceTier::Standard,
+            });
             Ok((model, thinking, tier, selector))
         };
         let (mut model, mut thinking, mut tier, mut selector) = select(&spec)?;
@@ -517,11 +531,23 @@ impl SessionHooks {
                 writes,
                 team,
             };
+            let backend = model.backend();
+            let driver_factory = match &backend {
+                SessionBackend::Driver { driver } => Some(
+                    self.inherited
+                        .drivers
+                        .get(driver)
+                        .ok_or_else(|| Error::DriverNotFound(driver.clone()))?,
+                ),
+                SessionBackend::Native | SessionBackend::Driven => None,
+            };
+            header.backend = backend.clone();
             header.spawn = Some(link.clone());
             let child_id = header.id.clone();
             let writer = self.inherited.store.create(header).await?;
             let seed = Arc::new(child_seed(self, writer.path().to_path_buf(), link));
-            let expanded_model = format!("{}/{}", model.provider, model.id);
+            let expanded_model = model.selector();
+            let child_tier = backend.is_native().then_some(tier);
             let child = Arc::new(
                 Session::start(SessionSetup {
                     inherited: seed.inherited.clone(),
@@ -530,9 +556,12 @@ impl SessionHooks {
                         ..Default::default()
                     },
                     merged: None,
-                    model,
-                    thinking,
-                    tier,
+                    backend,
+                    driver_factory,
+                    driver_resume: None,
+                    model: Some(model),
+                    thinking: Some(thinking),
+                    tier: child_tier,
                     session_id: child_id,
                     writer,
                     entries: Vec::new(),
@@ -854,13 +883,16 @@ impl SessionHooks {
 
 fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistry>) {
     // The residency slot and host handles own the session, not the task it must cancel on drop.
-    let agent = child.agent.clone();
+    let engine = child.engine.clone();
     let hooks = child.hooks.clone();
     tokio::spawn(async move {
         let mut messages = hooks.reserve_delivery();
         messages.push(message);
-        if let Err(error) = run_to_settle(agent, hooks.clone(), RunRequest::Prompt(messages)).await
-        {
+        if matches!(engine, Engine::Driven) {
+            return;
+        }
+        let outcome = engine.run_prompt(hooks.clone(), messages).await;
+        if let Err(error) = outcome {
             let started = hooks
                 .journal
                 .view()
@@ -893,6 +925,10 @@ fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistr
     });
 }
 
+pub(crate) const PUSH_RESULT_CLAUSE: &str =
+    "its result arrives automatically as a message when it finishes, so keep working or call wait.";
+pub(crate) const PULL_RESULT_CLAUSE: &str =
+    "call wait or read proc://agent_N/result to retrieve its result when it finishes.";
 const SPAWN_DESCRIPTION: &str = "Spawn a subagent: a separate session that works on task in the background. Returns its id (agent_N) at once; its result arrives automatically as a message when it finishes, so keep working or call wait. Pass agent://<name> references as agent, even if unlisted; do not recreate them with spec. Prefer a defined agent; write an inline spec only when none fits; omit agent, spec and members to delegate to a copy of yourself. Leave model unset unless asked or clearly warranted. A team runs several agents at once that can message each other: name a defined team in agent, or list an ad-hoc roster in members; give every member a task, or one per member in tasks. Message a subagent with send (steer: true to interrupt its current work); read proc://agent_N for status, proc://agent_N/result for its result, proc://agent_N/transcript for its conversation.";
 
 pub(super) struct SpawnTool {

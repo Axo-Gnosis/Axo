@@ -78,9 +78,13 @@ async fn model_selectors_expand_roles_and_thinking() {
     assert!(matches!(missing, Err(Error::UnknownModelRole(name)) if name == "nope"));
     let settings: Settings = serde_json::from_value(settings).unwrap();
     let choice = settings
-        .resolve_model(&host.models, "test/qwen3:8b")
+        .resolve_target(
+            &host.models,
+            &axo::DriverRegistry::default(),
+            "test/qwen3:8b",
+        )
         .unwrap();
-    assert_eq!(choice.model.unwrap().id, "qwen3:8b");
+    assert_eq!(choice.target.unwrap().id(), "qwen3:8b");
     assert_eq!(choice.thinking, None);
 }
 
@@ -119,31 +123,31 @@ async fn service_tier_follows_selectors_and_settings() {
     let requests = host.api.requests();
     assert_eq!(requests[0].options.service_tier, Fast);
     assert_eq!(requests[0].options.thinking, ThinkingLevel::Low);
-    assert_eq!(session.effective_service_tier(), Fast);
+    assert_eq!(session.effective_service_tier(), Some(Fast));
 
     session.run_command(model("test/a")).await.unwrap();
-    assert_eq!(session.service_tier(), Fast);
+    assert_eq!(session.service_tier(), Some(Fast));
     session.run_command(model("test/b")).await.unwrap();
-    assert_eq!(session.service_tier(), Standard);
+    assert_eq!(session.service_tier(), Some(Standard));
     session
         .run_command(Command::Tier { tier: Fast })
         .await
         .unwrap();
-    assert_eq!(session.effective_service_tier(), Fast);
+    assert_eq!(session.effective_service_tier(), Some(Fast));
     session.run_command(model(":standard")).await.unwrap();
-    assert_eq!(session.service_tier(), Standard);
+    assert_eq!(session.service_tier(), Some(Standard));
     session.run_command(model("test/c")).await.unwrap();
     assert_eq!(session.set_service_tier(Fast).await.unwrap(), Standard);
-    assert_eq!(session.service_tier(), Fast);
-    assert_eq!(session.effective_service_tier(), Standard);
+    assert_eq!(session.service_tier(), Some(Fast));
+    assert_eq!(session.effective_service_tier(), Some(Standard));
 
     let reopened = common::reopen(&host.axo, session, || SessionOptions {
         model: None,
         ..options(dir)
     })
     .await;
-    assert_eq!(reopened.service_tier(), Fast);
-    assert_eq!(reopened.effective_service_tier(), Standard);
+    assert_eq!(reopened.service_tier(), Some(Fast));
+    assert_eq!(reopened.effective_service_tier(), Some(Standard));
     reopened.shutdown().await;
 
     for expected_child in [Standard, Fast] {
@@ -157,7 +161,7 @@ async fn service_tier_follows_selectors_and_settings() {
         if expected_child == Fast {
             parent.run_command(model("test/b")).await.unwrap();
         }
-        assert_eq!(parent.effective_service_tier(), Fast);
+        assert_eq!(parent.effective_service_tier(), Some(Fast));
         let child = parent
             .spawn(axo::SpawnRequest {
                 task: "check".into(),

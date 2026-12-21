@@ -124,6 +124,18 @@ pub enum Error {
     /// `navigate`/`fork` named an entry id the session does not have.
     #[error("Entry not found: {0}")]
     EntryNotFound(String),
+    /// The session's backend does not support the requested operation.
+    #[error("Operation {capability} is not supported by backend {backend}")]
+    UnsupportedByBackend { capability: String, backend: String },
+    /// Switching between backends (e.g. native vs external driver, or two drivers) mid-session.
+    #[error("Cannot switch backend mid-session from {from} to {to}")]
+    CrossBackendSwitch { from: String, to: String },
+    /// No `SessionDriverFactory` is registered under this driver id.
+    #[error("Session driver not found: {0}")]
+    DriverNotFound(String),
+    /// The backing session has already been dropped or closed.
+    #[error("Session is closed")]
+    SessionClosed,
 }
 
 /// Machine-readable category of an [`Error`].
@@ -166,6 +178,10 @@ pub enum ErrorCode {
     NotQueued,
     SessionBusy,
     EntryNotFound,
+    UnsupportedByBackend,
+    CrossBackendSwitch,
+    DriverNotFound,
+    SessionClosed,
 }
 
 impl Error {
@@ -223,6 +239,10 @@ impl Error {
             Self::NotQueued(_) => ErrorCode::NotQueued,
             Self::SessionBusy { .. } => ErrorCode::SessionBusy,
             Self::EntryNotFound(_) => ErrorCode::EntryNotFound,
+            Self::UnsupportedByBackend { .. } => ErrorCode::UnsupportedByBackend,
+            Self::CrossBackendSwitch { .. } => ErrorCode::CrossBackendSwitch,
+            Self::DriverNotFound(_) => ErrorCode::DriverNotFound,
+            Self::SessionClosed => ErrorCode::SessionClosed,
         }
     }
 }

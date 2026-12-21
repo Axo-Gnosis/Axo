@@ -72,7 +72,7 @@ async fn selecting_a_blocked_model_names_the_role_and_the_blocker() {
 
     drop(layer);
     session.run_command(select("@work")).await.unwrap();
-    assert_eq!(session.model().id, "m");
+    assert_eq!(session.model().unwrap().id(), "m");
 }
 
 #[tokio::test]
@@ -95,7 +95,7 @@ async fn a_session_on_a_now_blocked_model_opens_and_fails_on_send() {
         ..options(dir.path())
     })
     .await;
-    assert_eq!(reopened.model().id, "m");
+    assert_eq!(reopened.model().unwrap().id(), "m");
 
     let outcome = within(reopened.prompt("second")).await.unwrap();
     assert!(matches!(outcome, RunOutcome::Failed(_)), "{outcome:?}");
@@ -156,7 +156,7 @@ async fn a_session_on_a_missing_model_opens_on_the_default() {
     )
     .await;
     let reopened = host.axo.open_session(&path, without()).await.unwrap();
-    assert_eq!(reopened.model().id, "m");
+    assert_eq!(reopened.model().unwrap().id(), "m");
     let diagnostics = reopened.diagnostics();
     assert!(
         diagnostics.iter().any(|diagnostic| diagnostic.message

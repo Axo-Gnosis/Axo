@@ -25,8 +25,15 @@ pub trait Tool: Send + Sync {
     fn nestable(&self) -> bool {
         true
     }
-    /// JSON Schema of [`ToolOutput::structured_content`], when this tool produces one.
+    /// JSON Schema of [`ToolOutput::structured_content`] for nested (`codemode`) calls,
+    /// when this tool produces one.
     fn output_schema(&self) -> Option<&Value> {
+        None
+    }
+    /// JSON Schema of [`ToolOutput::structured_content`] for top-level (`parent: None`)
+    /// calls. Only implement when the tool guarantees `structured_content` on top-level
+    /// executions (for example MCP `outputSchema`).
+    fn top_level_output_schema(&self) -> Option<&Value> {
         None
     }
     /// The name of the single string argument that a provider may take as raw text.
@@ -175,7 +182,9 @@ impl ToolUpdates {
 
 /// How a tool call runs within its batch. A sequential call is a barrier: earlier calls
 /// finish before it starts and later calls start after it ends.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionMode {
     #[default]

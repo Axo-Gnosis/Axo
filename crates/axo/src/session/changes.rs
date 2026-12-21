@@ -308,6 +308,10 @@ fn seed_calls(entry: &Entry) -> Vec<SeedCall> {
                 covers_nested: true,
             })
             .collect(),
+        Entry::HostToolCall { call_id, .. } => vec![SeedCall {
+            id: call_id.clone(),
+            covers_nested: true,
+        }],
         Entry::JobStart { call_id, .. }
         | Entry::ChildStart {
             call_id: Some(call_id),
@@ -400,6 +404,10 @@ fn index_session(session: LoadedSession, leaf: Option<&EntryId>) -> SessionIndex
                         call_entry.insert(call.id.clone(), idx);
                     }
                 }
+            }
+            Entry::HostToolCall { call_id, .. } => {
+                call_run.insert(call_id.clone(), current_run.map(str::to_owned));
+                call_entry.insert(call_id.clone(), idx);
             }
             Entry::JobStart {
                 call_id,
@@ -900,6 +908,30 @@ fn extract_session_changes(
                     idx,
                     &|| None,
                 );
+            }
+            Entry::HostToolCall {
+                call_id,
+                name,
+                details,
+                is_error,
+                ..
+            } => {
+                let call = call_id.as_str();
+                let at = home(idx, call);
+                if name != "wait" && !indexed.script_calls.contains(call) && selected(at) {
+                    push(
+                        changes_in(file_records_in(details.as_ref())),
+                        call_run(call),
+                        Some(call),
+                        at,
+                        &|| {
+                            Some(ChangeOutcome {
+                                is_error: *is_error,
+                                exit: exit_in(details.as_ref()),
+                            })
+                        },
+                    );
+                }
             }
             Entry::NestedToolCall {
                 root_call_id: root,

@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use axo::context::agents::AgentDef;
 use axo::ext::Caller;
 use axo::{
-    AgentSpec, BashAccess, CommandKind, Entry, Error, ProjectAccess, PromptInput, SchemeContext,
-    SchemeUrl, Session, SessionEvent, SessionOptions, SpawnContext, SpawnDecision, SpawnOrigin,
-    StaticEnv, ToolLimits, ToolPolicy, ToolScope,
+    ActiveModel, AgentSpec, BashAccess, CommandKind, Entry, Error, ProjectAccess, PromptInput,
+    SchemeContext, SchemeUrl, Session, SessionEvent, SessionOptions, SpawnContext, SpawnDecision,
+    SpawnOrigin, StaticEnv, ToolLimits, ToolPolicy, ToolScope,
 };
 use axo_agent::{
     AgentEvent, AgentMessage, BeforeToolCallContext, Blocked, ToolCallDecision, ToolError,
@@ -290,6 +290,18 @@ async fn tools_policy_state_command_and_events() {
     assert!(after["cx"]["assistantMessage"].is_object());
     assert_eq!(after["cx"]["result"]["terminate"], false);
     assert_eq!(after["scope"].get("writes"), Some(&Value::Null));
+
+    // Direct host tool calls run outside a model turn and pass `assistantMessage: null`.
+    let mut direct_args = axo_ai::JsonMap::new();
+    direct_args.insert("path".into(), json!("a"));
+    let direct = session
+        .call_tool("read", direct_args, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!direct.is_error);
+    let direct_after: Value = serde_json::from_str(&lines(&host.path("ctl/lab/after"))[1]).unwrap();
+    assert!(direct_after["cx"]["assistantMessage"].is_null());
+    assert_eq!(direct_after["cx"]["toolCall"]["name"], "read");
     let mut updates = Vec::new();
     loop {
         match &*events.try_recv().expect("read execution end not received") {
@@ -428,9 +440,16 @@ impl ForkHost {
     fn options(&self, caller: &Caller, request: SessionRequest) -> SessionOptions {
         assert_eq!(caller.namespace.as_deref(), Some(LAB));
         assert!(matches!(request, SessionRequest {
-            model: None, agent: None, thinking: None, project_access: None, sections
+            model: None, agent: None, thinking: None, project_access: None, sections, ..
         } if sections.is_empty()));
-        options(&self.host)
+        let mut opts = options(&self.host);
+        if let Some(backend) = request.backend {
+            if backend.is_driven() {
+                opts.model = None;
+            }
+            opts.backend = Some(backend);
+        }
+        opts
     }
 }
 
@@ -616,6 +635,41 @@ async fn host_lifecycle_and_child_lookup() {
             assert_eq!(invoke(name(id)).await.unwrap_err().0, "no_session");
         }
     }
+
+    // `SessionRequest::backend` crosses the wire and Driven sessions report `unsupported_by_backend`.
+    let driven_id = invoke(host_call(
+        "createSession",
+        json!([host.path("work"), { "backend": { "kind": "driven" } }]),
+    ))
+    .await
+    .unwrap();
+    let driven_id = driven_id.as_str().unwrap();
+    assert_eq!(
+        invoke(
+            json!({ "object": "session", "target": driven_id, "method": "backend", "args": [] })
+        )
+        .await
+        .unwrap(),
+        json!({ "kind": "driven" })
+    );
+    assert_eq!(
+        invoke(json!({ "object": "session", "target": driven_id, "method": "model", "args": [] }))
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        invoke(
+            json!({ "object": "session", "target": driven_id, "method": "prompt", "args": ["hi"] })
+        )
+        .await
+        .unwrap_err()
+        .0,
+        "unsupported_by_backend"
+    );
+    invoke(host_call("closeSession", json!([driven_id])))
+        .await
+        .unwrap();
 
     let child = session
         .spawn(axo::SpawnRequest {
@@ -921,7 +975,9 @@ async fn deferred_extension_tool_does_not_retain_session_tools() {
     // Capture the session state at the factory boundary without changing its product.
     let weak = Arc::new(std::sync::OnceLock::new());
     let probe = options
-        .layer
+        .layers
+        .get_mut("extensions")
+        .unwrap()
         .tools
         .iter_mut()
         .find(|tool| tool.exposure == axo::Exposure::Deferred)
@@ -1199,8 +1255,19 @@ async fn dropped_manager_fences_hooks_and_restores_layer() {
             .configure(&enabled(&[(LAB, None)]))
             .await
             .unwrap();
-        let retained = extensions.compose(options(&host)).layer;
-        let session = attach(&host, &extensions).await;
+        let mut base = options(&host);
+        base.layers.insert(
+            "sibling".into(),
+            axo::Registrations {
+                sections: vec![("sibling_rule".into(), Some("Keep me.".into()))],
+                ..Default::default()
+            },
+        );
+        let composed = extensions.compose(base);
+        assert!(composed.layers.contains_key("sibling"));
+        let retained = composed.layers.get("extensions").unwrap().clone();
+        let session = Arc::new(host.axo.create_session(composed).await.unwrap());
+        extensions.attach(&session).await;
         assert!(session.commands().iter().any(|info| info.name == "hello"));
         assert!(
             session
@@ -1259,16 +1326,16 @@ async fn dropped_manager_fences_hooks_and_restores_layer() {
             arguments_error: None,
             thought_signature: None,
         };
-        let assistant_message = &reply_tool_calls(&[("r", "read", json!({}))]);
+        let assistant_message = reply_tool_calls(&[("r", "read", json!({}))]);
         let cancel = CancellationToken::new();
         let before = BeforeToolCallContext {
-            assistant_message,
+            assistant_message: Some(&assistant_message),
             tool_call: &tool_call,
             context: &context,
             parent: None,
         };
         let after = axo_agent::AfterToolCallContext {
-            assistant_message,
+            assistant_message: Some(&assistant_message),
             tool_call: &tool_call,
             context: &context,
             parent: None,
@@ -1288,6 +1355,7 @@ async fn dropped_manager_fences_hooks_and_restores_layer() {
                 .0,
             closed
         );
+        let model = ActiveModel::Registry(host.models.find("test/m").unwrap());
         let spawn = SpawnContext {
             spec: &AgentSpec::default(),
             agent: None,
@@ -1295,7 +1363,7 @@ async fn dropped_manager_fences_hooks_and_restores_layer() {
             limits: &ToolLimits::default(),
             bash: BashAccess::Full,
             writes: None,
-            model: &host.models.find("test/m").unwrap(),
+            model: &model,
             thinking: ThinkingLevel::Off,
             service_tier: axo_ai::ServiceTier::Standard,
             task: &PromptInput::from("review"),
@@ -1314,6 +1382,15 @@ async fn dropped_manager_fences_hooks_and_restores_layer() {
                     .any(|t| t.name == "read" && t.origin.is_none())
         })
         .await;
+        assert_eq!(
+            session
+                .inspect_prompt()
+                .latest_built
+                .as_ref()
+                .and_then(|built| built.get("sibling_rule"))
+                .map(String::as_str),
+            Some("<sibling_rule>\nKeep me.\n</sibling_rule>")
+        );
         wait_for("withdrawal of retained scope", || {
             !scoped_session
                 .commands()
@@ -1460,7 +1537,11 @@ async fn failures_reach_the_host_typed() {
         .configure(&enabled(&[(LAB, None)]))
         .await
         .unwrap();
-    let layer = extensions.compose(options(&host)).layer;
+    let layer = extensions
+        .compose(options(&host))
+        .layers
+        .shift_remove("extensions")
+        .unwrap();
     let bad = PathBuf::from(OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
 
     let url = SchemeUrl {
@@ -1479,7 +1560,7 @@ async fn failures_reach_the_host_typed() {
         path: Some(bad),
         ..AgentSpec::default()
     };
-    let model = host.models.find("test/m").unwrap();
+    let model = ActiveModel::Registry(host.models.find("test/m").unwrap());
     let task = PromptInput::from("Review it");
     let spawn = SpawnContext {
         spec: &spec,

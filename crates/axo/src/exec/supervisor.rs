@@ -33,19 +33,25 @@ pub(crate) const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 const CLEANUP_ROUNDS: u32 = 50;
 
 /// Runs one supervisor invocation and returns the exit code the host's `main` must
-/// return. `args` are the arguments after the host's own routing prefix: `guard <job-dir>`
-/// or `enter <job-dir> <program> [args…]`. Call it first in `main`, before starting any
-/// runtime, thread or host setup, and only for processes axo spawned directly (an
-/// `exec`-only wrapper is fine; a forking wrapper breaks the guard's parent check).
+/// return. `args` are the arguments after the host's own routing prefix: `guard <job-dir>`,
+/// `enter <job-dir> <program> [args…]`, or `enter-piped <job-dir> <program> [args…]`.
+/// Call it first in `main`, before starting any runtime, thread or host setup, and only for
+/// processes axo spawned directly (an `exec`-only wrapper is fine; a forking wrapper breaks
+/// the guard's parent check).
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args: Vec<OsString> = args.into_iter().collect();
     match (args.first().and_then(|mode| mode.to_str()), args.get(1)) {
         (Some("guard"), Some(dir)) if args.len() == 2 => guard(Path::new(dir)),
         (Some("enter"), Some(dir)) if args.len() >= 3 => {
-            enter(Path::new(dir), &args[2], &args[3..])
+            enter(Path::new(dir), &args[2], &args[3..], false)
+        }
+        (Some("enter-piped"), Some(dir)) if args.len() >= 3 => {
+            enter(Path::new(dir), &args[2], &args[3..], true)
         }
         _ => {
-            eprintln!("axo supervisor: usage: guard <job-dir> | enter <job-dir> <program> [args…]");
+            eprintln!(
+                "axo supervisor: usage: guard <job-dir> | enter <job-dir> <program> [args…] | enter-piped <job-dir> <program> [args…]"
+            );
             ExitCode::from(2)
         }
     }
@@ -133,9 +139,47 @@ fn cleanup(dir: &Path) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn enter(dir: &Path, program: &OsStr, args: &[OsString]) -> ExitCode {
+pub(super) const MAX_PIPED_ENV_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads exactly `buf.len()` bytes directly from raw stdin without userspace buffering,
+/// so bytes written after the length-prefixed environment remain unread for the exec'd child.
+fn read_exact_raw(stdin: &io::Stdin, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match rustix::io::read(stdin, &mut *buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading environment header",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(Errno::INTR) => continue,
+            Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+        }
+    }
+    Ok(())
+}
+
+fn enter(dir: &Path, program: &OsStr, args: &[OsString], piped: bool) -> ExitCode {
     let mut input = Vec::new();
-    if let Err(err) = io::stdin().lock().read_to_end(&mut input) {
+    let read_result = if piped {
+        let stdin = io::stdin();
+        let mut len_buf = [0u8; 4];
+        read_exact_raw(&stdin, &mut len_buf).and_then(|()| {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len > MAX_PIPED_ENV_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("environment header too large ({len} bytes)"),
+                ));
+            }
+            input.resize(len, 0);
+            read_exact_raw(&stdin, &mut input)
+        })
+    } else {
+        io::stdin().lock().read_to_end(&mut input).map(drop)
+    };
+    if let Err(err) = read_result {
         eprintln!("axo supervisor: cannot read the environment: {err}");
         return ExitCode::from(125);
     }
@@ -167,7 +211,11 @@ fn enter(dir: &Path, program: &OsStr, args: &[OsString]) -> ExitCode {
         .args(args)
         .env_clear()
         .envs(env)
-        .stdin(Stdio::null())
+        .stdin(if piped {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .exec();
     eprintln!("axo supervisor: cannot run {}: {err}", program.display());
     ExitCode::from(if err.kind() == io::ErrorKind::NotFound {

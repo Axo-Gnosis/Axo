@@ -35,7 +35,8 @@ pub(crate) struct ToolRunArgs<'a> {
 #[derive(Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BeforeToolCall<'a> {
-    assistant_message: &'a AssistantMessage,
+    /// The assistant message that issued the call, or `null` for calls executed outside a model turn.
+    assistant_message: Option<&'a AssistantMessage>,
     tool_call: &'a ToolCall,
     parent: Option<&'a str>,
 }
@@ -43,7 +44,8 @@ pub(crate) struct BeforeToolCall<'a> {
 #[derive(Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AfterToolCall<'a> {
-    assistant_message: &'a AssistantMessage,
+    /// The assistant message that issued the call, or `null` for calls executed outside a model turn.
+    assistant_message: Option<&'a AssistantMessage>,
     tool_call: &'a ToolCall,
     result: &'a ToolOutput,
     parent: Option<&'a str>,

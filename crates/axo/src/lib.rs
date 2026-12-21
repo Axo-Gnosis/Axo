@@ -30,9 +30,9 @@ pub use commands::{
 pub use config::{
     AskSettings, BashSettings, CacheTtl, CacheTtlSettings, CacheWarming, CodemodeSettings,
     CompactionSettings, ConfigLayer, ConfigSource, DevShellMode, EffectiveConfig, EnabledExtension,
-    ExtensionListError, ModelChoice, PROMPT_NAMES, ProjectAccess, ProjectFiles, ProjectSettings,
-    PromptOverride, ReadSettings, RetrySettings, ServiceTierSettings, Settings, SubagentSettings,
-    SubagentTier, SummaryRequest, TierOnModelChange, USER_ONLY_KEYS, UserConfig,
+    ExtensionListError, PROMPT_NAMES, ProjectAccess, ProjectFiles, ProjectSettings, PromptOverride,
+    ReadSettings, RetrySettings, ServiceTierSettings, Settings, SubagentSettings, SubagentTier,
+    SummaryRequest, TargetChoice, TierOnModelChange, USER_ONLY_KEYS, UserConfig,
     valid_extension_id,
 };
 pub use context::agents::{AgentSpec, RunAs};
@@ -63,16 +63,20 @@ pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_schem
 pub use session::transfer::{Packed, Unpacked};
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
-    AcceptResultOptions, Activity, Attach, AttributedChange, ChangeAnchor, ChangeOutcome,
-    ChangeScope, ChildHandle, CollectedChanges, ContextFilesInspection, ContextUsage, ExpectedDisk,
-    Fork, HostDelivery, HostMessage, InlineSpec, LiveSide, LiveSnapshot, MaintenanceKind,
-    NavigateOptions, PendingNestedCall, PendingResult, PromptInspection, PromptRequest,
-    PromptResult, QueuedInput, RecoveryPolicy, Registrations, RequestSetup, RestoreConflict,
-    RestoreError, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget, ResultResolution,
-    Session, SessionEvent, SessionEventKind, SessionOptions, SessionToolInfo, SetupSnapshot,
-    ShakeMode, SideRequest, SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook,
-    SpawnOrigin, SpawnRequest, SpawnTeam, SquashedTreeChange, StoredBlob, TeamHandle,
-    TeamMemberRequest, TeamRequest, ToolPolicy, ToolScope,
+    AcceptResultOptions, ActiveModel, Activity, Attach, AttributedChange, ChangeAnchor,
+    ChangeOutcome, ChangeScope, ChildHandle, CollectedChanges, ContextFilesInspection,
+    ContextUsage, DeliveryMode, DriverInfo, DriverInitContext, DriverModel, DriverRegistry,
+    DriverRun, DriverSideAnswer, DriverSideRequest, DriverToolOutcome, ExpectedDisk, Fork,
+    GuidanceOptions, HostDelivery, HostMessage, InlineSpec, LiveSide, LiveSnapshot,
+    MaintenanceKind, MidTurnAck, ModeGuidance, NavigateOptions, PendingMidTurn, PendingNestedCall,
+    PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput, RecoveryPolicy,
+    Registrations, RequestSetup, RestoreConflict, RestoreError, RestoreFile, RestoreRequest,
+    RestoreResult, RestoreTarget, ResultResolution, RunCancel, Session, SessionBackend,
+    SessionCapabilities, SessionDriver, SessionDriverFactory, SessionEvent, SessionEventKind,
+    SessionGuidance, SessionOptions, SessionToolInfo, SetupSnapshot, ShakeMode, SideRequest,
+    SideResult, SideUpdate, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
+    SpawnTeam, SquashedTreeChange, StoredBlob, TeamHandle, TeamMemberRequest, TeamRequest,
+    ToolCallOutcome, ToolInvocationStyle, ToolPolicy, ToolScope,
 };
 pub use store::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,

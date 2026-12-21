@@ -117,6 +117,8 @@ async fn seed_with_options(
             base: EntryBase::new(model_entry.clone(), None),
             provider: "test".into(),
             model_id: "m".into(),
+            model_name: None,
+            context_window: None,
             cause: None,
         })
         .await

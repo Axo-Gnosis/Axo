@@ -24,6 +24,31 @@ export type AcceptResultOptions_Serialize = {
 	message: string | null,
 };
 
+/**  The active model of a session: either an `axo-ai` registry model or a driver-managed model. */
+export type ActiveModel = ActiveModel_Serialize | ActiveModel_Deserialize;
+
+/**  The active model of a session: either an `axo-ai` registry model or a driver-managed model. */
+export type ActiveModel_Deserialize = 
+/**  From `axo-ai`'s `Models` registry (`SessionBackend::Native`). */
+{
+	kind: "registry",
+} & Model_Deserialize | 
+/**  Managed by an external [`SessionDriver`] (`SessionBackend::Driver`). */
+{
+	kind: "driver",
+} & DriverModel_Deserialize;
+
+/**  The active model of a session: either an `axo-ai` registry model or a driver-managed model. */
+export type ActiveModel_Serialize = 
+/**  From `axo-ai`'s `Models` registry (`SessionBackend::Native`). */
+{
+	kind: "registry",
+} & Model_Serialize | 
+/**  Managed by an external [`SessionDriver`] (`SessionBackend::Driver`). */
+{
+	kind: "driver",
+} & DriverModel_Serialize;
+
 /**
  *  Who owns the session. A run, standalone maintenance or a navigation sets `running`;
  *  maintenance also names itself. Only compare-and-set transitions claim it, so two
@@ -54,14 +79,16 @@ export type Activity_Serialize = {
 export type AfterToolCall = AfterToolCall_Serialize | AfterToolCall_Deserialize;
 
 export type AfterToolCall_Deserialize = {
-	assistantMessage: AssistantMessage_Deserialize,
+	/**  The assistant message that issued the call, or `null` for calls executed outside a model turn. */
+	assistantMessage?: AssistantMessage_Deserialize | null,
 	toolCall: ToolCall_Deserialize,
 	result: ToolOutput_Deserialize,
 	parent?: string | null,
 };
 
 export type AfterToolCall_Serialize = {
-	assistantMessage: AssistantMessage_Serialize,
+	/**  The assistant message that issued the call, or `null` for calls executed outside a model turn. */
+	assistantMessage: AssistantMessage_Serialize | null,
 	toolCall: ToolCall_Serialize,
 	result: ToolOutput_Serialize,
 	parent: string | null,
@@ -557,13 +584,15 @@ export type BashSettings_Serialize = {
 export type BeforeToolCall = BeforeToolCall_Serialize | BeforeToolCall_Deserialize;
 
 export type BeforeToolCall_Deserialize = {
-	assistantMessage: AssistantMessage_Deserialize,
+	/**  The assistant message that issued the call, or `null` for calls executed outside a model turn. */
+	assistantMessage?: AssistantMessage_Deserialize | null,
 	toolCall: ToolCall_Deserialize,
 	parent?: string | null,
 };
 
 export type BeforeToolCall_Serialize = {
-	assistantMessage: AssistantMessage_Serialize,
+	/**  The assistant message that issued the call, or `null` for calls executed outside a model turn. */
+	assistantMessage: AssistantMessage_Serialize | null,
 	toolCall: ToolCall_Serialize,
 	parent: string | null,
 };
@@ -1196,12 +1225,32 @@ export type ContextReplacement = {
 	content: Value,
 };
 
-/**  Estimated context size and effective compaction limits, in tokens. */
-export type ContextUsage = {
+/**
+ *  Estimated context size and optional effective compaction limits, in tokens.
+ *  `trigger` and `reserve` are `None` for external drivers that manage their own context.
+ */
+export type ContextUsage = ContextUsage_Serialize | ContextUsage_Deserialize;
+
+/**
+ *  Estimated context size and optional effective compaction limits, in tokens.
+ *  `trigger` and `reserve` are `None` for external drivers that manage their own context.
+ */
+export type ContextUsage_Deserialize = {
 	tokens: number,
 	window: number,
-	trigger: number,
-	reserve: number,
+	trigger?: number | null,
+	reserve?: number | null,
+};
+
+/**
+ *  Estimated context size and optional effective compaction limits, in tokens.
+ *  `trigger` and `reserve` are `None` for external drivers that manage their own context.
+ */
+export type ContextUsage_Serialize = {
+	tokens: number,
+	window: number,
+	trigger?: number,
+	reserve?: number,
 };
 
 /**  Prices in USD per million tokens. */
@@ -1298,6 +1347,13 @@ export type Credential_Serialize = { type: "api_key"; key: string } | {
 
 export type CustomMessageContent = string | UserBlock[];
 
+/**  How background job results and teammate mail reach the caller/model. */
+export type DeliveryMode = 
+/**  Background results and mail arrive automatically as messages (Native, ACP with hooks). */
+"push" | 
+/**  Caller retrieves results via `wait` or `read proc://` (standalone MCP / Driven sessions). */
+"pullOnly";
+
 /**  How bash commands pick up a project environment. */
 export type DevShellMode = 
 /**  Host environment only. */
@@ -1360,6 +1416,29 @@ export type Diagnostic_Serialize = {
 };
 
 export type DispatchCode = "unknown_method" | "invalid_arguments" | "encode" | "tool" | "no_session";
+
+/**  An opaque model advertised or selected by an external [`SessionDriver`]. */
+export type DriverModel = DriverModel_Serialize | DriverModel_Deserialize;
+
+/**  An opaque model advertised or selected by an external [`SessionDriver`]. */
+export type DriverModel_Deserialize = {
+	/**  Registered driver id (colon-free, slash-free). */
+	driver: string,
+	id: string,
+	name: string,
+	contextWindow?: number | null,
+	thinkingLevels?: ThinkingLevel[],
+};
+
+/**  An opaque model advertised or selected by an external [`SessionDriver`]. */
+export type DriverModel_Serialize = {
+	/**  Registered driver id (colon-free, slash-free). */
+	driver: string,
+	id: string,
+	name: string,
+	contextWindow?: number,
+	thinkingLevels: ThinkingLevel[],
+};
 
 /**  What one session runs with. */
 export type EffectiveConfig = EffectiveConfig_Serialize | EffectiveConfig_Deserialize;
@@ -1512,6 +1591,8 @@ export type Entry_Deserialize =
 } & {
 	provider: string,
 	modelId: string,
+	modelName?: string | null,
+	contextWindow?: number | null,
 	cause?: ChangeCause | null,
 } & EntryBase_Deserialize | 
 /**  The root persona's catalog name; `None` removes the persona. */
@@ -1777,6 +1858,44 @@ export type Entry_Deserialize =
 	type: "file_restore",
 } & {
 	changes: FileChange_Deserialize[],
+} & EntryBase_Deserialize | 
+/**
+ *  One top-level tool call executed outside the model turn loop (such as in a `Driven`
+ *  session or via `Session::call_tool`); never in model context.
+ */
+{
+	type: "host_tool_call",
+} & {
+	callId: string,
+	name: string,
+	arguments: { [key in string]: Value },
+	content: UserBlock[],
+	details?: Value | null,
+	isError: boolean,
+	admittedJobs?: string[],
+	deliveredJobs?: string[],
+} & EntryBase_Deserialize | 
+/**
+ *  Background-job admission and delivery receipts settled immediately during an
+ *  external driver tool call before its round commits; never in model context.
+ */
+{
+	type: "job_receipt",
+} & {
+	callId: string,
+	admittedJobs?: string[],
+	deliveredJobs?: string[],
+} & EntryBase_Deserialize | 
+/**
+ *  Opaque external-driver resume state (such as a remote session id); never in context.
+ *  Drivers MUST NEVER store secrets, tokens, or credentials here.
+ */
+{
+	type: "driver_state",
+} & {
+	driver: string,
+	state: Value,
+	lastDispatchedSubmissionId?: string | null,
 } & EntryBase_Deserialize | RawEntry;
 
 /**
@@ -1825,6 +1944,8 @@ export type Entry_Serialize =
 } & {
 	provider: string,
 	modelId: string,
+	modelName?: string,
+	contextWindow?: number,
 	cause?: ChangeCause,
 } & EntryBase_Serialize | 
 /**  The root persona's catalog name; `None` removes the persona. */
@@ -2084,10 +2205,54 @@ export type Entry_Serialize =
 	type: "file_restore",
 } & {
 	changes: FileChange_Serialize[],
+} & EntryBase_Serialize | 
+/**
+ *  One top-level tool call executed outside the model turn loop (such as in a `Driven`
+ *  session or via `Session::call_tool`); never in model context.
+ */
+{
+	type: "host_tool_call",
+} & {
+	callId: string,
+	name: string,
+	arguments: { [key in string]: Value },
+	content: UserBlock[],
+	details?: Value,
+	isError: boolean,
+	admittedJobs?: string[],
+	deliveredJobs?: string[],
+} & EntryBase_Serialize | 
+/**
+ *  Background-job admission and delivery receipts settled immediately during an
+ *  external driver tool call before its round commits; never in model context.
+ */
+{
+	type: "job_receipt",
+} & {
+	callId: string,
+	admittedJobs?: string[],
+	deliveredJobs?: string[],
+} & EntryBase_Serialize | 
+/**
+ *  Opaque external-driver resume state (such as a remote session id); never in context.
+ *  Drivers MUST NEVER store secrets, tokens, or credentials here.
+ */
+{
+	type: "driver_state",
+} & {
+	driver: string,
+	state: Value,
+	lastDispatchedSubmissionId?: string,
 } & EntryBase_Serialize | RawEntry;
 
 /**  Machine-readable category of an [`Error`]. */
-export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "invalid_archive" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found";
+export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "invalid_archive" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found" | "unsupported_by_backend" | "cross_backend_switch" | "driver_not_found" | "session_closed";
+
+/**
+ *  How a tool call runs within its batch. A sequential call is a barrier: earlier calls
+ *  finish before it starts and later calls start after it ends.
+ */
+export type ExecutionMode = "parallel" | "sequential";
 
 /**  Expected current disk state before restoring, for drift detection. */
 export type ExpectedDisk = 
@@ -2200,6 +2365,29 @@ export type ForkReceipt_Deserialize = {
 export type ForkReceipt_Serialize = {
 	session: string,
 	editable: PromptPart_Serialize[] | null,
+};
+
+/**  Options controlling [`Session::guidance`]. */
+export type GuidanceOptions = GuidanceOptions_Serialize | GuidanceOptions_Deserialize;
+
+/**  Options controlling [`Session::guidance`]. */
+export type GuidanceOptions_Deserialize = {
+	delivery?: DeliveryMode,
+	invocation?: ToolInvocationStyle,
+	/**  Include the `tools` guideline section. Defaults to `true`. */
+	includeTools?: boolean,
+	/**  Include the `system` section. Defaults to `true`. */
+	includeSystem?: boolean,
+};
+
+/**  Options controlling [`Session::guidance`]. */
+export type GuidanceOptions_Serialize = {
+	delivery: DeliveryMode,
+	invocation: ToolInvocationStyle,
+	/**  Include the `tools` guideline section. Defaults to `true`. */
+	includeTools: boolean,
+	/**  Include the `system` section. Defaults to `true`. */
+	includeSystem: boolean,
 };
 
 export type HostCatalogArgs = HostCatalogArgs_Serialize | HostCatalogArgs_Deserialize;
@@ -2899,7 +3087,9 @@ export type LiveSnapshot_Deserialize = {
 	treeUsage: Usage_Deserialize,
 	/**  The selected setup and the one requests run with. */
 	setup: SetupSnapshot_Deserialize,
-	context?: ContextUsage | null,
+	backend: SessionBackend,
+	capabilities: SessionCapabilities,
+	context?: ContextUsage_Deserialize | null,
 	autoPaused: boolean,
 	/**  Side requests being answered now. */
 	sides: LiveSide_Deserialize[],
@@ -2935,7 +3125,9 @@ export type LiveSnapshot_Serialize = {
 	treeUsage: Usage_Serialize,
 	/**  The selected setup and the one requests run with. */
 	setup: SetupSnapshot_Serialize,
-	context: ContextUsage | null,
+	backend: SessionBackend,
+	capabilities: SessionCapabilities,
+	context: ContextUsage_Serialize | null,
 	autoPaused: boolean,
 	/**  Side requests being answered now. */
 	sides: LiveSide_Serialize[],
@@ -3056,6 +3248,27 @@ export type Message_Serialize = {
 } & AssistantMessage_Serialize | {
 	role: "toolResult",
 } & ToolResultMessage_Serialize;
+
+/**  Active mode guidance returned inside [`SessionGuidance`]. */
+export type ModeGuidance = ModeGuidance_Serialize | ModeGuidance_Deserialize;
+
+/**  Active mode guidance returned inside [`SessionGuidance`]. */
+export type ModeGuidance_Deserialize = {
+	name: string,
+	body: string,
+	tools: ToolLimits_Deserialize,
+	resultSchema?: Value | null,
+	review: boolean,
+};
+
+/**  Active mode guidance returned inside [`SessionGuidance`]. */
+export type ModeGuidance_Serialize = {
+	name: string,
+	body: string,
+	tools: ToolLimits_Serialize,
+	resultSchema?: Value,
+	review: boolean,
+};
 
 /**  Model, thinking level and service tier to restore when leaving a mode. */
 export type ModeRestore = ModeRestore_Serialize | ModeRestore_Deserialize;
@@ -3647,6 +3860,10 @@ export type Projection_Deserialize = {
 	sources: ProjectedSource[],
 	/**  `provider/model-id` of the latest `model_change` on the path. */
 	model?: string | null,
+	/**  Display name of the latest `model_change`, if recorded (used by external drivers). */
+	modelName?: string | null,
+	/**  Context window of the latest `model_change`, if recorded (used by external drivers). */
+	contextWindow?: number | null,
 	/**  The latest `thinking_level_change` on the path. */
 	thinking?: ThinkingLevel | null,
 	/**  The latest `service_tier_change` on the path. */
@@ -3657,6 +3874,10 @@ export type Projection_Deserialize = {
 	mode?: string | null,
 	/**  Selection saved by the latest mode change, cleared by model, thinking or tier changes. */
 	modeRestore?: ModeRestore_Deserialize | null,
+	/**  Latest `(driver, state, last_dispatched_submission_id)` from `driver_state` on the path. */
+	driverState?: [string, Value, string | null] | null,
+	/**  Latest context tokens observed on a driver-backed (`ProviderEncoded`) reply on the path. */
+	driverContextUsed?: number | null,
 	/**  Id of the entry the path ends at. */
 	leaf?: string | null,
 	path: number[],
@@ -3669,6 +3890,10 @@ export type Projection_Serialize = {
 	sources: ProjectedSource[],
 	/**  `provider/model-id` of the latest `model_change` on the path. */
 	model: string | null,
+	/**  Display name of the latest `model_change`, if recorded (used by external drivers). */
+	modelName?: string,
+	/**  Context window of the latest `model_change`, if recorded (used by external drivers). */
+	contextWindow?: number,
 	/**  The latest `thinking_level_change` on the path. */
 	thinking: ThinkingLevel | null,
 	/**  The latest `service_tier_change` on the path. */
@@ -3679,6 +3904,10 @@ export type Projection_Serialize = {
 	mode: string | null,
 	/**  Selection saved by the latest mode change, cleared by model, thinking or tier changes. */
 	modeRestore: ModeRestore_Serialize | null,
+	/**  Latest `(driver, state, last_dispatched_submission_id)` from `driver_state` on the path. */
+	driverState?: [string, Value, string | null],
+	/**  Latest context tokens observed on a driver-backed (`ProviderEncoded`) reply on the path. */
+	driverContextUsed?: number,
 	/**  Id of the entry the path ends at. */
 	leaf: string | null,
 	path: number[],
@@ -4128,29 +4357,38 @@ export type RequestContext_Serialize = {
 	credentialMetadata?: { [key in string]: string },
 };
 
-/**  The five values that shape one model request. */
+/**
+ *  The five values that shape one model request. `model`, `thinking`, and `service_tier`
+ *  are `None` when the backend does not have them (for example `SessionBackend::Driven`).
+ */
 export type RequestSetup = RequestSetup_Serialize | RequestSetup_Deserialize;
 
-/**  The five values that shape one model request. */
+/**
+ *  The five values that shape one model request. `model`, `thinking`, and `service_tier`
+ *  are `None` when the backend does not have them (for example `SessionBackend::Driven`).
+ */
 export type RequestSetup_Deserialize = {
 	/**  The root persona's name, or the child's spec name. */
 	agent?: string | null,
 	mode?: string | null,
-	model: Model_Deserialize,
-	thinking: ThinkingLevel,
+	model?: ActiveModel_Deserialize | null,
+	thinking?: ThinkingLevel | null,
 	/**  The chosen tier; the model applies it only where supported (`Model::effective_tier`). */
-	serviceTier: ServiceTier,
+	serviceTier?: ServiceTier | null,
 };
 
-/**  The five values that shape one model request. */
+/**
+ *  The five values that shape one model request. `model`, `thinking`, and `service_tier`
+ *  are `None` when the backend does not have them (for example `SessionBackend::Driven`).
+ */
 export type RequestSetup_Serialize = {
 	/**  The root persona's name, or the child's spec name. */
 	agent: string | null,
 	mode: string | null,
-	model: Model_Serialize,
-	thinking: ThinkingLevel,
+	model: ActiveModel_Serialize | null,
+	thinking: ThinkingLevel | null,
 	/**  The chosen tier; the model applies it only where supported (`Model::effective_tier`). */
-	serviceTier: ServiceTier,
+	serviceTier: ServiceTier | null,
 };
 
 /**  A file whose disk state drifted from `expected` before restoring. */
@@ -4415,17 +4653,70 @@ export type SessionAppendCustomResult_Deserialize = SeqEntry_Deserialize;
 
 export type SessionAppendCustomResult_Serialize = SeqEntry_Serialize;
 
+export type SessionAvailableModelsResult = SessionAvailableModelsResult_Serialize | SessionAvailableModelsResult_Deserialize;
+
+export type SessionAvailableModelsResult_Deserialize = ActiveModel_Deserialize[];
+
+export type SessionAvailableModelsResult_Serialize = ActiveModel_Serialize[];
+
+export type SessionAvailableThinkingResult = ThinkingLevel[];
+
+/**  Which execution backend owns a session; persisted on line 1 (`Header.backend`). */
+export type SessionBackend = 
+/**  Built-in `axo-agent` turn loop backed by `axo-ai` `Models`. */
+{ kind: "native" } | 
+/**  Passive tool host (e.g. standalone MCP server); no model loop or auto-wakes. */
+{ kind: "driven" } | 
+/**  External harness managed through a registered [`SessionDriverFactory`]. */
+{ kind: "driver"; 
+/**  Colon-free, slash-free registered driver id (e.g. `"agy"`, `"claude-code"`). */
+driver: string };
+
+export type SessionBackendResult = SessionBackend;
+
 export type SessionBackgroundArgs = {
 	callId: string,
 };
 
 export type SessionBackgroundResult = boolean;
 
+export type SessionCallToolArgs = {
+	name: string,
+	arguments: { [key in string]: Value },
+};
+
+export type SessionCallToolResult = SessionCallToolResult_Serialize | SessionCallToolResult_Deserialize;
+
+export type SessionCallToolResult_Deserialize = ToolCallOutcome_Deserialize;
+
+export type SessionCallToolResult_Serialize = ToolCallOutcome_Serialize;
+
 export type SessionCancelSideArgs = {
 	id: string,
 };
 
 export type SessionCancelSideResult = boolean;
+
+/**
+ *  Operations a session backend supports. Hosts and extensions inspect this instead of
+ *  branching on driver names.
+ */
+export type SessionCapabilities = {
+	canPrompt: boolean,
+	canSteerMidTurn: boolean,
+	canCompact: boolean,
+	canShake: boolean,
+	canNavigate: boolean,
+	canForkLeaf: boolean,
+	canForkAtEntry: boolean,
+	canSide: boolean,
+	canResume: boolean,
+	canSwitchModel: boolean,
+	canSwitchThinking: boolean,
+	canSwitchTier: boolean,
+};
+
+export type SessionCapabilitiesResult = SessionCapabilities;
 
 export type SessionCollectChangesArgs = SessionCollectChangesArgs_Serialize | SessionCollectChangesArgs_Deserialize;
 
@@ -4499,9 +4790,9 @@ export type SessionContextFilesResult = ContextFilesInspection;
 
 export type SessionContextUsageResult = SessionContextUsageResult_Serialize | SessionContextUsageResult_Deserialize;
 
-export type SessionContextUsageResult_Deserialize = ContextUsage | null;
+export type SessionContextUsageResult_Deserialize = ContextUsage_Deserialize | null;
 
-export type SessionContextUsageResult_Serialize = ContextUsage | null;
+export type SessionContextUsageResult_Serialize = ContextUsage_Serialize | null;
 
 export type SessionCustomArgs = {
 	customType: string,
@@ -4523,7 +4814,11 @@ export type SessionDismissArgs = {
 	callId: string,
 };
 
-export type SessionEffectiveServiceTierResult = ServiceTier;
+export type SessionEffectiveServiceTierResult = SessionEffectiveServiceTierResult_Serialize | SessionEffectiveServiceTierResult_Deserialize;
+
+export type SessionEffectiveServiceTierResult_Deserialize = ServiceTier | null;
+
+export type SessionEffectiveServiceTierResult_Serialize = ServiceTier | null;
 
 export type SessionEntriesArgs = SessionEntriesArgs_Serialize | SessionEntriesArgs_Deserialize;
 
@@ -4546,7 +4841,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -4581,13 +4876,15 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 	id: string,
 } } | 
 /**  The estimated context and the current model's compaction limits. */
-{ type: "context"; value: ContextUsage } | 
+{ type: "context"; value: ContextUsage_Deserialize } | 
 /**  Automatic result delivery was paused or resumed. */
 { type: "autoPaused"; value: {
 	paused: boolean,
 } } | 
 /**  The selected or effective setup changed. */
 { type: "setup"; value: SetupSnapshot_Deserialize } | 
+/**  The session's tool catalog or promoted tools changed. */
+{ type: "toolsChanged" } | 
 /**  A mode result. With `awaiting_review` it stays pending until `ModeResultResolved`. */
 { type: "modeResult"; value: {
 	callId: string,
@@ -4650,13 +4947,15 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 	id: string,
 } } | 
 /**  The estimated context and the current model's compaction limits. */
-{ type: "context"; value: ContextUsage } | 
+{ type: "context"; value: ContextUsage_Serialize } | 
 /**  Automatic result delivery was paused or resumed. */
 { type: "autoPaused"; value: {
 	paused: boolean,
 } } | 
 /**  The selected or effective setup changed. */
 { type: "setup"; value: SetupSnapshot_Serialize } | 
+/**  The session's tool catalog or promoted tools changed. */
+{ type: "toolsChanged" } | 
 /**  A mode result. With `awaiting_review` it stays pending until `ModeResultResolved`. */
 { type: "modeResult"; value: {
 	callId: string,
@@ -4698,6 +4997,54 @@ export type SessionFollowUpArgs_Serialize = {
 	input: PromptInput_Serialize,
 };
 
+/**
+ *  Structured session guidance (unwrapped section bodies + active mode) for MCP servers,
+ *  ACP drivers, and host UIs.
+ */
+export type SessionGuidance = SessionGuidance_Serialize | SessionGuidance_Deserialize;
+
+export type SessionGuidanceArgs = SessionGuidanceArgs_Serialize | SessionGuidanceArgs_Deserialize;
+
+export type SessionGuidanceArgs_Deserialize = {
+	opts: GuidanceOptions_Deserialize,
+};
+
+export type SessionGuidanceArgs_Serialize = {
+	opts: GuidanceOptions_Serialize,
+};
+
+export type SessionGuidanceResult = SessionGuidanceResult_Serialize | SessionGuidanceResult_Deserialize;
+
+export type SessionGuidanceResult_Deserialize = SessionGuidance_Deserialize;
+
+export type SessionGuidanceResult_Serialize = SessionGuidance_Serialize;
+
+/**
+ *  Structured session guidance (unwrapped section bodies + active mode) for MCP servers,
+ *  ACP drivers, and host UIs.
+ */
+export type SessionGuidance_Deserialize = {
+	/**  Unwrapped section bodies in prompt order. */
+	sections: { [key in string]: string },
+	/**  Active effective mode, if any. */
+	mode?: ModeGuidance_Deserialize | null,
+	delivery: DeliveryMode,
+	invocation: ToolInvocationStyle,
+};
+
+/**
+ *  Structured session guidance (unwrapped section bodies + active mode) for MCP servers,
+ *  ACP drivers, and host UIs.
+ */
+export type SessionGuidance_Serialize = {
+	/**  Unwrapped section bodies in prompt order. */
+	sections: { [key in string]: string },
+	/**  Active effective mode, if any. */
+	mode?: ModeGuidance_Serialize,
+	delivery: DeliveryMode,
+	invocation: ToolInvocationStyle,
+};
+
 export type SessionIconResult = SessionIconResult_Serialize | SessionIconResult_Deserialize;
 
 export type SessionIconResult_Deserialize = string | null;
@@ -4721,6 +5068,7 @@ export type SessionInfo_Deserialize = {
 	cwd: string,
 	parentSession?: string | null,
 	spawn?: SpawnLink_Deserialize | null,
+	backend: SessionBackend,
 	name?: string | null,
 	icon?: string | null,
 	source?: NameSource | null,
@@ -4739,6 +5087,7 @@ export type SessionInfo_Serialize = {
 	cwd: string,
 	parentSession: string | null,
 	spawn: SpawnLink_Serialize | null,
+	backend: SessionBackend,
 	name: string | null,
 	icon: string | null,
 	source: NameSource | null,
@@ -4816,9 +5165,9 @@ export type SessionModeResult_Serialize = ModeSpec_Serialize | null;
 
 export type SessionModelResult = SessionModelResult_Serialize | SessionModelResult_Deserialize;
 
-export type SessionModelResult_Deserialize = Model_Deserialize;
+export type SessionModelResult_Deserialize = ActiveModel_Deserialize | null;
 
-export type SessionModelResult_Serialize = Model_Serialize;
+export type SessionModelResult_Serialize = ActiveModel_Serialize | null;
 
 export type SessionModesResult = SessionModesResult_Serialize | SessionModesResult_Deserialize;
 
@@ -4927,6 +5276,7 @@ export type SessionRenderSkillResult = string;
 export type SessionRequest = SessionRequest_Serialize | SessionRequest_Deserialize;
 
 export type SessionRequest_Deserialize = {
+	backend?: SessionBackend | null,
 	model?: string | null,
 	agent?: string | null,
 	thinking?: ThinkingLevel | null,
@@ -4935,6 +5285,7 @@ export type SessionRequest_Deserialize = {
 };
 
 export type SessionRequest_Serialize = {
+	backend: SessionBackend | null,
 	model: string | null,
 	agent: string | null,
 	thinking: ThinkingLevel | null,
@@ -4970,6 +5321,10 @@ export type SessionRunCommandArgs_Serialize = {
 
 export type SessionScriptStoreResult = { [key in string]: Value };
 
+export type SessionSelectModelArgs = {
+	selector: string,
+};
+
 export type SessionSendArgs = {
 	to: string,
 	message: string,
@@ -4978,7 +5333,11 @@ export type SessionSendArgs = {
 
 export type SessionSendResult = SendReceipt;
 
-export type SessionServiceTierResult = ServiceTier;
+export type SessionServiceTierResult = SessionServiceTierResult_Serialize | SessionServiceTierResult_Deserialize;
+
+export type SessionServiceTierResult_Deserialize = ServiceTier | null;
+
+export type SessionServiceTierResult_Serialize = ServiceTier | null;
 
 export type SessionSetAgentArgs = SessionSetAgentArgs_Serialize | SessionSetAgentArgs_Deserialize;
 
@@ -5023,11 +5382,11 @@ export type SessionSetModeArgs_Serialize = {
 export type SessionSetModelArgs = SessionSetModelArgs_Serialize | SessionSetModelArgs_Deserialize;
 
 export type SessionSetModelArgs_Deserialize = {
-	model: Model_Deserialize,
+	model: ActiveModel_Deserialize,
 };
 
 export type SessionSetModelArgs_Serialize = {
-	model: Model_Serialize,
+	model: ActiveModel_Serialize,
 };
 
 export type SessionSetServiceTierArgs = {
@@ -5130,7 +5489,11 @@ export type SessionSteerArgs_Serialize = {
 	input: PromptInput_Serialize,
 };
 
-export type SessionThinkingResult = ThinkingLevel;
+export type SessionThinkingResult = SessionThinkingResult_Serialize | SessionThinkingResult_Deserialize;
+
+export type SessionThinkingResult_Deserialize = ThinkingLevel | null;
+
+export type SessionThinkingResult_Serialize = ThinkingLevel | null;
 
 /**  One tool as [`Session::tools`] lists it. */
 export type SessionToolInfo = SessionToolInfo_Serialize | SessionToolInfo_Deserialize;
@@ -5149,6 +5512,17 @@ export type SessionToolInfo_Deserialize = {
 	allowedInMode: boolean,
 	/**  Who registered it (`HostTool::origin`); `None` for built-ins and unlabeled host tools. */
 	origin?: string | null,
+	/**  Guidance lines contributed by this tool. */
+	promptGuidelines?: string[],
+	/**
+	 *  JSON Schema for top-level `structured_content`; `None` when the tool only emits
+	 *  structured output on nested calls.
+	 */
+	outputSchema?: Value | null,
+	/**  JSON Schema for nested (script) `structured_content` return values. */
+	nestedOutputSchema?: Value | null,
+	/**  Concurrency constraint (`Parallel` vs `Sequential`). */
+	executionMode: ExecutionMode,
 };
 
 /**  One tool as [`Session::tools`] lists it. */
@@ -5165,7 +5539,28 @@ export type SessionToolInfo_Serialize = {
 	allowedInMode: boolean,
 	/**  Who registered it (`HostTool::origin`); `None` for built-ins and unlabeled host tools. */
 	origin: string | null,
+	/**  Guidance lines contributed by this tool. */
+	promptGuidelines?: string[],
+	/**
+	 *  JSON Schema for top-level `structured_content`; `None` when the tool only emits
+	 *  structured output on nested calls.
+	 */
+	outputSchema?: Value,
+	/**  JSON Schema for nested (script) `structured_content` return values. */
+	nestedOutputSchema?: Value,
+	/**  Concurrency constraint (`Parallel` vs `Sequential`). */
+	executionMode: ExecutionMode,
 };
+
+export type SessionToolsForArgs = {
+	delivery: DeliveryMode,
+};
+
+export type SessionToolsForResult = SessionToolsForResult_Serialize | SessionToolsForResult_Deserialize;
+
+export type SessionToolsForResult_Deserialize = SessionToolInfo_Deserialize[];
+
+export type SessionToolsForResult_Serialize = SessionToolInfo_Serialize[];
 
 export type SessionToolsResult = SessionToolsResult_Serialize | SessionToolsResult_Deserialize;
 
@@ -5597,7 +5992,7 @@ export type SpawnContext_Deserialize = {
 	bash: BashAccess,
 	/**  The parent's effective write scope, under `mode`; the child's ceiling, never loosened below. */
 	writes?: WriteScope | null,
-	model: Model_Deserialize,
+	model: ActiveModel_Deserialize,
 	thinking: ThinkingLevel,
 	/**  The child's chosen service tier; it applies only on models that support it. */
 	serviceTier: ServiceTier,
@@ -5622,7 +6017,7 @@ export type SpawnContext_Serialize = {
 	bash: BashAccess,
 	/**  The parent's effective write scope, under `mode`; the child's ceiling, never loosened below. */
 	writes: WriteScope | null,
-	model: Model_Serialize,
+	model: ActiveModel_Serialize,
 	thinking: ThinkingLevel,
 	/**  The child's chosen service tier; it applies only on models that support it. */
 	serviceTier: ServiceTier,
@@ -6162,6 +6557,37 @@ export type TierOnModelChange = "reset" | "keep";
 
 export type ToolCall = ToolCall_Serialize | ToolCall_Deserialize;
 
+/**  Outcome of one standalone top-level tool execution via [`crate::Session::call_tool`]. */
+export type ToolCallOutcome = ToolCallOutcome_Serialize | ToolCallOutcome_Deserialize;
+
+/**  Outcome of one standalone top-level tool execution via [`crate::Session::call_tool`]. */
+export type ToolCallOutcome_Deserialize = {
+	callId: string,
+	/**  Effective tool name after dispatcher routing. */
+	name: string,
+	content: UserBlock[],
+	details?: Value | null,
+	structuredContent?: Value | null,
+	isError: boolean,
+	endRun: boolean,
+	durationMs: number,
+	entry: SeqEntry_Deserialize,
+};
+
+/**  Outcome of one standalone top-level tool execution via [`crate::Session::call_tool`]. */
+export type ToolCallOutcome_Serialize = {
+	callId: string,
+	/**  Effective tool name after dispatcher routing. */
+	name: string,
+	content: UserBlock[],
+	details?: Value,
+	structuredContent?: Value,
+	isError: boolean,
+	endRun: boolean,
+	durationMs: number,
+	entry: SeqEntry_Serialize,
+};
+
 export type ToolCall_Deserialize = {
 	id: string,
 	name: string,
@@ -6192,6 +6618,13 @@ export type ToolChoice = "auto" | "none";
 
 /**  Identifies one execution of a tool within an agent; unique per [`crate::Agent`]. */
 export type ToolInvocationId = number;
+
+/**  How tools (and mode `yield`) are invoked by the consumer of [`SessionGuidance`]. */
+export type ToolInvocationStyle = 
+/**  Tools are called directly by name (e.g. MCP `tools/call`). */
+"direct" | 
+/**  Deferred tools are called through `call {"tool": ..., "args": ...}` + `tool://<name>`. */
+"callEnvelope";
 
 export type ToolLimits = ToolLimits_Serialize | ToolLimits_Deserialize;
 
@@ -6716,6 +7149,8 @@ export type session_Deserialize = {
 	/**  The entry of `parent_session` the fork was taken at. */
 	forkedFrom?: EntryId | null,
 	spawn?: SpawnLink_Deserialize | null,
+	/**  Execution backend that owns this session (`native`, `driven`, or external driver). */
+	backend?: SessionBackend,
 };
 
 /**  Line 1 of a session file. */
@@ -6732,6 +7167,8 @@ export type session_Serialize = {
 	/**  The entry of `parent_session` the fork was taken at. */
 	forkedFrom?: EntryId,
 	spawn?: SpawnLink_Serialize,
+	/**  Execution backend that owns this session (`native`, `driven`, or external driver). */
+	backend: SessionBackend,
 };
 
 /**  A text block of a system message. */
@@ -6757,6 +7194,15 @@ export interface Session {
    */
   path(signal?: AbortSignal): Promise<SessionPathResult>;
   // withheld: id — the handle carries it as the `id` property
+  /**
+   * Which execution backend owns this session (`Native`, `Driven`, or `Driver`).
+   */
+  backend(signal?: AbortSignal): Promise<SessionBackendResult>;
+  /**
+   * Operations supported by this session's backend.
+   */
+  capabilities(signal?: AbortSignal): Promise<SessionCapabilitiesResult>;
+  // withheld: activeDriverRun — driver runtime handle
   /**
    * The spawn link of a child session; `None` for root sessions and forks.
    */
@@ -6832,10 +7278,16 @@ export interface Session {
    * entries. Reading it promotes nothing.
    */
   tools(signal?: AbortSignal): Promise<SessionToolsResult_Serialize>;
+  /**
+   * Tools this session exposes with descriptions/guidelines tailored to `delivery`.
+   */
+  toolsFor(delivery: SessionToolsForArgs["delivery"], signal?: AbortSignal): Promise<SessionToolsForResult_Serialize>;
+  // withheld: callTool — takes CancellationToken; see the wire method
+  // withheld: executeTool — host tool execution with explicit call id
   // withheld: schemes — live registry; scheme operations are on tools (e.g. parseUrl, exactUrl, locate, readFile)
   /**
    * The commands a host may offer: built-ins, modes, registered commands, then skills whose
-   * names none of those take.
+   * names none of those take, filtered by this session's capabilities.
    */
   commands(signal?: AbortSignal): Promise<SessionCommandsResult_Serialize>;
   /**
@@ -6882,26 +7334,41 @@ export interface Session {
    */
   dismiss(callId: SessionDismissArgs["callId"], signal?: AbortSignal): Promise<void>;
   /**
-   * The selected model.
+   * The selected model, if this backend has one (`None` on `Driven`).
    */
   model(signal?: AbortSignal): Promise<SessionModelResult_Serialize>;
   /**
-   * The thinking level applied to the selected model.
+   * The thinking level applied to the selected model, if any.
    */
-  thinking(signal?: AbortSignal): Promise<SessionThinkingResult>;
+  thinking(signal?: AbortSignal): Promise<SessionThinkingResult_Serialize>;
   /**
    * The chosen service tier; it applies only on models that support it.
    */
-  serviceTier(signal?: AbortSignal): Promise<SessionServiceTierResult>;
+  serviceTier(signal?: AbortSignal): Promise<SessionServiceTierResult_Serialize>;
   /**
-   * The tier requests are sent with on the selected model.
+   * The tier requests are sent with on the selected model, if applicable.
    */
-  effectiveServiceTier(signal?: AbortSignal): Promise<SessionEffectiveServiceTierResult>;
+  effectiveServiceTier(signal?: AbortSignal): Promise<SessionEffectiveServiceTierResult_Serialize>;
   /**
-   * Switches the model, clamping the thinking level to it: from the next request,
-   * immediately when no run is active.
+   * Models available on this session's backend: registry models on `Native`, live
+   * driver-advertised models (falling back to the host registry) on `Driver`, empty on `Driven`.
+   */
+  availableModels(signal?: AbortSignal): Promise<SessionAvailableModelsResult_Serialize>;
+  /**
+   * Thinking levels supported on this session's backend and current model.
+   */
+  availableThinking(signal?: AbortSignal): Promise<SessionAvailableThinkingResult>;
+  /**
+   * Switches the model within the current backend, clamping the thinking level to it:
+   * from the next request, immediately when no run is active. Cross-backend switches
+   * return `Error::CrossBackendSwitch`.
    */
   setModel(model: SessionSetModelArgs_Deserialize["model"], signal?: AbortSignal): Promise<void>;
+  /**
+   * Resolves a model selector (`provider/model`, `driver/model`, `@role`, or suffixes)
+   * and applies it within the current backend.
+   */
+  selectModel(selector: SessionSelectModelArgs["selector"], signal?: AbortSignal): Promise<void>;
   /**
    * Sets the thinking level, clamped to the model, from the next request (immediately when
    * no run is active); returns the level applied.
@@ -6936,7 +7403,8 @@ export interface Session {
   // withheld: setSchemes — replaces the host's own registrations; extensions register through their manifest
   // withheld: setTools — replaces the host's own registrations; extensions register through their manifest
   // withheld: setDefinitions — replaces the host's own registrations; extensions register through their manifest
-  // withheld: setLayer — replaces the host's own registrations; extensions register through their manifest
+  // withheld: setLayer — replaces a host composition layer; extensions register through their manifest
+  // withheld: removeLayer — removes a host composition layer; extensions register through their manifest
   // withheld: fork — lifecycle belongs to the host
   // withheld: prompt — records caller provenance; see the wire method
   // withheld: promptWith — records caller provenance; see the wire method
@@ -7019,6 +7487,10 @@ export interface Session {
    */
   entries(after?: SessionEntriesArgs_Deserialize["after"], limit?: SessionEntriesArgs_Deserialize["limit"], signal?: AbortSignal): Promise<SessionEntriesResult_Serialize>;
   /**
+   * Executes one top-level tool call directly through this session's tool pipeline.
+   */
+  callTool(name: SessionCallToolArgs["name"], arguments: SessionCallToolArgs["arguments"], signal?: AbortSignal): Promise<SessionCallToolResult_Serialize>;
+  /**
    * Takes a snapshot of the current live session state.
    */
   live(signal?: AbortSignal): Promise<SessionLiveResult_Serialize>;
@@ -7065,6 +7537,11 @@ export interface Session {
    * Renders a discovered skill with command arguments, including skills hidden from the model.
    */
   renderSkill(name: SessionRenderSkillArgs["name"], args: SessionRenderSkillArgs["args"], signal?: AbortSignal): Promise<SessionRenderSkillResult>;
+  /**
+   * Builds structured session guidance (unwrapped prompt sections and active mode) for
+   * MCP servers, external harness drivers, and host UIs without modifying session state.
+   */
+  guidance(opts: SessionGuidanceArgs_Deserialize["opts"], signal?: AbortSignal): Promise<SessionGuidanceResult_Serialize>;
   /**
    * Inspects local builder and recorded prompt state without rebuilding or I/O.
    */
@@ -7260,6 +7737,7 @@ export interface Tools {
 export interface Host {
   // withheld: builder — host construction
   // withheld: models — live registry; reached through the models object
+  // withheld: drivers — live registry; host manages external drivers
   // withheld: invoke — the dispatcher itself
   // withheld: invokeModels — the dispatcher itself
   // withheld: supervisor — live process handles; commands go through tools.runBash

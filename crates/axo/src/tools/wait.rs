@@ -14,7 +14,8 @@ use crate::jobs::{JobId, ReservedMessage, add_result_files, render_results};
 use crate::session::team::{TeamSeat, WaitGuard, mutual_wait};
 use crate::tools::SessionTools;
 
-const DESCRIPTION: &str = "Block until a background job (bg_N) or subagent (agent_N) reports or a message arrives, then return every pending result. Returns immediately when none is running; in a team, it fails when every running member is waiting. A steer interrupts the wait.";
+pub(crate) const DESCRIPTION: &str = "Block until a background job (bg_N) or subagent (agent_N) reports or a message arrives, then return every pending result. Returns immediately when none is running; in a team, it fails when every running member is waiting. A steer interrupts the wait.";
+pub(crate) const PULL_DESCRIPTION: &str = "Block until a background job (bg_N) or subagent (agent_N) reports, then return every pending result. Returns immediately when none is running.";
 const MAIL_ARRIVED: &str = "New messages arrived; they follow this result.";
 
 pub struct WaitTool {

@@ -8,10 +8,11 @@ use axo_agent::{AgentMessage, Replay};
 use axo_ai::{Message, UserBlock};
 use axo_macros::expose;
 
-use super::{ARTIFACTS_DIR, LOCAL_DIR, Selection, Session, SessionSetup};
+use super::driver::ActiveModel;
+use super::{ARTIFACTS_DIR, Engine, LOCAL_DIR, Selection, Session, SessionSetup};
 use crate::error::Error;
 use crate::input::PromptPart;
-use crate::recovery::{RecoveryPlan, plan_recovery};
+use crate::recovery::{RecoveryPlan, open_run, plan_recovery};
 use crate::store::{self, Entry, EntryBase, EntryId, Header, SeqEntry, project};
 use crate::tools::snapshots::SNAPSHOTS_DIR;
 use crate::tools::{self, SnapshotStore};
@@ -38,7 +39,8 @@ impl Session {
             thinking,
             tier,
         } = self.hooks.selection();
-        let (path, editable) = {
+        let caps = self.capabilities();
+        let (path, editable, is_leaf) = {
             let log = self.hooks.journal.view();
             let index: HashMap<&str, &SeqEntry> = log
                 .entries
@@ -75,20 +77,67 @@ impl Session {
                 }
                 entry => (entry.id(), None),
             };
+            let current_leaf = log
+                .projection
+                .path()
+                .last()
+                .and_then(|&idx| log.entries[idx].entry.id());
+            let is_leaf = editable.is_none() && next == current_leaf;
             let path = next.map_or_else(Vec::new, |id| {
                 store::path_to(&log.entries, id)
                     .into_iter()
                     .map(|index| log.entries[index].entry.clone())
                     .collect()
             });
-            (path, editable)
+            (path, editable, is_leaf)
         };
 
-        let header = Header::new(
+        if is_leaf {
+            if !caps.can_fork_leaf {
+                return Err(Error::UnsupportedByBackend {
+                    capability: "fork_leaf".into(),
+                    backend: self.hooks.backend.label(),
+                });
+            }
+        } else if !caps.can_fork_at_entry {
+            return Err(Error::UnsupportedByBackend {
+                capability: "fork_at_entry".into(),
+                backend: self.hooks.backend.label(),
+            });
+        }
+
+        let (driver_factory, forked_driver_state) = match &self.engine {
+            Engine::External(driver) => {
+                if !is_leaf {
+                    return Err(Error::UnsupportedByBackend {
+                        capability: "fork_at_entry".into(),
+                        backend: self.hooks.backend.label(),
+                    });
+                }
+                let driver_id = self
+                    .hooks
+                    .backend
+                    .driver_id()
+                    .ok_or_else(|| Error::DriverNotFound("unknown".into()))?;
+                let factory = self
+                    .inherited
+                    .drivers
+                    .get(driver_id)
+                    .ok_or_else(|| Error::DriverNotFound(driver_id.to_owned()))?;
+                // Keep fork_leaf before store.create so a failed driver fork leaves no
+                // orphaned fork file referencing the parent's DriverState.
+                let state = driver.fork_leaf(&self.hooks.inherited.cwd).await?;
+                (Some(factory), Some((driver_id.to_owned(), state)))
+            }
+            Engine::Native(_) | Engine::Driven => (None, None),
+        };
+
+        let mut header = Header::new(
             self.hooks.inherited.cwd.clone(),
             Some(self.hooks.path.clone()),
             Some(entry_id.clone()),
         );
+        header.backend = self.hooks.backend.clone();
         let session_id = header.id.clone();
         let mut writer = self.inherited.store.create(header).await?;
         let parent_dir = self.hooks.path.with_extension("");
@@ -113,20 +162,14 @@ impl Session {
             }
         };
         for entry in &path {
-            match &**entry {
-                Entry::Message { message, .. } => {
-                    add_records(&mut snapshots, &tools::message_file_records(message));
+            let records = entry.file_records();
+            if !records.is_empty() {
+                add_records(&mut snapshots, &records);
+            }
+            if let Entry::FileRestore { changes, .. } = &**entry {
+                for change in changes {
+                    add_change(&mut snapshots, change);
                 }
-                Entry::CustomMessage { details, .. } | Entry::NestedToolCall { details, .. } => {
-                    add_records(&mut snapshots, &tools::file_records_in(details.as_ref()));
-                }
-                Entry::JobEnd { files, .. } => add_records(&mut snapshots, files),
-                Entry::FileRestore { changes, .. } => {
-                    for change in changes {
-                        add_change(&mut snapshots, change);
-                    }
-                }
-                _ => {}
             }
         }
         copy_for_fork(
@@ -136,28 +179,39 @@ impl Session {
             snapshots,
         )
         .await;
-        let mut entries = Vec::with_capacity(path.len() + 1);
+        let mut entries = Vec::with_capacity(path.len() + 2);
         for entry in path {
             entries.push(writer.append(Arc::unwrap_or_clone(entry)).await?);
         }
         // A run open at the fork point continues nowhere: close it so opening the fork
         // does not try to recover it.
         let fork_projection = project(&entries, None);
-        let open = match plan_recovery(&entries, &fork_projection, &model, &|_| Replay::Never) {
-            RecoveryPlan::None | RecoveryPlan::Requeue { .. } => None,
-            RecoveryPlan::Finish {
-                run_id,
-                outcome,
-                reason,
-                ..
-            } => Some((run_id, outcome, reason)),
-            RecoveryPlan::Park { run_id, .. }
-            | RecoveryPlan::Resume { run_id, .. }
-            | RecoveryPlan::RecoverResponse { run_id, .. } => Some((
-                run_id,
-                store::RunOutcome::Interrupted,
-                Some("fork".to_owned()),
-            )),
+        let open = match model.as_ref().and_then(ActiveModel::as_registry) {
+            Some(native_model) => {
+                match plan_recovery(&entries, &fork_projection, native_model, &|_| Replay::Never) {
+                    RecoveryPlan::None | RecoveryPlan::Requeue { .. } => None,
+                    RecoveryPlan::Finish {
+                        run_id,
+                        outcome,
+                        reason,
+                        ..
+                    } => Some((run_id, outcome, reason)),
+                    RecoveryPlan::Park { run_id, .. }
+                    | RecoveryPlan::Resume { run_id, .. }
+                    | RecoveryPlan::RecoverResponse { run_id, .. } => Some((
+                        run_id,
+                        store::RunOutcome::Interrupted,
+                        Some("fork".to_owned()),
+                    )),
+                }
+            }
+            None => open_run(&entries, &fork_projection).map(|(_, run_id)| {
+                (
+                    run_id.clone(),
+                    store::RunOutcome::Interrupted,
+                    Some("fork".to_owned()),
+                )
+            }),
         };
         if let Some((run_id, outcome, reason)) = open {
             let parent = entries
@@ -178,6 +232,26 @@ impl Session {
                     .await?,
             );
         }
+        let driver_resume = if let Some((driver, state)) = forked_driver_state {
+            let parent = entries
+                .last()
+                .and_then(|last| last.entry.id())
+                .map(|id| EntryId(id.to_owned()));
+            let id = EntryId::generate(|id| entries.iter().any(|seq| seq.entry.id() == Some(id)));
+            entries.push(
+                writer
+                    .append(Entry::DriverState {
+                        base: EntryBase::new(id, parent),
+                        driver,
+                        state: state.clone(),
+                        last_dispatched_submission_id: None,
+                    })
+                    .await?,
+            );
+            Some(Some(state))
+        } else {
+            None
+        };
 
         let projection = project(&entries, None);
         let mut inherited = (*self.inherited).clone();
@@ -187,6 +261,9 @@ impl Session {
             inherited: Arc::new(inherited),
             layers,
             merged: None,
+            backend: self.hooks.backend.clone(),
+            driver_factory,
+            driver_resume,
             model,
             thinking,
             tier,

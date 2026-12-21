@@ -6,6 +6,7 @@ use std::sync::{Arc, PoisonError, Weak};
 use axo_agent::Tool;
 use axo_ai::{Model, ServiceTier, ThinkingLevel};
 
+use super::driver::ActiveModel;
 use super::modes::ModeYield;
 use super::selection::Selection;
 use super::{SessionEvent, SessionHooks};
@@ -14,17 +15,18 @@ use crate::context::modes::ModeSpec;
 use crate::error::Error;
 use crate::store::ReplySetup;
 
-/// The five values that shape one model request.
+/// The five values that shape one model request. `model`, `thinking`, and `service_tier`
+/// are `None` when the backend does not have them (for example `SessionBackend::Driven`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestSetup {
     /// The root persona's name, or the child's spec name.
     pub agent: Option<String>,
     pub mode: Option<String>,
-    pub model: Model,
-    pub thinking: ThinkingLevel,
+    pub model: Option<ActiveModel>,
+    pub thinking: Option<ThinkingLevel>,
     /// The chosen tier; the model applies it only where supported (`Model::effective_tier`).
-    pub service_tier: ServiceTier,
+    pub service_tier: Option<ServiceTier>,
 }
 
 /// What was last picked, and what requests run with. They differ while a run has not yet
@@ -45,7 +47,7 @@ pub(super) struct Setup {
 }
 
 impl Setup {
-    fn public(&self) -> RequestSetup {
+    pub(super) fn public(&self) -> RequestSetup {
         RequestSetup {
             agent: self.agent.as_ref().map(|spec| spec.name.clone()),
             mode: self.mode.as_ref().map(|spec| spec.name.clone()),
@@ -107,8 +109,18 @@ impl SessionHooks {
         self.setup().effective.selection.clone()
     }
 
-    pub(super) fn effective_model(&self) -> Model {
+    pub(super) fn effective_model(&self) -> Option<ActiveModel> {
         self.setup().effective.selection.model.clone()
+    }
+
+    /// The effective `axo-ai` registry model on native sessions; `None` on Driven/External.
+    pub(super) fn effective_registry_model(&self) -> Option<Model> {
+        self.setup()
+            .effective
+            .selection
+            .model
+            .as_ref()
+            .and_then(|model| model.as_registry().cloned())
     }
 
     pub(super) fn selected_mode(&self) -> Option<Arc<ModeSpec>> {
@@ -131,6 +143,11 @@ impl SessionHooks {
         self.setup().snapshot()
     }
 
+    pub(super) fn has_pending_setup(&self) -> bool {
+        let setup = self.setup();
+        setup.selected.public() != setup.effective.public()
+    }
+
     /// The effective persona and mode, for stamping a reply.
     pub(super) fn reply_setup(&self) -> ReplySetup {
         let setup = self.setup();
@@ -151,22 +168,24 @@ impl SessionHooks {
             *self
                 .registry_model
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) =
-                self.registry_definition(&setup.selected.selection.model);
+                .unwrap_or_else(PoisonError::into_inner) = setup
+                .selected
+                .selection
+                .model
+                .as_ref()
+                .and_then(|model| model.as_registry())
+                .and_then(|model| self.registry_definition(model));
         }
         setup.selected.public() != before
     }
 
-    /// Ends a setter: latches now when no run is active (publishing the new setup once);
+    /// Ends a setter: latches now when no turn run is active (publishing the new setup once);
     /// otherwise publishes the `changed` selection, which the run latches at its next request
-    /// or when it settles. Callers hold `selection_order`.
+    /// or when it settles. Uses `!is_run_active()` (NOT `!activity.running`) so host
+    /// maintenance claims such as `accept_result` and `restore_files` still latch immediately.
+    /// Callers hold `selection_order`.
     pub(super) async fn latch_or_publish(&self, changed: bool) -> Result<(), Error> {
-        let idle = self
-            .agent
-            .get()
-            .and_then(Weak::upgrade)
-            .is_some_and(|agent| !agent.is_running());
-        if idle {
+        if !self.is_run_active() {
             return self.latch_locked().await;
         }
         if changed {
@@ -174,6 +193,8 @@ impl SessionHooks {
             let _ = self
                 .events
                 .send(Arc::new(SessionEvent::Setup(setup.snapshot())));
+            drop(setup);
+            self.notify_driver_setup_changed();
         }
         Ok(())
     }
@@ -185,13 +206,12 @@ impl SessionHooks {
     }
 
     /// Copies the selected setup to the effective one. The only code that installs the
-    /// agent's model, thinking and tier, the persona's prompt and tools, and the tool-policy
-    /// scope. Callers hold `selection_order`.
+    /// native agent's model, thinking and tier, the persona's prompt and tools, and the
+    /// tool-policy scope. Callers hold `selection_order`.
     pub(super) async fn latch_locked(&self) -> Result<(), Error> {
-        let Some(agent) = self.agent.get().and_then(Weak::upgrade) else {
-            return Ok(());
-        };
-        self.follow_registry_locked().await?;
+        if self.backend.is_native() {
+            self.follow_registry_locked().await?;
+        }
         let (selected, effective) = {
             let setup = self.setup();
             (setup.selected.clone(), setup.effective.clone())
@@ -212,11 +232,6 @@ impl SessionHooks {
                 setup.yield_tool =
                     ModeYield::for_mode(setup.effective.mode.as_ref(), self.this.clone());
             }
-            if agent_changed || mode_changed || selection_changed {
-                let _ = self
-                    .events
-                    .send(Arc::new(SessionEvent::Setup(setup.snapshot())));
-            }
         }
         if let Some((shape, nested)) = reshaped {
             *self
@@ -227,17 +242,26 @@ impl SessionHooks {
             self.tools
                 .context
                 .reset(nested.root, nested.names, &nested.startup, &nested.seen);
+            let view = self.journal.view();
             self.tools
                 .context
-                .restore(&self.journal.view().projection.messages);
+                .restore_from_projection(&view.entries, &view.projection);
             self.prompt.rebuild();
         }
-        if selection_changed {
-            let selection = selected.selection;
+        if selection_changed && let Some(agent) = self.native_agent() {
+            let selection = &selected.selection;
             agent.set_selection(
-                model_changed.then(|| selection.model.clone()),
-                selection.thinking,
-                selection.tier,
+                model_changed
+                    .then(|| {
+                        selection
+                            .model
+                            .as_ref()
+                            .and_then(ActiveModel::as_registry)
+                            .cloned()
+                    })
+                    .flatten(),
+                selection.thinking.unwrap_or_default(),
+                selection.tier.unwrap_or_default(),
             );
         }
         if agent_changed || mode_changed {
@@ -257,16 +281,28 @@ impl SessionHooks {
                 true
             }
         };
+        let promoted = if self.backend.is_native() {
+            self.promote_requested()
+        } else {
+            false
+        };
         if restaged {
             self.restage();
             self.prompt.rebuild();
-        }
-        let promoted = self.promote_requested();
-        if agent_changed || promoted || (mode_changed && !restaged) {
+        } else if agent_changed || promoted || mode_changed {
             self.install_tools();
+        }
+        if agent_changed || mode_changed || selection_changed {
+            let setup = self.setup();
+            let _ = self
+                .events
+                .send(Arc::new(SessionEvent::Setup(setup.snapshot())));
         }
         if agent_changed || model_changed {
             self.emit_context();
+        }
+        if agent_changed || mode_changed || selection_changed || restaged {
+            self.notify_driver_setup_changed();
         }
         Ok(())
     }

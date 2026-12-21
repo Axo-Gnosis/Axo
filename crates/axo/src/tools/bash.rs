@@ -24,6 +24,12 @@ use crate::tools::{CommandRequest, SessionTools};
 /// pi `MAX_TIMEOUT_MS / 1000`.
 const MAX_TIMEOUT_SECONDS: f64 = 2_147_483.647;
 
+pub(crate) const PUSH_WHEN_USER_SENDS: &str = "when the user sends a message, continues in the background as a job (bg_N); set async to background it immediately.";
+pub(crate) const PUSH_OR_WHEN_USER_SENDS: &str = ", or when the user sends a message, continues in the background as a job (bg_N); set async to background it immediately.";
+pub(crate) const PULL_BACKGROUND_CLAUSE: &str = "continues in the background as a job (bg_N); set async to background it immediately, then call wait or read proc:// to retrieve its result.";
+pub(crate) const PUSH_GUIDELINE_MARKER: &str = "arrives automatically as a message";
+pub(crate) const PULL_GUIDELINE: &str = "Background jobs do not push results automatically in this session; call wait to block for finished jobs or read proc:// to check their status.";
+
 const GUIDELINES: &[Cow<'static, str>] = &[
     Cow::Borrowed(
         "Use bash for pipelines, counts, git, jq, builds and tests; use the file tools for viewing and searching files.",
@@ -73,7 +79,7 @@ impl BashTool {
             )
         };
         let description = format!(
-            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first), keeping the first {}KB and the last {}KB. If truncated, the full output is saved and its artifact:// URL is in the result. Optionally provide a timeout in seconds. A command still running {timed_promotion}when the user sends a message, continues in the background as a job (bg_N); set async to background it immediately.",
+            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first), keeping the first {}KB and the last {}KB. If truncated, the full output is saved and its artifact:// URL is in the result. Optionally provide a timeout in seconds. A command still running {timed_promotion}{PUSH_WHEN_USER_SENDS}",
             DEFAULT_MAX_BYTES / 1024,
             HEAD_BYTES / 1024,
             TAIL_BYTES / 1024,

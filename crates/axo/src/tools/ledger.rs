@@ -271,6 +271,41 @@ impl FileLedger {
             }
         }
     }
+
+    /// Replaces the record with what the projected branch shows this session saw, covering
+    /// both projected `AgentMessage`s (respecting compaction/edits) and non-omitted
+    /// `Entry::HostToolCall` entries. Observed command mutations (`ledger: None`) are skipped.
+    pub(crate) fn restore_from_projection(
+        &self,
+        entries: &[crate::store::SeqEntry],
+        projection: &crate::store::Projection,
+    ) {
+        let mut ledger = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        ledger.clear();
+        let mut insert_records = |records: Vec<crate::tools::FileRecord>| {
+            for record in records {
+                let Some(LedgerRecord { path, sha256, .. }) = record.ledger else {
+                    continue;
+                };
+                ledger.insert(
+                    file_key(Path::new(&path)),
+                    LedgerEntry { sha256, stat: None },
+                );
+            }
+        };
+        for source in &projection.sources {
+            if !source.messages.is_empty() {
+                for message in &projection.messages[source.messages.clone()] {
+                    insert_records(message_file_records(message));
+                }
+            } else if let Some(entry) = entries.get(source.entry_index)
+                && entry.entry.id().is_none_or(|id| !projection.is_omitted(id))
+                && matches!(*entry.entry, crate::store::Entry::HostToolCall { .. })
+            {
+                insert_records(entry.entry.file_records());
+            }
+        }
+    }
 }
 
 /// Wire key for `FileChange::key`: base64url (no padding) of the canonical path bytes.

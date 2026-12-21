@@ -1,7 +1,7 @@
 use std::sync::{Arc, MutexGuard, PoisonError};
 
-use axo_agent::Agent;
 use axo_macros::expose;
+use indexmap::IndexMap;
 
 use super::{Session, SessionHooks, SpawnHook, ToolPolicy, detached};
 use crate::commands::{self, RegisteredCommand};
@@ -30,21 +30,34 @@ pub struct Registrations {
     pub commands: Vec<RegisteredCommand>,
 }
 
-/// The host's own registrations and the layer applied after them.
+/// The host's own registrations and keyed composition layers applied after them
+/// (for example `"extensions"` and future MCP client layers).
 #[derive(Clone, Default)]
 pub(crate) struct Layers {
     pub host: Registrations,
-    pub layer: Registrations,
+    pub layers: IndexMap<String, Registrations>,
 }
 
 impl Layers {
-    /// The host's entries of one list followed by the layer's.
+    /// The host's entries of one list followed by each keyed layer's in insertion order.
     pub(crate) fn joined<T: Clone>(&self, of: impl Fn(&Registrations) -> &Vec<T>) -> Vec<T> {
         of(&self.host)
             .iter()
-            .chain(of(&self.layer))
+            .chain(self.layers.values().flat_map(|layer| of(layer).iter()))
             .cloned()
             .collect()
+    }
+
+    /// Definition sources in merge precedence order: layers (in insertion order), then host
+    /// (later entries win over earlier ones, and all win over files).
+    pub(crate) fn definitions_chain(&self) -> Vec<&Definitions> {
+        let mut chain: Vec<&Definitions> = self
+            .layers
+            .values()
+            .map(|layer| &layer.definitions)
+            .collect();
+        chain.push(&self.host.definitions);
+        chain
     }
 }
 
@@ -73,8 +86,8 @@ impl SessionHooks {
     /// Puts the joined policies, spawn hooks and commands of `layers` in their cells;
     /// returns the commands' diagnostics. Callers hold the `registrations` lock, so these
     /// writes land in the order the layers were stored.
-    fn apply_registrations(&self, agent: &Agent, layers: &Layers) -> Vec<Diagnostic> {
-        self.install_policies(agent, layers.joined(|r| &r.tool_policies));
+    fn apply_registrations(&self, layers: &Layers) -> Vec<Diagnostic> {
+        self.install_policies(layers.joined(|r| &r.tool_policies));
         *self
             .spawn_hooks
             .lock()
@@ -89,12 +102,32 @@ impl SessionHooks {
         *self.commands.lock().unwrap_or_else(PoisonError::into_inner) = commands;
         diagnostics
     }
+
+    fn rebuild_after_layer_change(&self) -> Vec<Diagnostic> {
+        let (_, definition_diagnostics) = self.stage_definitions();
+        let (sections, tools, command_diagnostics) = {
+            let layers = self.registrations();
+            let command_diagnostics = self.apply_registrations(&layers);
+            (
+                layers.joined(|r| &r.sections),
+                layers.joined(|r| &r.tools),
+                command_diagnostics,
+            )
+        };
+        self.stage_sections(sections);
+        let mut diagnostics = self.stage_tools(tools);
+        self.prompt.rebuild();
+        self.notify_driver_setup_changed();
+        diagnostics.extend(definition_diagnostics);
+        diagnostics.extend(command_diagnostics);
+        diagnostics
+    }
 }
 
 #[expose(block = SESSION_REGISTRATIONS, object = "session")]
 impl Session {
     /// Replaces the host's registered commands; returns the diagnostics of every registered
-    /// command, layer included (invalid, hidden or replaced names, hidden skills). Hosts pass
+    /// command, layers included (invalid, hidden or replaced names, hidden skills). Hosts pass
     /// commands again on reopen.
     #[ext(
         skip = "replaces the host's own registrations; extensions register through their manifest"
@@ -125,6 +158,7 @@ impl Session {
         };
         self.hooks.stage_sections(sections);
         self.hooks.prompt.rebuild();
+        self.hooks.notify_driver_setup_changed();
         Ok(())
     }
 
@@ -144,6 +178,7 @@ impl Session {
         };
         self.hooks.stage_sections(sections);
         self.hooks.prompt.rebuild();
+        self.hooks.notify_driver_setup_changed();
         Ok(())
     }
 
@@ -157,7 +192,7 @@ impl Session {
         let mut layers = self.hooks.registrations();
         layers.host.tool_policies = policies;
         self.hooks
-            .install_policies(&self.agent, layers.joined(|r| &r.tool_policies));
+            .install_policies(layers.joined(|r| &r.tool_policies));
         Ok(())
     }
 
@@ -189,12 +224,19 @@ impl Session {
         let _order = hooks.selection_order.lock().await;
         let joined = schemes
             .iter()
-            .chain(&hooks.registrations().layer.schemes)
+            .chain(
+                hooks
+                    .registrations()
+                    .layers
+                    .values()
+                    .flat_map(|layer| layer.schemes.iter()),
+            )
             .cloned()
             .collect();
         hooks.stage_schemes(joined)?;
         hooks.registrations().host.schemes = schemes;
         hooks.prompt.rebuild();
+        hooks.notify_driver_setup_changed();
         Ok(())
     }
 
@@ -225,13 +267,14 @@ impl Session {
             };
             let diagnostics = hooks.stage_tools(tools);
             hooks.prompt.rebuild();
+            hooks.notify_driver_setup_changed();
             Ok(diagnostics)
         })
         .await
     }
 
     /// Replaces the host's code-supplied definitions from the next request. File definitions
-    /// and the layer's keep their precedence. The selected persona and mode keep the copy they
+    /// and keyed layers keep their precedence. The selected persona and mode keep the copy they
     /// were selected with. Returns merge, skill and command diagnostics, then the tool shape's.
     /// Hosts pass definitions again on reopen.
     #[ext(
@@ -256,6 +299,7 @@ impl Session {
             if changed {
                 diagnostics.extend(hooks.restage());
                 hooks.prompt.rebuild();
+                hooks.notify_driver_setup_changed();
             } else {
                 diagnostics.extend(
                     hooks
@@ -273,47 +317,82 @@ impl Session {
         .await
     }
 
-    /// Replaces the layer over the host's registrations, and the layer's definitions, in one
-    /// pass. An invalid section name or an invalid or reserved scheme name rejects the whole
-    /// layer and changes nothing. Live children keep what they were spawned with. Returns the
-    /// new tool shape's diagnostics, then definition diagnostics, then those of every
-    /// registered command.
-    #[ext(
-        skip = "replaces the host's own registrations; extensions register through their manifest"
-    )]
-    pub async fn set_layer(&self, layer: Registrations) -> Result<Vec<Diagnostic>, Error> {
+    /// Inserts or replaces a named composition layer over the host's registrations in one
+    /// pass (e.g. `"extensions"`, `"mcp-client"`). An invalid key, section name, or scheme
+    /// name rejects the whole layer and changes nothing. Live children keep what they were
+    /// spawned with.
+    #[ext(skip = "replaces a host composition layer; extensions register through their manifest")]
+    pub async fn set_layer(
+        &self,
+        key: &str,
+        layer: Registrations,
+    ) -> Result<Vec<Diagnostic>, Error> {
         self.reject_child()?;
+        if key.is_empty() {
+            return Err(Error::InvalidInput("Layer key must not be empty".into()));
+        }
         check_sections(&layer.sections)?;
-        let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
+        let hooks = self.hooks.clone();
+        let key = key.to_owned();
         detached(async move {
             let _order = hooks.selection_order.lock().await;
-            // The only fallible stage goes first, so an error changes nothing.
-            let schemes = hooks
-                .registrations()
-                .host
-                .schemes
-                .iter()
-                .chain(&layer.schemes)
-                .cloned()
-                .collect();
-            hooks.stage_schemes(schemes)?;
-            hooks.registrations().layer = layer;
-            let (_, definition_diagnostics) = hooks.stage_definitions();
-            let (sections, tools, command_diagnostics) = {
-                let layers = hooks.registrations();
-                let command_diagnostics = hooks.apply_registrations(&agent, &layers);
-                (
-                    layers.joined(|r| &r.sections),
-                    layers.joined(|r| &r.tools),
-                    command_diagnostics,
-                )
+            // Validate and install schemes first so an error leaves existing layers untouched.
+            let schemes = {
+                let current = hooks.registrations();
+                let mut joined = current.host.schemes.clone();
+                let mut replaced = false;
+                for (existing_key, existing_layer) in &current.layers {
+                    if existing_key == &key {
+                        joined.extend(layer.schemes.iter().cloned());
+                        replaced = true;
+                    } else {
+                        joined.extend(existing_layer.schemes.iter().cloned());
+                    }
+                }
+                if !replaced {
+                    joined.extend(layer.schemes.iter().cloned());
+                }
+                joined
             };
-            hooks.stage_sections(sections);
-            let mut diagnostics = hooks.stage_tools(tools);
-            hooks.prompt.rebuild();
-            diagnostics.extend(definition_diagnostics);
-            diagnostics.extend(command_diagnostics);
-            Ok::<_, Error>(diagnostics)
+            hooks.stage_schemes(schemes)?;
+            hooks.registrations().layers.insert(key, layer);
+            Ok::<_, Error>(hooks.rebuild_after_layer_change())
+        })
+        .await
+    }
+
+    /// Removes a named composition layer previously installed with [`Self::set_layer`].
+    /// Removing an unknown key is a no-op.
+    #[ext(skip = "removes a host composition layer; extensions register through their manifest")]
+    pub async fn remove_layer(&self, key: &str) -> Result<Vec<Diagnostic>, Error> {
+        self.reject_child()?;
+        let hooks = self.hooks.clone();
+        let key = key.to_owned();
+        detached(async move {
+            let _order = hooks.selection_order.lock().await;
+            let present = hooks.registrations().layers.contains_key(&key);
+            if !present {
+                return Ok(Vec::new());
+            }
+            let schemes = {
+                let current = hooks.registrations();
+                current
+                    .host
+                    .schemes
+                    .iter()
+                    .chain(
+                        current
+                            .layers
+                            .iter()
+                            .filter(|(k, _)| *k != &key)
+                            .flat_map(|(_, l)| l.schemes.iter()),
+                    )
+                    .cloned()
+                    .collect()
+            };
+            hooks.stage_schemes(schemes)?;
+            hooks.registrations().layers.shift_remove(&key);
+            Ok::<_, Error>(hooks.rebuild_after_layer_change())
         })
         .await
     }

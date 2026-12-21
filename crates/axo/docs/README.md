@@ -1,6 +1,6 @@
 # axo Documentation
 
-`axo` is an embeddable, headless coding-agent harness core written in Rust across three core crates, `axo-ai`, `axo-agent`, and `axo`, plus the optional `axo-extensions` bridge for TypeScript/JavaScript providers and session capabilities under supervised Bun runners.
+`axo` is an embeddable, headless coding-agent harness core written in Rust across three core crates (`axo-ai`, `axo-agent`, and `axo`), first-class protocol crates (`axo-mcp` and `axo-acp`), and the optional `axo-extensions` bridge for TypeScript/JavaScript providers and session capabilities under supervised Bun runners.
 
 This directory documents the implemented behavior and public APIs of the workspace. It lives inside the `axo` crate: this index and the documents it lists are compiled into the binary. When the host sets `AxoBuilder::cache_dir`, they are written to `<cache_dir>/docs/` and reached at runtime through `axo://README.md`, which the `docs` system-prompt section points to; without a cache directory or on write failure, neither the section nor the scheme exists (see [Bundled documentation](prompts-and-context.md#bundled-documentation-docs)).
 

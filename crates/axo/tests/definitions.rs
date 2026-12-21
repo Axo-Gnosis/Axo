@@ -210,7 +210,12 @@ async fn teams_validate_against_the_merged_agents() {
     let dir = tempdir().unwrap();
     let axo = common::host(dir.path(), vec![]).await.axo;
     let mut opts = options(dir.path());
-    opts.layer.definitions.teams.push(crew("ghost"));
+    opts.layers
+        .entry("test".into())
+        .or_default()
+        .definitions
+        .teams
+        .push(crew("ghost"));
     let session = axo.create_session(opts).await.unwrap();
     assert!(
         session
@@ -340,7 +345,11 @@ async fn precedence_files_layer_host() {
     let host = common::host(dir.path(), vec![]).await;
     host.config.user.lock().unwrap().layer.agent_roots = vec![root];
     let mut opts = options(dir.path());
-    opts.layer.definitions.agents = vec![agent("a", "layer"), agent("b", "layer")];
+    opts.layers
+        .entry("test".into())
+        .or_default()
+        .definitions
+        .agents = vec![agent("a", "layer"), agent("b", "layer")];
     opts.host.definitions.agents = vec![agent("b", "host"), agent("c", "host")];
     let session = host.axo.create_session(opts).await.unwrap();
     let defs = session.agents();

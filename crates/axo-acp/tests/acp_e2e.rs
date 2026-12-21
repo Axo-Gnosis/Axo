@@ -1,0 +1,2045 @@
+//! End-to-end offline tests for `crates/axo-acp` against a self-contained pure-Rust fake ACP
+//! stdio server (re-executed via `--fake-acp-server`) that speaks ACP v1 JSON-RPC over stdio
+//! AND makes real Streamable HTTP `POST /mcp` tool calls back into `LoopbackMcpServer`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axo::{
+    Axo, ChangeScope, ConfigLayer, ConfigSource, DriverInitContext, DriverModel, Entry, EntryId,
+    Error as AxoError, GuidanceOptions, JsonlStore, ModeSpec, ProjectAccess, RecoveryPolicy,
+    SessionBackend, SessionEvent, SessionOptions, SideRequest, SideUpdate, StaticEnv, UserConfig,
+};
+use axo_acp::{
+    AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AcpRunBridge, BuiltinToolPolicy,
+    ConversationRole, GenericAcpAdapter, HookBridge,
+};
+use axo_agent::{AgentEvent, AgentMessage, CancelReason, RunOutcome};
+use axo_ai::{
+    FileCredentialStore, Message, Models, ModelsConfig, ModelsOptions, StopReason, ThinkingLevel,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+const FAKE_SERVER_ARG: &str = "--fake-acp-server";
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == FAKE_SERVER_ARG) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fake ACP runtime");
+        return runtime.block_on(run_fake_acp_server());
+    }
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
+            println!("acp_e2e: test");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+
+    runtime.block_on(async {
+        test_multi_round_mcp_tools_ledger_changes_and_usage().await;
+        println!("acp_e2e: multi_round_mcp_tools_ledger_changes_and_usage ... ok");
+
+        test_permission_policy_fs_and_terminal_callbacks().await;
+        println!("acp_e2e: permission_policy_fs_and_terminal_callbacks ... ok");
+
+        test_model_and_thinking_config_switching().await;
+        println!("acp_e2e: model_and_thinking_config_switching ... ok");
+
+        test_fork_side_and_resume_with_new_mcp_port().await;
+        println!("acp_e2e: fork_side_and_resume_with_new_mcp_port ... ok");
+
+        test_abort_cancel_and_strict_shutdown_order().await;
+        println!("acp_e2e: abort_cancel_and_strict_shutdown_order ... ok");
+
+        test_hook_bridge_and_session_cwd_isolation().await;
+        println!("acp_e2e: hook_bridge_and_session_cwd_isolation ... ok");
+
+        test_side_model_override_and_error_close().await;
+        println!("acp_e2e: side_model_override_and_error_close ... ok");
+
+        test_late_axo_mcp_flip_and_drop_thought_option().await;
+        println!("acp_e2e: late_axo_mcp_flip_and_drop_thought_option ... ok");
+    });
+
+    ExitCode::SUCCESS
+}
+
+async fn within<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::time::timeout(TEST_TIMEOUT, fut)
+        .await
+        .expect("test operation timed out")
+}
+
+struct MinimalConfig {
+    user: UserConfig,
+}
+
+impl ConfigSource for MinimalConfig {
+    fn user(&self) -> Result<UserConfig, AxoError> {
+        Ok(self.user.clone())
+    }
+
+    fn project(&self, _cwd: &Path) -> Result<ConfigLayer, AxoError> {
+        Ok(ConfigLayer::default())
+    }
+}
+
+fn fake_models() -> Vec<DriverModel> {
+    vec![
+        DriverModel {
+            driver: "fake-acp".into(),
+            id: "alpha".into(),
+            name: "Alpha Model".into(),
+            context_window: Some(128_000),
+            thinking_levels: vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ],
+        },
+        DriverModel {
+            driver: "fake-acp".into(),
+            id: "beta".into(),
+            name: "Beta Model".into(),
+            context_window: Some(256_000),
+            thinking_levels: vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ],
+        },
+    ]
+}
+
+async fn build_test_host_with_adapter(
+    dir: &Path,
+    adapter: Arc<dyn AcpAdapter>,
+) -> (Arc<Axo>, PathBuf) {
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let models_config = ModelsConfig::parse_jsonc(
+        &json!({
+            "providers": {
+                "test": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "models": [{ "id": "m" }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let models = Arc::new(
+        Models::load(ModelsOptions {
+            http_client: None,
+            websocket_client: None,
+            cache_dir: None,
+            config: models_config,
+            extended_context: false,
+            credentials: Arc::new(FileCredentialStore::new(dir.join("auth.json"))),
+        })
+        .await
+        .unwrap(),
+    );
+    let config = Arc::new(MinimalConfig {
+        user: UserConfig {
+            layer: ConfigLayer {
+                origin: "user".into(),
+                settings: Some(json!({})),
+                ..Default::default()
+            },
+            context_files: vec![],
+        },
+    });
+
+    let axo = Axo::builder(models, Arc::new(JsonlStore::new(dir.join("sessions"))))
+        .config(config)
+        .cache_dir(dir.join("cache"))
+        .driver(Arc::new(AcpDriverFactory::new(adapter)))
+        .unwrap()
+        .build();
+
+    (Arc::new(axo), work)
+}
+
+async fn build_test_host(
+    dir: &Path,
+    state_dir: &Path,
+    policy: BuiltinToolPolicy,
+) -> (Arc<Axo>, PathBuf) {
+    std::fs::create_dir_all(state_dir).unwrap();
+    let exe = std::env::current_exe().expect("test exe path");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_ACP_STATE_DIR".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+    );
+    let adapter = GenericAcpAdapter::new("fake-acp", "Fake ACP", exe)
+        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
+        .with_env(env)
+        .with_builtin_policy(policy)
+        .with_models(fake_models());
+    build_test_host_with_adapter(dir, Arc::new(adapter)).await
+}
+
+fn last_assistant_reply(entries: &[axo::SeqEntry]) -> String {
+    axo::project(entries, None)
+        .messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            AgentMessage::Llm(Message::Assistant(a)) => Some(a.text()),
+            _ => None,
+        })
+        .expect("assistant reply")
+}
+
+fn session_opts(work: &Path, model: Option<&str>) -> SessionOptions {
+    SessionOptions {
+        cwd: work.to_path_buf(),
+        backend: None,
+        model: model.map(str::to_owned),
+        project_access: Some(ProjectAccess::Trust),
+        exec_env: Some(Arc::new(StaticEnv::host())),
+        ..Default::default()
+    }
+}
+
+// ============================================================================
+// End-to-End Tests
+// ============================================================================
+
+async fn test_multi_round_mcp_tools_ledger_changes_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.backend(),
+        SessionBackend::Driver {
+            driver: "fake-acp".into()
+        }
+    );
+
+    let mut events = session.subscribe();
+    let outcome = within(session.prompt("scenario:multi_round"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+
+    // Check file was written via real MCP `write` tool.
+    let target = work.join("hello.txt");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "from-mcp\n");
+
+    // Verify incremental per-round commits, zero duplicate ToolExecutionStart events, and
+    // exact 1-to-1 call_id correlation across ToolExecutionStart, Assistant ToolCall,
+    // ToolResult, and JobReceipt (whether ACP stdout or loopback HTTP arrived first).
+    let mut tool_starts = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let SessionEvent::Agent(AgentEvent::ToolExecutionStart { call_id, name, .. }) = &*ev {
+            tool_starts.push((call_id.clone(), name.clone()));
+        }
+    }
+    let tool_names: Vec<&str> = tool_starts.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(
+        tool_names,
+        vec!["write", "read", "bash", "wait"],
+        "axo-mcp calls must emit ToolExecutionStart exactly once per call: {tool_starts:?}"
+    );
+
+    let attached = session.attach(None).await;
+    let msgs = axo::project(&attached.missed, None).messages;
+
+    // Verify all 4 rounds committed incrementally with strict Assistant -> ToolResult adjacency
+    // using the exact correlated call_ids emitted in ToolExecutionStart.
+    for (id, name) in &tool_starts {
+        let pos = msgs
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    AgentMessage::Llm(Message::Assistant(a))
+                        if a.tool_calls().any(|c| c.id == *id && c.name == *name)
+                )
+            })
+            .unwrap_or_else(|| panic!("missing Assistant ToolCall {id}/{name}"));
+        match &msgs[pos + 1] {
+            AgentMessage::Llm(Message::ToolResult(r)) => {
+                assert_eq!(r.tool_call_id, *id);
+                assert_eq!(r.tool_name, *name);
+                assert!(!r.is_error, "tool {name} errored: {:?}", r.content);
+                if name == "write" || name == "read" || name == "bash" {
+                    assert!(
+                        r.details.is_some(),
+                        "commit_round must preserve tool details for {name}"
+                    );
+                }
+            }
+            other => panic!("expected ToolResult right after {id}, got {other:?}"),
+        }
+    }
+
+    // Verify final reply text contains the background job output from `wait`!
+    let last_text = msgs
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            AgentMessage::Llm(Message::Assistant(a)) if a.stop_reason == StopReason::Stop => {
+                Some(a.text())
+            }
+            _ => None,
+        })
+        .expect("final assistant message");
+    assert!(
+        last_text.contains("bg-done"),
+        "final reply must include wait output: {last_text}"
+    );
+
+    // Verify JobReceipt was settled with the exact correlated call_id for bash(async) -> bg_1.
+    let bash_call_id = &tool_starts[2].0;
+    assert!(attached.missed.iter().any(|seq| matches!(
+        &*seq.entry,
+        Entry::JobReceipt { call_id, admitted_jobs, .. }
+            if call_id == bash_call_id && admitted_jobs.iter().any(|j| j == "bg_1")
+    )));
+
+    // Verify collect_changes sees the MCP-written file through FileRecord/details.files!
+    let changes = within(session.collect_changes(ChangeScope::Session))
+        .await
+        .unwrap();
+    assert!(
+        changes
+            .changes
+            .iter()
+            .any(|f| f.change.path.ends_with("hello.txt")),
+        "collect_changes missed MCP-written hello.txt: {:?}",
+        changes.changes
+    );
+
+    // Verify FileLedger freshness: another write replacing hello.txt via call_tool works cleanly.
+    let replace = within(
+        session.call_tool(
+            "write",
+            json!({"path": target.to_string_lossy(), "content": "replaced\n"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !replace.is_error,
+        "FileLedger should know hello.txt: {replace:?}"
+    );
+
+    // Verify Usage and ContextUsage and SessionInfo title.
+    let ctx = attached.live.context.expect("context usage reported");
+    assert_eq!(ctx.tokens, 4200);
+    assert_eq!(ctx.window, 128_000);
+    assert!(attached.missed.iter().any(|seq| matches!(
+        &*seq.entry,
+        Entry::SessionInfo { name: Some(name), .. } if name == "Multi-round Demo"
+    )));
+    let usage = axo::project(&attached.missed, None)
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            AgentMessage::Llm(Message::Assistant(a)) => Some(&a.usage),
+            _ => None,
+        })
+        .fold(axo_ai::Usage::default(), |mut acc, u| {
+            acc += u;
+            acc
+        });
+    assert_eq!(usage.input, 100);
+    assert_eq!(usage.output, 50);
+    assert_eq!(usage.total_tokens, 150);
+
+    within(session.shutdown()).await;
+}
+
+async fn test_permission_policy_fs_and_terminal_callbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+
+    let outcome = within(session.prompt("scenario:permissions_and_fs"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+
+    let attached = session.attach(None).await;
+    let reply = last_assistant_reply(&attached.missed);
+
+    assert!(reply.contains("mcp_perm=allow_once"), "reply: {reply}");
+    assert!(reply.contains("builtin_perm=reject_once"), "reply: {reply}");
+    assert!(reply.contains("fs_line2=second-line\n"), "reply: {reply}");
+    assert!(reply.contains("term_exit=0"), "reply: {reply}");
+    assert!(reply.contains("term_out=term-hello"), "reply: {reply}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("cb.txt")).unwrap(),
+        "first-line\nsecond-line\nthird-line\n"
+    );
+
+    within(session.shutdown()).await;
+}
+
+async fn test_model_and_thinking_config_switching() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    assert_eq!(session.model().unwrap().id(), "alpha");
+
+    within(session.select_model("fake-acp/beta:high"))
+        .await
+        .unwrap();
+    assert_eq!(session.model().unwrap().id(), "beta");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+
+    within(session.set_thinking(ThinkingLevel::Medium))
+        .await
+        .unwrap();
+    assert_eq!(session.thinking(), Some(ThinkingLevel::Medium));
+
+    let outcome = within(session.prompt("scenario:echo_config"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+
+    let attached = session.attach(None).await;
+    let reply = last_assistant_reply(&attached.missed);
+    assert!(reply.contains("model=beta"), "reply: {reply}");
+    assert!(reply.contains("thought=medium"), "reply: {reply}");
+
+    within(session.shutdown()).await;
+}
+
+async fn test_fork_side_and_resume_with_new_mcp_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    std::fs::write(work.join("seed.txt"), "seed-content\n").unwrap();
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/beta:high"))))
+        .await
+        .unwrap();
+    assert_eq!(session.model().unwrap().id(), "beta");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+
+    let outcome = within(session.prompt("scenario:echo_config"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+
+    // 1. side() streams chunks via session/fork -> prompt -> close and ignores SessionInfoUpdate.
+    let mut events = session.subscribe();
+    let side = within(session.side(SideRequest {
+        prompt: "scenario:side".into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(side.text, "side-chunk-1 side-chunk-2");
+    let mut deltas = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let SessionEvent::Side {
+            update: SideUpdate::Delta { text },
+            ..
+        } = &*ev
+        {
+            deltas.push(text.clone());
+        }
+    }
+    assert_eq!(deltas, vec!["side-chunk-1 ", "side-chunk-2"]);
+    let after_side = session.attach(None).await.missed;
+    assert!(
+        !after_side.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::SessionInfo { name: Some(n), .. } if n.contains("SHOULD NOT OVERWRITE")
+        )),
+        "side() must ignore SessionInfoUpdate from side fork"
+    );
+
+    // 2. fork_leaf calls session/fork and produces a live forked Session with its own ACP session id.
+    let leaf_id = EntryId(after_side.last().unwrap().entry.id().unwrap().to_owned());
+    let forked = within(session.fork(&leaf_id)).await.unwrap().session;
+    let fork_outcome = within(forked.prompt("scenario:echo_config")).await.unwrap();
+    assert_eq!(fork_outcome, RunOutcome::Done);
+    let fork_entries = forked.attach(None).await.missed;
+    let fork_reply = last_assistant_reply(&fork_entries);
+    assert!(
+        fork_reply.contains("session=fork_"),
+        "fork reply: {fork_reply}"
+    );
+    assert!(
+        fork_reply.contains("seed-content"),
+        "fork MCP failed: {fork_reply}"
+    );
+    within(forked.shutdown()).await;
+
+    // 3. Shutdown main session, then reopen -> exercises session/resume with a brand-new loopback
+    //    MCP port AND re-applying model=beta + thought_level=high!
+    let saved_path = session.path().to_path_buf();
+    within(session.shutdown()).await;
+    drop(session);
+
+    let reopened = within(axo.open_session(
+        &saved_path,
+        SessionOptions {
+            model: None,
+            recovery: RecoveryPolicy::Resume,
+            ..session_opts(&work, None)
+        },
+    ))
+    .await
+    .unwrap();
+    let resume_outcome = within(reopened.prompt("scenario:echo_config"))
+        .await
+        .unwrap();
+    assert_eq!(resume_outcome, RunOutcome::Done);
+    let resumed_entries = reopened.attach(None).await.missed;
+    let resumed_reply = last_assistant_reply(&resumed_entries);
+    assert!(
+        resumed_reply.contains("resumed=true"),
+        "expected session/resume to succeed: {resumed_reply}"
+    );
+    assert!(
+        resumed_reply.contains("model=beta"),
+        "resume must re-apply saved model: {resumed_reply}"
+    );
+    assert!(
+        resumed_reply.contains("thought=high"),
+        "resume must re-apply saved thinking: {resumed_reply}"
+    );
+    assert!(
+        resumed_reply.contains("seed-content"),
+        "resumed session must work with new loopback MCP port: {resumed_reply}"
+    );
+    within(reopened.shutdown()).await;
+    drop(reopened);
+
+    // 4. Delete fake ACP server's remote session store, reopen again -> verifies clean fallback
+    //    from failed session/resume to fresh session/new!
+    std::fs::remove_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let fallback = within(axo.open_session(
+        &saved_path,
+        SessionOptions {
+            model: None,
+            recovery: RecoveryPolicy::Resume,
+            ..session_opts(&work, None)
+        },
+    ))
+    .await
+    .unwrap();
+    let fb_outcome = within(fallback.prompt("scenario:echo_config"))
+        .await
+        .unwrap();
+    assert_eq!(fb_outcome, RunOutcome::Done);
+    let fb_entries = fallback.attach(None).await.missed;
+    let fb_reply = last_assistant_reply(&fb_entries);
+    assert!(
+        fb_reply.contains("resumed=false"),
+        "missing remote session must fall back to fresh session/new: {fb_reply}"
+    );
+    within(fallback.shutdown()).await;
+}
+
+async fn test_abort_cancel_and_strict_shutdown_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    let session = Arc::new(
+        within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+            .await
+            .unwrap(),
+    );
+
+    let mut events = session.subscribe();
+    let prompt_task = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.prompt("scenario:hang_cancel").await }
+    });
+
+    // Wait until partial assistant delta arrives before calling abort().
+    within(async {
+        loop {
+            match events.recv().await {
+                Ok(ev)
+                    if matches!(
+                        &*ev,
+                        SessionEvent::Agent(AgentEvent::MessageUpdate {
+                            event: axo_ai::AssistantEvent::TextDelta { delta, .. }
+                        }) if delta.contains("partial before abort")
+                    ) =>
+                {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("event stream closed before partial delta"),
+            }
+        }
+    })
+    .await;
+
+    session.abort();
+    let outcome = within(prompt_task).await.unwrap().unwrap();
+    assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
+
+    let attached = session.attach(None).await;
+    let aborted = axo::project(&attached.missed, None)
+        .messages
+        .into_iter()
+        .rev()
+        .find_map(|m| match m {
+            AgentMessage::Llm(Message::Assistant(a)) => Some(a),
+            _ => None,
+        })
+        .expect("aborted partial assistant message");
+    assert_eq!(aborted.stop_reason, StopReason::Aborted);
+    assert!(
+        aborted.text().contains("partial before abort"),
+        "partial text should be flushed: {}",
+        aborted.text()
+    );
+
+    // Shutdown cleanly: fake ACP server probes loopback MCP right before exiting to prove
+    // LoopbackMcpServer stays alive until after the ACP child exits!
+    within(session.shutdown()).await;
+
+    let probe = std::fs::read_to_string(state_dir.join("shutdown_probe.txt"))
+        .expect("fake ACP server should write shutdown_probe.txt before exit");
+    assert_eq!(
+        probe.trim(),
+        "mcp_alive=200",
+        "LoopbackMcpServer must stay alive until ACP subprocess exits (got {probe:?})"
+    );
+}
+
+struct RecordingHookBridge {
+    events: Arc<Mutex<Vec<String>>>,
+    main_bridge: Arc<Mutex<Option<Arc<AcpRunBridge>>>>,
+}
+
+#[async_trait]
+impl HookBridge for RecordingHookBridge {
+    fn env(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([("FAKE_HOOK_BRIDGE_TOKEN".into(), "bridge-secret".into())])
+    }
+
+    fn register_conversation(&self, conversation_id: String, role: ConversationRole) {
+        match role {
+            ConversationRole::Main(bridge) => {
+                *self.main_bridge.lock().unwrap() = Some(bridge);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("reg_main:{conversation_id}"));
+            }
+            ConversationRole::Side(side_id) => {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("reg_side:{conversation_id}:{side_id}"));
+            }
+        }
+    }
+
+    fn unregister_conversation(&self, conversation_id: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("unreg:{conversation_id}"));
+    }
+
+    async fn shutdown(&self) {
+        self.events.lock().unwrap().push("shutdown".into());
+    }
+}
+
+struct IsolatedCwdAdapter {
+    inner: GenericAcpAdapter,
+    isolated_cwd: PathBuf,
+    bridge: Arc<RecordingHookBridge>,
+}
+
+#[async_trait]
+impl AcpAdapter for IsolatedCwdAdapter {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    async fn start_hook_bridge(
+        &self,
+        _cx: &DriverInitContext,
+    ) -> Result<Option<Arc<dyn HookBridge>>, AxoError> {
+        Ok(Some(Arc::clone(&self.bridge) as Arc<dyn HookBridge>))
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, AxoError> {
+        let mut spec = self.inner.prepare_launch(cx, mcp, hook_env).await?;
+        spec.session_cwd = Some(self.isolated_cwd.clone());
+        Ok(spec)
+    }
+}
+
+async fn test_hook_bridge_and_session_cwd_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let isolated = dir.path().join("isolated-empty");
+    std::fs::create_dir_all(&isolated).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let main_bridge = Arc::new(Mutex::new(None));
+    let hook_bridge = Arc::new(RecordingHookBridge {
+        events: Arc::clone(&events),
+        main_bridge: Arc::clone(&main_bridge),
+    });
+
+    let exe = std::env::current_exe().expect("test exe path");
+    let inner = GenericAcpAdapter::new("iso-acp", "Isolated ACP", exe)
+        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
+        .with_env(BTreeMap::from([(
+            "FAKE_ACP_STATE_DIR".to_owned(),
+            state_dir.to_string_lossy().into_owned(),
+        )]))
+        .with_models(vec![DriverModel {
+            driver: "iso-acp".into(),
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            context_window: Some(128_000),
+            thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::Low],
+        }]);
+    let adapter = Arc::new(IsolatedCwdAdapter {
+        inner,
+        isolated_cwd: isolated.clone(),
+        bridge: Arc::clone(&hook_bridge),
+    });
+
+    let (axo, work) = build_test_host_with_adapter(dir.path(), adapter).await;
+
+    let mut opts = session_opts(&work, Some("iso-acp/alpha"));
+    opts.host.definitions.modes.push(ModeSpec {
+        name: "plan".into(),
+        description: "Plan".into(),
+        body: "Plan carefully.".into(),
+        ..Default::default()
+    });
+    let session = within(axo.create_session(opts)).await.unwrap();
+    assert!(
+        session.capabilities().can_steer_mid_turn,
+        "hook bridge enables mid-turn steering capability"
+    );
+
+    let bridge = main_bridge
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("main conversation registered on HookBridge");
+    assert!(!bridge.tool_catalog().is_empty());
+    assert!(
+        bridge
+            .guidance(GuidanceOptions::default())
+            .render()
+            .contains(&*work.to_string_lossy())
+    );
+
+    // Mode switch marks setup dirty via SessionDriver::notify_setup_changed.
+    assert!(!bridge.take_setup_dirty());
+    within(session.set_mode(Some("plan"))).await.unwrap();
+    assert!(bridge.take_setup_dirty());
+    assert!(!bridge.take_setup_dirty());
+
+    // PreToolUse FIFO CallIdResolver returns exact enqueued toolCallId deterministically.
+    let expected_args = json!({ "path": "demo.txt" }).as_object().cloned().unwrap();
+    bridge.enqueue_pre_tool_use(
+        "pre_hook_tc_99".into(),
+        "read".into(),
+        expected_args.clone(),
+    );
+    assert_eq!(
+        bridge.call_id_resolver().resolve("read", &expected_args),
+        Some("pre_hook_tc_99".to_owned())
+    );
+
+    // Verify ACP session received `isolated_cwd` and `FAKE_HOOK_BRIDGE_TOKEN` env var.
+    let outcome = within(session.prompt("scenario:echo_env_cwd"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+    let entries = session.attach(None).await.missed;
+    let reply = last_assistant_reply(&entries);
+    assert!(
+        reply.contains(&format!("cwd={}", isolated.display())),
+        "expected isolated session_cwd, got: {reply}"
+    );
+    assert!(
+        reply.contains("hook_token=bridge-secret"),
+        "expected hook bridge env var, got: {reply}"
+    );
+
+    // Side fork registers as ConversationRole::Side and unregisters cleanly.
+    let side = within(session.side(SideRequest {
+        prompt: "scenario:side".into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(side.text, "side-chunk-1 side-chunk-2");
+
+    within(session.shutdown()).await;
+
+    let log = events.lock().unwrap().clone();
+    assert!(log.iter().any(|e| e.starts_with("reg_main:")), "{log:?}");
+    assert!(
+        log.iter().any(|e| e.starts_with("reg_side:fork_")),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|e| e.starts_with("unreg:fork_")), "{log:?}");
+    assert!(log.iter().any(|e| e.starts_with("unreg:sess_")), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("shutdown"), "{log:?}");
+}
+
+async fn test_side_model_override_and_error_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/beta:high"))))
+        .await
+        .unwrap();
+    assert_eq!(session.model().unwrap().id(), "beta");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+
+    // 1. Side question overrides both model and thinking on the forked session without mutating
+    //    the parent session's active selection or config snapshot.
+    let side = within(session.side(SideRequest {
+        prompt: "scenario:side_echo_config".into(),
+        model: Some("fake-acp/alpha:low".into()),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert!(
+        side.text.contains("model=alpha thought=low"),
+        "expected side fork to switch to alpha/low, got: {}",
+        side.text
+    );
+    assert_eq!(session.model().unwrap().id(), "beta");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+
+    let entries = session.attach(None).await.missed;
+    let recorded_side_model = entries.iter().rev().find_map(|seq| match &*seq.entry {
+        Entry::Side { model, .. } => Some(model.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        recorded_side_model.as_deref(),
+        Some("alpha"),
+        "Entry::Side.model should record the answering driver model id"
+    );
+
+    // 2. Confirm parent ACP session still reports beta/high.
+    let outcome = within(session.prompt("scenario:echo_config"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+    let reply = last_assistant_reply(&session.attach(None).await.missed);
+    assert!(reply.contains("model=beta"), "reply: {reply}");
+    assert!(reply.contains("thought=high"), "reply: {reply}");
+
+    // 3. Error on side prompt still closes the forked session via session/close.
+    let err = within(session.side(SideRequest {
+        prompt: "scenario:side_error".into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("synthetic side failure"),
+        "unexpected error: {err}"
+    );
+    let closed_log = std::fs::read_to_string(state_dir.join("closed_sessions.log")).unwrap();
+    let closed_count = closed_log
+        .lines()
+        .filter(|l| l.starts_with("fork_"))
+        .count();
+    assert_eq!(
+        closed_count, 2,
+        "expected both succeeded and errored side forks to call session/close: {closed_log:?}"
+    );
+
+    within(session.shutdown()).await;
+}
+
+async fn test_late_axo_mcp_flip_and_drop_thought_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let (axo, work) = build_test_host(dir.path(), &state_dir, BuiltinToolPolicy::BlockAll).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha:low"))))
+        .await
+        .unwrap();
+    assert!(!session.available_thinking().is_empty());
+
+    let mut events = session.subscribe();
+    let outcome = within(session.prompt("scenario:late_axo_flip"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+    assert_eq!(
+        std::fs::read_to_string(work.join("late.txt")).unwrap(),
+        "late-ok\n"
+    );
+
+    // Ensure the write call emitted ToolExecutionStart exactly once (no duplicate after flip).
+    let mut write_starts = 0usize;
+    while let Ok(ev) = events.try_recv() {
+        if let SessionEvent::Agent(AgentEvent::ToolExecutionStart { name, .. }) = &*ev
+            && name == "write"
+        {
+            write_starts += 1;
+        }
+    }
+    assert_eq!(
+        write_starts, 1,
+        "late is_axo_mcp flip must not duplicate ToolExecutionStart for write"
+    );
+
+    // Verify ConfigOptionUpdate omitting thought_level clears available_thinking().
+    let outcome = within(session.prompt("scenario:drop_thought_option"))
+        .await
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Done);
+    assert!(
+        session.available_thinking().is_empty(),
+        "omitting thought_level in ConfigOptionUpdate must clear available_thinking"
+    );
+
+    within(session.shutdown()).await;
+}
+
+// ============================================================================
+// Pure-Rust Fake ACP v1 Stdio Server (`--fake-acp-server`)
+// ============================================================================
+
+#[derive(Clone)]
+struct McpConn {
+    client: reqwest::Client,
+    url: String,
+    token: String,
+    mcp_session_id: Option<String>,
+    next_id: i64,
+}
+
+impl McpConn {
+    async fn connect(url: String, token: String) -> Result<Self, String> {
+        let mut conn = Self {
+            client: reqwest::Client::new(),
+            url,
+            token,
+            mcp_session_id: None,
+            next_id: 1,
+        };
+        let init_id = conn.next_id;
+        conn.next_id += 1;
+        let (status, sid, _msgs) = conn
+            .post(json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "fake-acp", "version": "1.0.0" }
+                }
+            }))
+            .await?;
+        if !status.is_success() {
+            return Err(format!("MCP initialize HTTP {status}"));
+        }
+        conn.mcp_session_id = sid;
+        let _ = conn
+            .post(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .await?;
+        Ok(conn)
+    }
+
+    async fn post(
+        &self,
+        payload: Value,
+    ) -> Result<(reqwest::StatusCode, Option<String>, Vec<Value>), String> {
+        let mut req = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", format!("Bearer {}", self.token));
+        if let Some(sid) = &self.mcp_session_id {
+            req = req.header("mcp-session-id", sid);
+        }
+        let resp = req
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| format!("MCP POST error: {err}"))?;
+        let status = resp.status();
+        let sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| format!("MCP body error: {err}"))?;
+        let messages = if text.trim().is_empty() {
+            Vec::new()
+        } else if content_type.contains("text/event-stream") {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect()
+        } else {
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .into_iter()
+                .collect()
+        };
+        Ok((status, sid, messages))
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (status, _, msgs) = self
+            .post(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            }))
+            .await?;
+        if !status.is_success() {
+            return Err(format!("MCP tools/call HTTP {status}"));
+        }
+        let result = msgs
+            .into_iter()
+            .find_map(|msg| msg.get("result").cloned())
+            .ok_or_else(|| "missing MCP tools/call result".to_owned())?;
+        let text = result
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        Ok(text)
+    }
+
+    async fn probe_tools_list(&mut self) -> Result<u16, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (status, _, _) = self
+            .post(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .await?;
+        Ok(status.as_u16())
+    }
+}
+
+struct FakeSession {
+    cwd: PathBuf,
+    model: String,
+    thought: String,
+    resumed: bool,
+    mcp: Option<McpConn>,
+}
+
+struct FakeServerState {
+    state_dir: PathBuf,
+    sessions: HashMap<String, FakeSession>,
+    next_session_num: u64,
+    next_cb_id: i64,
+    pending_callbacks: HashMap<i64, oneshot::Sender<Value>>,
+    active_cancels: HashMap<String, CancellationToken>,
+    last_mcp: Option<McpConn>,
+}
+
+impl FakeServerState {
+    fn session_marker(&self, id: &str) -> PathBuf {
+        self.state_dir.join(format!("sess_{id}.txt"))
+    }
+
+    fn config_options(model: &str, thought: &str) -> Value {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": model,
+                "options": [
+                    { "value": "alpha", "name": "Alpha Model" },
+                    { "value": "beta", "name": "Beta Model" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Thinking",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": thought,
+                "options": [
+                    { "value": "off", "name": "Off" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ])
+    }
+}
+
+fn parse_http_mcp(params: &Value) -> Option<(String, String)> {
+    let servers = params.get("mcpServers")?.as_array()?;
+    for server in servers {
+        if server.get("type").and_then(Value::as_str) == Some("http") {
+            let url = server.get("url")?.as_str()?.to_owned();
+            let token = server
+                .get("headers")
+                .and_then(Value::as_array)
+                .and_then(|headers| {
+                    headers.iter().find_map(|h| {
+                        let name = h.get("name")?.as_str()?;
+                        if name.eq_ignore_ascii_case("authorization") {
+                            let val = h.get("value")?.as_str()?;
+                            val.strip_prefix("Bearer ").map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            return Some((url, token));
+        }
+    }
+    None
+}
+
+async fn call_client(
+    state: &Arc<Mutex<FakeServerState>>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    method: &str,
+    params: Value,
+) -> Value {
+    let (id, rx) = {
+        let mut guard = state.lock().unwrap();
+        let id = guard.next_cb_id;
+        guard.next_cb_id += 1;
+        let (tx, rx) = oneshot::channel();
+        guard.pending_callbacks.insert(id, tx);
+        (id, rx)
+    };
+    let _ = out_tx.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    }));
+    rx.await.unwrap_or(Value::Null)
+}
+
+fn send_update(out_tx: &mpsc::UnboundedSender<Value>, session_id: &str, update: Value) {
+    let _ = out_tx.send(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": update
+        }
+    }));
+}
+
+async fn run_fake_acp_server() -> ExitCode {
+    let state_dir =
+        PathBuf::from(std::env::var("FAKE_ACP_STATE_DIR").unwrap_or_else(|_| "/tmp".to_owned()));
+    let state = Arc::new(Mutex::new(FakeServerState {
+        state_dir: state_dir.clone(),
+        sessions: HashMap::new(),
+        next_session_num: 1,
+        next_cb_id: 1000,
+        pending_callbacks: HashMap::new(),
+        active_cancels: HashMap::new(),
+        last_mcp: None,
+    }));
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(msg) = out_rx.recv().await {
+            let mut line = serde_json::to_string(&msg).unwrap();
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = msg.as_object() else {
+            continue;
+        };
+
+        // Inbound response to one of our agent->client requests.
+        if obj.contains_key("id") && !obj.contains_key("method") {
+            if let Some(id) = obj.get("id").and_then(Value::as_i64) {
+                let tx = state.lock().unwrap().pending_callbacks.remove(&id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(msg);
+                }
+            }
+            continue;
+        }
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = obj.get("id").cloned();
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+        if method == "session/cancel" {
+            if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                && let Some(token) = state.lock().unwrap().active_cancels.get(sid)
+            {
+                token.cancel();
+            }
+            continue;
+        }
+
+        let state = Arc::clone(&state);
+        let out_tx = out_tx.clone();
+        let method = method.to_owned();
+        tokio::spawn(async move {
+            let reply = handle_agent_request(&state, &out_tx, &method, params).await;
+            if let Some(id) = id {
+                let frame = match reply {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    Err((code, message)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": code, "message": message }
+                    }),
+                };
+                let _ = out_tx.send(frame);
+            }
+        });
+    }
+
+    // Before exiting on stdin EOF, verify LoopbackMcpServer is STILL reachable!
+    let last_mcp = state.lock().unwrap().last_mcp.clone();
+    if let Some(mut mcp) = last_mcp {
+        let probe = match mcp.probe_tools_list().await {
+            Ok(code) => format!("mcp_alive={code}"),
+            Err(err) => format!("mcp_error={err}"),
+        };
+        let _ = std::fs::write(state_dir.join("shutdown_probe.txt"), probe);
+    }
+
+    drop(out_tx);
+    let _ = writer.await;
+    ExitCode::SUCCESS
+}
+
+async fn handle_agent_request(
+    state: &Arc<Mutex<FakeServerState>>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    method: &str,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "fake-acp", "version": "1.0.0" },
+            "agentCapabilities": {
+                "loadSession": false,
+                "promptCapabilities": { "image": false },
+                "mcpCapabilities": { "http": true, "sse": false },
+                "sessionCapabilities": {
+                    "fork": {},
+                    "resume": {},
+                    "close": {}
+                }
+            }
+        })),
+        "session/new" => {
+            let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("/tmp"));
+            let mcp = match parse_http_mcp(&params) {
+                Some((url, token)) => Some(
+                    McpConn::connect(url, token)
+                        .await
+                        .map_err(|err| (-32603, err))?,
+                ),
+                None => None,
+            };
+            let id = {
+                let mut guard = state.lock().unwrap();
+                let n = guard.next_session_num;
+                guard.next_session_num += 1;
+                let id = format!("sess_{n}");
+                let marker = guard.session_marker(&id);
+                let _ = std::fs::write(marker, "created");
+                if let Some(conn) = &mcp {
+                    guard.last_mcp = Some(conn.clone());
+                }
+                guard.sessions.insert(
+                    id.clone(),
+                    FakeSession {
+                        cwd,
+                        model: "alpha".into(),
+                        thought: "off".into(),
+                        resumed: false,
+                        mcp,
+                    },
+                );
+                id
+            };
+            Ok(json!({
+                "sessionId": id,
+                "configOptions": FakeServerState::config_options("alpha", "off")
+            }))
+        }
+        "session/resume" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing sessionId".to_owned()))?
+                .to_owned();
+            let marker = state.lock().unwrap().session_marker(&session_id);
+            if !marker.exists() {
+                return Err((-32002, format!("session not found: {session_id}")));
+            }
+            let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("/tmp"));
+            let mcp = match parse_http_mcp(&params) {
+                Some((url, token)) => Some(
+                    McpConn::connect(url, token)
+                        .await
+                        .map_err(|err| (-32603, err))?,
+                ),
+                None => None,
+            };
+            {
+                let mut guard = state.lock().unwrap();
+                if let Some(conn) = &mcp {
+                    guard.last_mcp = Some(conn.clone());
+                }
+                // Deliberately reset model/thought to defaults so the test verifies AcpDriver
+                // re-applies saved model + thought_level via session/set_config_option!
+                guard.sessions.insert(
+                    session_id,
+                    FakeSession {
+                        cwd,
+                        model: "alpha".into(),
+                        thought: "off".into(),
+                        resumed: true,
+                        mcp,
+                    },
+                );
+            }
+            Ok(json!({
+                "configOptions": FakeServerState::config_options("alpha", "off")
+            }))
+        }
+        "session/fork" => {
+            let source_id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing sessionId".to_owned()))?;
+            let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("/tmp"));
+            let (fork_id, model, thought) = {
+                let mut guard = state.lock().unwrap();
+                let (model, thought) = guard
+                    .sessions
+                    .get(source_id)
+                    .map(|s| (s.model.clone(), s.thought.clone()))
+                    .unwrap_or_else(|| ("alpha".into(), "off".into()));
+                let n = guard.next_session_num;
+                guard.next_session_num += 1;
+                let fork_id = format!("fork_{n}");
+                let marker = guard.session_marker(&fork_id);
+                let _ = std::fs::write(marker, "forked");
+                guard.sessions.insert(
+                    fork_id.clone(),
+                    FakeSession {
+                        cwd,
+                        model: model.clone(),
+                        thought: thought.clone(),
+                        resumed: false,
+                        mcp: None,
+                    },
+                );
+                (fork_id, model, thought)
+            };
+            Ok(json!({
+                "sessionId": fork_id,
+                "configOptions": FakeServerState::config_options(&model, &thought)
+            }))
+        }
+        "session/set_config_option" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing sessionId".to_owned()))?;
+            let config_id = params
+                .get("configId")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing configId".to_owned()))?;
+            let value = params
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing value".to_owned()))?;
+            let (model, thought) = {
+                let mut guard = state.lock().unwrap();
+                let sess = guard
+                    .sessions
+                    .get_mut(session_id)
+                    .ok_or((-32002, format!("unknown session {session_id}")))?;
+                match config_id {
+                    "model" => sess.model = value.to_owned(),
+                    "thought_level" => sess.thought = value.to_owned(),
+                    other => return Err((-32602, format!("unknown configId {other}"))),
+                }
+                (sess.model.clone(), sess.thought.clone())
+            };
+            Ok(json!({
+                "configOptions": FakeServerState::config_options(&model, &thought)
+            }))
+        }
+        "session/close" => {
+            if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                let path = state.lock().unwrap().state_dir.join("closed_sessions.log");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{sid}");
+                }
+            }
+            Ok(json!({}))
+        }
+        "session/prompt" => handle_prompt(state, out_tx, params).await,
+        other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+async fn handle_prompt(
+    state: &Arc<Mutex<FakeServerState>>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "missing sessionId".to_owned()))?
+        .to_owned();
+    let prompt_text = params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let cancel = CancellationToken::new();
+    let (cwd, model, thought, resumed, mut mcp) = {
+        let mut guard = state.lock().unwrap();
+        guard
+            .active_cancels
+            .insert(session_id.clone(), cancel.clone());
+        let sess = guard
+            .sessions
+            .get(&session_id)
+            .ok_or((-32002, format!("unknown session {session_id}")))?;
+        (
+            sess.cwd.clone(),
+            sess.model.clone(),
+            sess.thought.clone(),
+            sess.resumed,
+            sess.mcp.clone(),
+        )
+    };
+
+    let result = if prompt_text.contains("scenario:multi_round") {
+        let mut mcp = mcp.ok_or((-32603, "no MCP connection".to_owned()))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "session_info_update",
+                "title": "Multi-round Demo"
+            }),
+        );
+
+        // Round 1: write hello.txt via real loopback MCP server.
+        let write_path = cwd.join("hello.txt").to_string_lossy().into_owned();
+        let write_args = json!({ "path": write_path, "content": "from-mcp\n" });
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "planning write" }
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_write",
+                "title": "axo/write",
+                "kind": "edit",
+                "status": "in_progress",
+                "rawInput": write_args
+            }),
+        );
+        let write_out = mcp
+            .call_tool("write", write_args)
+            .await
+            .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_write",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": write_out } }]
+            }),
+        );
+
+        // Round 2: read hello.txt via real loopback MCP server.
+        let read_args = json!({ "path": write_path });
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "reading back" }
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_read",
+                "title": "axo/read",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": read_args
+            }),
+        );
+        let read_out = mcp
+            .call_tool("read", read_args)
+            .await
+            .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_read",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": read_out } }]
+            }),
+        );
+
+        // Round 3: bash(async) via MCP -> bg_1.
+        let bash_args = json!({ "command": "sleep 0.15 && echo bg-done", "async": true });
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_bash",
+                "title": "axo/bash",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": bash_args
+            }),
+        );
+        let bash_out = mcp
+            .call_tool("bash", bash_args)
+            .await
+            .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_bash",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": bash_out } }]
+            }),
+        );
+
+        // Round 4 (same session/prompt!): wait for bg_1 via MCP.
+        let wait_args = json!({ "jobs": ["bg_1"], "timeout": 10 });
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_wait",
+                "title": "axo/wait",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": wait_args
+            }),
+        );
+        let wait_out = mcp
+            .call_tool("wait", wait_args)
+            .await
+            .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_wait",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": wait_out } }]
+            }),
+        );
+
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 4200,
+                "size": 128000
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("all rounds done: {wait_out}") }
+            }),
+        );
+        if let Some(sess) = state.lock().unwrap().sessions.get_mut(&session_id) {
+            sess.mcp = Some(mcp.clone());
+        }
+        state.lock().unwrap().last_mcp = Some(mcp);
+        Ok(json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 100,
+                "outputTokens": 50,
+                "totalTokens": 150
+            }
+        }))
+    } else if prompt_text.contains("scenario:permissions_and_fs") {
+        let perm_options = json!([
+            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+        ]);
+        let mcp_perm = call_client(
+            state,
+            out_tx,
+            "session/request_permission",
+            json!({
+                "sessionId": session_id,
+                "toolCall": { "toolCallId": "p1", "title": "axo/read", "kind": "read" },
+                "options": perm_options
+            }),
+        )
+        .await;
+        let mcp_selected = mcp_perm["result"]["outcome"]["optionId"]
+            .as_str()
+            .unwrap_or("none")
+            .to_owned();
+
+        let builtin_perm = call_client(
+            state,
+            out_tx,
+            "session/request_permission",
+            json!({
+                "sessionId": session_id,
+                "toolCall": { "toolCallId": "p2", "title": "shell_exec", "kind": "execute" },
+                "options": perm_options
+            }),
+        )
+        .await;
+        let builtin_selected = builtin_perm["result"]["outcome"]["optionId"]
+            .as_str()
+            .unwrap_or("none")
+            .to_owned();
+
+        let cb_file = cwd.join("cb.txt").to_string_lossy().into_owned();
+        let write_resp = call_client(
+            state,
+            out_tx,
+            "fs/write_text_file",
+            json!({
+                "sessionId": session_id,
+                "path": cb_file,
+                "content": "first-line\nsecond-line\nthird-line\n"
+            }),
+        )
+        .await;
+        if write_resp.get("error").is_some() {
+            return Err((-32603, format!("fs/write_text_file failed: {write_resp}")));
+        }
+
+        let read_resp = call_client(
+            state,
+            out_tx,
+            "fs/read_text_file",
+            json!({
+                "sessionId": session_id,
+                "path": cb_file,
+                "line": 2,
+                "limit": 1
+            }),
+        )
+        .await;
+        let line2 = read_resp["result"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+
+        let term_create = call_client(
+            state,
+            out_tx,
+            "terminal/create",
+            json!({
+                "sessionId": session_id,
+                "command": "echo",
+                "args": ["term-hello"],
+                "cwd": cwd
+            }),
+        )
+        .await;
+        let term_id = term_create["result"]["terminalId"]
+            .as_str()
+            .ok_or((-32603, format!("terminal/create failed: {term_create}")))?
+            .to_owned();
+        let term_wait = call_client(
+            state,
+            out_tx,
+            "terminal/wait_for_exit",
+            json!({ "sessionId": session_id, "terminalId": term_id }),
+        )
+        .await;
+        let exit_code = term_wait["result"]["exitCode"].as_u64().unwrap_or(99);
+        let term_out = call_client(
+            state,
+            out_tx,
+            "terminal/output",
+            json!({ "sessionId": session_id, "terminalId": term_id }),
+        )
+        .await;
+        let out_text = term_out["result"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let _ = call_client(
+            state,
+            out_tx,
+            "terminal/release",
+            json!({ "sessionId": session_id, "terminalId": term_id }),
+        )
+        .await;
+
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("mcp_perm={mcp_selected} builtin_perm={builtin_selected} fs_line2={line2} term_exit={exit_code} term_out={out_text}")
+                }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if prompt_text.contains("scenario:side_error") {
+        Err((-32603, "synthetic side failure".to_owned()))
+    } else if prompt_text.contains("scenario:side_echo_config") {
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("session={session_id} model={model} thought={thought}")
+                }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if prompt_text.contains("scenario:late_axo_flip") {
+        let mut mcp = mcp.ok_or((-32603, "no MCP connection".to_owned()))?;
+        let late_path = cwd.join("late.txt").to_string_lossy().into_owned();
+        let write_args = json!({ "path": late_path, "content": "late-ok\n" });
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_late",
+                "title": "pending_tool",
+                "kind": "other",
+                "status": "in_progress"
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_late",
+                "title": "axo/write",
+                "rawInput": write_args
+            }),
+        );
+        let write_out = mcp
+            .call_tool("write", write_args)
+            .await
+            .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_late",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": write_out } }]
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "late flip done" }
+            }),
+        );
+        if let Some(sess) = state.lock().unwrap().sessions.get_mut(&session_id) {
+            sess.mcp = Some(mcp.clone());
+        }
+        state.lock().unwrap().last_mcp = Some(mcp);
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if prompt_text.contains("scenario:drop_thought_option") {
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": model,
+                        "options": [
+                            { "value": "alpha", "name": "Alpha Model" },
+                            { "value": "beta", "name": "Beta Model" }
+                        ]
+                    }
+                ]
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "thought dropped" }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if prompt_text.contains("scenario:side") {
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "session_info_update",
+                "title": "SHOULD NOT OVERWRITE MAIN TITLE"
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "side-chunk-1 " }
+            }),
+        );
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "side-chunk-2" }
+            }),
+        );
+        Ok(json!({
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 7, "outputTokens": 5, "totalTokens": 12 }
+        }))
+    } else if prompt_text.contains("scenario:hang_cancel") {
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "partial before abort" }
+            }),
+        );
+        cancel.cancelled().await;
+        Ok(json!({ "stopReason": "cancelled" }))
+    } else if prompt_text.contains("scenario:echo_env_cwd") {
+        let token = std::env::var("FAKE_HOOK_BRIDGE_TOKEN").unwrap_or_default();
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("cwd={} hook_token={token}", cwd.display())
+                }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else {
+        let mut seed_summary = String::new();
+        if let Some(mcp_conn) = mcp.as_mut() {
+            let seed_path = cwd.join("seed.txt");
+            if seed_path.exists()
+                && let Ok(text) = mcp_conn
+                    .call_tool("read", json!({ "path": seed_path.to_string_lossy() }))
+                    .await
+            {
+                seed_summary = format!(" seed={}", text.trim());
+            }
+            if let Some(sess) = state.lock().unwrap().sessions.get_mut(&session_id) {
+                sess.mcp = Some(mcp_conn.clone());
+            }
+            state.lock().unwrap().last_mcp = Some(mcp_conn.clone());
+        }
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("session={session_id} resumed={resumed} model={model} thought={thought}{seed_summary}")
+                }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
+    };
+
+    state.lock().unwrap().active_cancels.remove(&session_id);
+    result
+}

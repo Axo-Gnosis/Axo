@@ -344,7 +344,8 @@ fn install(
     let headers: Vec<_> = journals
         .iter()
         .map(|journal| {
-            let new = Header::new(cwd.to_owned(), None, None);
+            let mut new = Header::new(cwd.to_owned(), None, None);
+            new.backend = journal.header.backend.clone();
             sessions.insert(
                 journal.header.id.clone(),
                 Unpacked {
@@ -384,11 +385,30 @@ fn install(
             old_cwd: &old.cwd,
             cwd,
         };
-        let note = (old.id == root && old.cwd != cwd).then(|| moved(&old, cwd, &entries));
+        // Drop stale driver_state entries on unpack and relink subsequent parent_ids past them.
+        let mut dropped_parents: HashMap<EntryId, Option<EntryId>> = HashMap::new();
+        let mut kept: Vec<SeqEntry> = Vec::with_capacity(entries.len());
         for seq in entries {
-            handle.block_on(writer.append(remap(Arc::unwrap_or_clone(seq.entry), &map)))?;
+            if let Entry::DriverState { base, .. } = &*seq.entry {
+                let resolved = base
+                    .parent_id
+                    .as_ref()
+                    .and_then(|parent| dropped_parents.get(parent).cloned())
+                    .unwrap_or_else(|| base.parent_id.clone());
+                dropped_parents.insert(base.id.clone(), resolved);
+                continue;
+            }
+            let mut entry = remap(Arc::unwrap_or_clone(seq.entry), &map);
+            if let Some(base) = entry.base_mut()
+                && let Some(parent) = base.parent_id.as_ref()
+                && let Some(relinked) = dropped_parents.get(parent)
+            {
+                base.parent_id = relinked.clone();
+            }
+            kept.push(handle.block_on(writer.append(entry))?);
         }
-        if let Some(note) = note {
+        if old.id == root && old.cwd != cwd {
+            let note = moved(&old, cwd, &kept);
             handle.block_on(writer.append(note))?;
         }
     }
@@ -529,9 +549,9 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
                 map.details(&mut result.details);
             }
         }
-        Entry::CustomMessage { details, .. } | Entry::NestedToolCall { details, .. } => {
-            map.details(details)
-        }
+        Entry::CustomMessage { details, .. }
+        | Entry::NestedToolCall { details, .. }
+        | Entry::HostToolCall { details, .. } => map.details(details),
         Entry::JobEnd { files, .. } => map.records(files),
         Entry::FileRestore { changes, .. } => {
             for change in changes {
@@ -557,6 +577,8 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
         | Entry::RunEnd { .. }
         | Entry::RunResumed { .. }
         | Entry::SubmissionWithdrawn { .. }
+        | Entry::JobReceipt { .. }
+        | Entry::DriverState { .. }
         | Entry::Unknown(_) => (),
     }
     entry

@@ -2,12 +2,13 @@ use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use axo_agent::{AgentMessage, ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
-use axo_ai::{Message, ToolCall, UserBlock};
+use axo_ai::{ToolCall, UserBlock};
 use axo_macros::expose;
 use serde_json::{Value, json};
 use tracing::warn;
 
 use super::delivery::Claim;
+use super::prompt::{ToolInvocationStyle, render_mode_block};
 use super::{
     ResultResolution, Selection, Session, SessionEvent, SessionHooks, SetupSnapshot, detached,
     journal,
@@ -23,6 +24,12 @@ pub(crate) const MODE_NOTICE: &str = "mode_notice";
 pub(super) struct ModeOrigin {
     mode: Option<Arc<ModeSpec>>,
     restore: Option<ModeRestore>,
+}
+
+struct ModeTarget {
+    selection: Selection,
+    restore: Option<ModeRestore>,
+    asked: (bool, bool),
 }
 
 impl SessionHooks {
@@ -69,13 +76,19 @@ impl SessionHooks {
             let _order = self.selection_order.lock().await;
             let current = self.selection();
             let base = self.restore_base(origin.restore.filter(|_| left.is_some()), &current);
-            let (selection, restore) =
-                self.mode_target(target.as_deref(), &base)
-                    .unwrap_or_else(|error| {
-                        // The leaf is already written; navigation must not fail half-moved.
-                        warn!(%error, "mode model unavailable after navigation");
-                        (base, None)
-                    });
+            let ModeTarget {
+                selection, restore, ..
+            } = self
+                .mode_target(target.as_deref(), &base)
+                .unwrap_or_else(|error| {
+                    // The leaf is already written; navigation must not fail half-moved.
+                    warn!(%error, "mode model unavailable after navigation");
+                    ModeTarget {
+                        selection: base,
+                        restore: None,
+                        asked: (false, false),
+                    }
+                });
             self.select(|setup| setup.selection = selection.clone());
             Some((selection, restore))
         } else {
@@ -154,15 +167,21 @@ impl SessionHooks {
         };
         let current = self.selection();
         let base = self.restore_base(restore, &current);
-        let (target, restore) = self.mode_target(spec.as_deref(), &base)?;
+        let ModeTarget {
+            selection: desired,
+            restore,
+            asked,
+        } = self.mode_target(spec.as_deref(), &base)?;
+        let target = self
+            .apply_driver_selection(&current, desired, false, asked.0)
+            .await?;
         let selection_cause = match &name {
             Some(name) => ChangeCause::ModeEntered { name: name.clone() },
             None => ChangeCause::ModeExited {
                 name: left.unwrap_or_default(),
             },
         };
-        let mut entries =
-            target.entries_from(&current, false, Some(&selection_cause), (true, true));
+        let mut entries = target.entries_from(&current, false, Some(&selection_cause), asked);
         entries.push(Entry::ModeChange {
             base: journal::base(),
             mode: name,
@@ -186,45 +205,44 @@ impl SessionHooks {
         let spec = self.mode_named(name)?;
         let review = spec.result.as_ref().filter(|result| result.review)?;
         for &at in view.projection.path().iter().rev() {
-            match &*view.entries[at].entry {
-                // A `mode_change` naming the same mode is navigation re-recording it.
-                Entry::ModeChange { mode, .. } if mode.as_ref() != Some(name) => return None,
-                Entry::Message {
-                    message: AgentMessage::Llm(Message::ToolResult(result)),
-                    ..
-                } if result.tool_name == YIELD => {
-                    // A refused call submitted nothing, so it leaves an earlier review standing.
-                    if result.is_error {
-                        continue;
-                    }
-                    let details = result.details.as_ref()?;
-                    if details.get("outcome").and_then(Value::as_str) != Some("submitted")
-                        || details.get("mode").and_then(Value::as_str) != Some(name.as_str())
-                    {
-                        return None;
-                    }
-                    // Settled once accepted, even from a position before the acceptance.
-                    let accepted = view.entries.iter().any(|seq| {
-                        matches!(
-                            &*seq.entry,
-                            Entry::ModeChange {
-                                result: Some(_),
-                                cause: Some(ChangeCause::Tool { call_id }),
-                                ..
-                            } if *call_id == result.tool_call_id
-                        )
-                    });
-                    if accepted {
-                        return None;
-                    }
-                    return Some(PendingResult {
-                        call_id: result.tool_call_id.clone(),
-                        mode: name.clone(),
-                        result: details.get("result").cloned().unwrap_or(Value::Null),
-                        schema: review.schema.clone(),
-                    });
+            let entry = &*view.entries[at].entry;
+            // A `mode_change` naming the same mode is navigation re-recording it.
+            if let Entry::ModeChange { mode, .. } = entry
+                && mode.as_ref() != Some(name)
+            {
+                return None;
+            }
+            if let Some((call_id, is_error, details)) = entry.yield_result() {
+                // A refused call submitted nothing, so it leaves an earlier review standing.
+                if is_error {
+                    continue;
                 }
-                _ => {}
+                let details = details?;
+                if details.get("outcome").and_then(Value::as_str) != Some("submitted")
+                    || details.get("mode").and_then(Value::as_str) != Some(name.as_str())
+                {
+                    return None;
+                }
+                // Settled once accepted, even from a position before the acceptance.
+                let accepted = view.entries.iter().any(|seq| {
+                    matches!(
+                        &*seq.entry,
+                        Entry::ModeChange {
+                            result: Some(_),
+                            cause: Some(ChangeCause::Tool { call_id: accepted_id }),
+                            ..
+                        } if accepted_id == call_id
+                    )
+                });
+                if accepted {
+                    return None;
+                }
+                return Some(PendingResult {
+                    call_id: call_id.to_owned(),
+                    mode: name.clone(),
+                    result: details.get("result").cloned().unwrap_or(Value::Null),
+                    schema: review.schema.clone(),
+                });
             }
         }
         None
@@ -294,65 +312,93 @@ impl SessionHooks {
     fn restore_base(&self, restore: Option<ModeRestore>, current: &Selection) -> Selection {
         restore
             .and_then(|restore| {
-                let model = if restore.provider == current.model.provider
-                    && restore.model_id == current.model.id
-                {
-                    current.model.clone()
-                } else {
-                    self.inherited
-                        .models
-                        .find(&format!("{}/{}", restore.provider, restore.model_id))?
-                        .clone()
+                let model =
+                    if current.model.as_ref().is_some_and(|m| {
+                        m.provider() == restore.provider && m.id() == restore.model_id
+                    }) {
+                        current.model.clone()?
+                    } else {
+                        let selector = format!("{}/{}", restore.provider, restore.model_id);
+                        let target = self.resolve_target(&selector).ok()?.target?;
+                        if self.check_model_backend(&target).is_err() {
+                            return None;
+                        }
+                        target
+                    };
+                let tier = match &model {
+                    super::driver::ActiveModel::Registry(_) => Some(restore.service_tier),
+                    super::driver::ActiveModel::Driver(_) => None,
                 };
                 Some(Selection {
-                    model,
-                    thinking: restore.thinking_level,
-                    tier: restore.service_tier,
+                    model: Some(model),
+                    thinking: Some(restore.thinking_level),
+                    tier,
                 })
             })
             .unwrap_or_else(|| current.clone())
     }
 
     /// The model, level and tier `spec` runs with from `base`, plus the selection to restore on
-    /// leaving it when they differ.
-    fn mode_target(
-        &self,
-        spec: Option<&ModeSpec>,
-        base: &Selection,
-    ) -> Result<(Selection, Option<ModeRestore>), Error> {
+    /// leaving it when they differ, and `(asked_thinking, asked_tier)` from the mode selector.
+    fn mode_target(&self, spec: Option<&ModeSpec>, base: &Selection) -> Result<ModeTarget, Error> {
         let choice = spec
             .and_then(|spec| spec.model.as_deref())
-            .map(|selector| self.resolve_model(selector))
+            .map(|selector| self.resolve_target(selector))
             .transpose()?;
-        let (model, thinking, tier) = match choice {
-            // The base's own model keeps its copy, which a host may have supplied.
-            Some(choice) => (
-                choice
-                    .model
-                    .filter(|model| {
-                        model.provider != base.model.provider || model.id != base.model.id
-                    })
-                    .unwrap_or_else(|| base.model.clone()),
-                choice.thinking,
-                choice.tier,
-            ),
-            None => (base.model.clone(), None, None),
-        };
-        let target = self.target_selection(base, model, thinking, tier);
-        let restore = (spec.is_some()
-            && (!base.same_model(&target)
-                || base.thinking != target.thinking
-                || base.tier != target.tier))
-            .then(|| ModeRestore {
-                provider: base.model.provider.clone(),
-                model_id: base.model.id.clone(),
-                thinking_level: base.thinking,
-                service_tier: base.tier,
+        let Some(choice) = choice else {
+            return Ok(ModeTarget {
+                selection: base.clone(),
+                restore: None,
+                asked: (false, false),
             });
-        Ok((target, restore))
+        };
+        let asked = (choice.thinking.is_some(), choice.tier.is_some());
+        if let Some(target) = &choice.target {
+            self.check_model_backend(target)?;
+        }
+        if choice.tier.is_some() && !self.capabilities().can_switch_tier {
+            return Err(Error::UnsupportedByBackend {
+                capability: "set_service_tier".into(),
+                backend: self.backend.label(),
+            });
+        }
+        let Some(model) = choice
+            .target
+            .filter(|model| {
+                base.model
+                    .as_ref()
+                    .is_none_or(|existing| !existing.same_id(model))
+            })
+            .or_else(|| base.model.clone())
+        else {
+            return Err(Error::UnsupportedByBackend {
+                capability: "set_model".into(),
+                backend: self.backend.label(),
+            });
+        };
+        let target = self.target_selection(base, model, choice.thinking, choice.tier);
+        let restore = if let Some(base_model) = &base.model {
+            (spec.is_some()
+                && (!base.same_model(&target)
+                    || base.thinking != target.thinking
+                    || base.tier != target.tier))
+                .then(|| ModeRestore {
+                    provider: base_model.provider().to_owned(),
+                    model_id: base_model.id().to_owned(),
+                    thinking_level: base.thinking.unwrap_or_default(),
+                    service_tier: base.tier.unwrap_or_default(),
+                })
+        } else {
+            None
+        };
+        Ok(ModeTarget {
+            selection: target,
+            restore,
+            asked,
+        })
     }
 
-    pub(super) fn mode_notice(&self) -> Option<Entry> {
+    fn mode_notice_for(&self, mode: Option<&Arc<ModeSpec>>) -> Option<(Option<String>, String)> {
         let announced = self
             .journal
             .view()
@@ -361,50 +407,33 @@ impl SessionHooks {
             .iter()
             .rev()
             .find_map(|message| match message {
-                axo_agent::AgentMessage::Custom(message) if message.custom_type == MODE_NOTICE => {
-                    Some(
-                        message
-                            .details
-                            .as_ref()
-                            .and_then(|details| details.get("mode"))
-                            .and_then(|mode| mode.as_str())
-                            .map(str::to_owned),
-                    )
-                }
+                AgentMessage::Custom(message) if message.custom_type == MODE_NOTICE => Some(
+                    message
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("mode"))
+                        .and_then(|mode| mode.as_str())
+                        .map(str::to_owned),
+                ),
                 _ => None,
             })
             .flatten();
-        let mode = self.effective_mode();
-        let name = mode.as_ref().map(|mode| mode.name.as_str());
+        let name = mode.map(|mode| mode.name.as_str());
         if announced.as_deref() == name {
             return None;
         }
-        let text = if let Some(mode) = &mode {
+        let text = if let Some(mode) = mode {
             let mut text = announced
                 .as_ref()
                 .map(|previous| format!("Mode \"{previous}\" has ended.\n"))
                 .unwrap_or_default();
-            text.push_str(&format!(
-                "<mode name=\"{}\">\n{}\n</mode>",
-                mode.name, mode.body
+            text.push_str(&render_mode_block(
+                &mode.name,
+                &mode.body,
+                &mode.tools,
+                mode.result.is_some(),
+                ToolInvocationStyle::CallEnvelope,
             ));
-            if let Some(allow) = &mode.tools.allow {
-                text.push_str(&format!(
-                    "\nOnly these tools run while this mode is active: {}.",
-                    allow.join(", ")
-                ));
-            }
-            if !mode.tools.deny.is_empty() {
-                text.push_str(&format!(
-                    "\nThese tools do not run while this mode is active: {}.",
-                    mode.tools.deny.join(", ")
-                ));
-            }
-            text.push_str(if mode.result.is_some() {
-                "\nFinish this mode by calling yield with its result: call {\"tool\": \"yield\", \"args\": …}; read tool://yield for the arguments."
-            } else {
-                "\nThis mode stays active until the user ends it."
-            });
             text
         } else {
             let announced = announced.as_deref().unwrap_or_default();
@@ -417,6 +446,17 @@ impl SessionHooks {
                 ),
             }
         };
+        Some((name.map(str::to_owned), text))
+    }
+
+    pub(super) fn pending_mode_notice_text(&self) -> Option<String> {
+        let mode = self.selected_mode();
+        self.mode_notice_for(mode.as_ref()).map(|(_, text)| text)
+    }
+
+    pub(super) fn mode_notice(&self) -> Option<Entry> {
+        let mode = self.effective_mode();
+        let (name, text) = self.mode_notice_for(mode.as_ref())?;
         Some(Entry::CustomMessage {
             base: journal::base(),
             custom_type: MODE_NOTICE.into(),
@@ -502,12 +542,15 @@ impl Session {
             Ok::<_, Error>(then)
         })
         .await?;
+        let explicit_message = message.is_some();
         let next = match message {
             Some(text) if text.trim().is_empty() => None,
             Some(text) => Some(text),
             None => then,
         };
-        if let Some(next) = next {
+        if let Some(next) = next
+            && (explicit_message || self.capabilities().can_prompt)
+        {
             self.follow_up(next).await?;
         }
         Ok(())
@@ -727,6 +770,10 @@ impl Tool for EnterModeTool {
 
     fn nestable(&self) -> bool {
         false
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
     }
 
     async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {

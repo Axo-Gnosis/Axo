@@ -859,16 +859,8 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
                     );
                 }
             }
-            Entry::Message {
-                admitted_jobs,
-                delivered_jobs,
-                ..
-            }
-            | Entry::NestedToolCall {
-                admitted_jobs,
-                delivered_jobs,
-                ..
-            } => {
+            other if other.job_receipts().is_some() => {
+                let (admitted_jobs, delivered_jobs) = other.job_receipts().unwrap();
                 for id in admitted_jobs.iter().filter_map(|j| JobId::parse(j)) {
                     observe(id);
                     admitted.insert(id);
@@ -2335,6 +2327,23 @@ impl JobRegistry {
                     && matches!(&job.kind, Kind::Child(run) if run.call_id.as_deref() == Some(call_id))
             })
             .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Every pending tool-spawned child row (`(call_id, job_id)`), for external-driver crash recovery.
+    pub(crate) fn all_pending_children(&self) -> Vec<(String, JobId)> {
+        self.lock()
+            .jobs
+            .iter()
+            .filter_map(|(id, job)| {
+                if job.admission != Admission::Pending {
+                    return None;
+                }
+                match &job.kind {
+                    Kind::Child(run) => run.call_id.clone().map(|call_id| (call_id, *id)),
+                    _ => None,
+                }
+            })
             .collect()
     }
 

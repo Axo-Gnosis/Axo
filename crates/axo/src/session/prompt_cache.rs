@@ -95,7 +95,11 @@ impl SessionHooks {
     /// or resumed), the last assistant message's time with the model's short lifetime;
     /// with no assistant message, cold. A model with unknown lifetimes is never cold.
     pub(super) fn cache_cold(&self) -> bool {
-        let Some(short) = short_lifetime(&self.effective_model()) else {
+        let Some(short) = self
+            .effective_registry_model()
+            .as_ref()
+            .and_then(short_lifetime)
+        else {
             return false;
         };
         let mut expires = self.cache.expires_ms.load(Ordering::Acquire);

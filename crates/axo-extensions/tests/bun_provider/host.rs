@@ -131,6 +131,7 @@ impl Lifecycle for TestLifecycle {
 fn session_options(cwd: PathBuf, request: SessionRequest) -> SessionOptions {
     SessionOptions {
         cwd,
+        backend: request.backend,
         model: request.model,
         agent: request.agent,
         thinking: request.thinking,
@@ -396,8 +397,9 @@ impl Host {
             .open_session(&path, self.session_options(None))
             .await
             .unwrap();
-        assert_eq!(reopened.model().provider, "lab");
-        assert_eq!(reopened.model().id, "m");
+        let model = reopened.model().expect("reopened model");
+        assert_eq!(model.provider(), "lab");
+        assert_eq!(model.id(), "m");
         assert!(path.exists(), "the session file was written");
         assert_eq!(
             self.server.total(),

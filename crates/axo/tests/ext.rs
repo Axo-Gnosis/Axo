@@ -871,8 +871,8 @@ async fn session_options_models_isolates_scoped_providers_and_supports_scoped_lo
     scoped_opts.models = Some(scoped.clone());
     scoped_opts.model = Some("folder-a/local-1".into());
     let session = axo.create_session(scoped_opts).await.unwrap();
-    assert_eq!(session.model().provider, "folder-a");
-    assert_eq!(session.model().id, "local-1");
+    assert_eq!(session.model().unwrap().provider(), "folder-a");
+    assert_eq!(session.model().unwrap().id(), "local-1");
 
     // The scoped registry sees the provider; the base registry does not.
     let caller = Caller::default();

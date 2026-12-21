@@ -1,22 +1,18 @@
 //! The loop itself (pi `agent/src/agent-loop.ts`).
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use axo_ai::transcript::{replay_tools, tool_state_changes};
 use axo_ai::{
     Accumulator, AssistantEvent, AssistantMessage, Message, Model, ServiceTier,
     SimpleStreamOptions, StopReason, SystemMessage, ThinkingLevel, ToolCall, ToolResultMessage,
-    ToolSpec, Transcript, UserBlock, now_ms,
+    ToolSpec, Transcript, now_ms,
 };
 use futures::StreamExt;
-use jsonschema::ValidationError;
-use jsonschema::error::ValidationErrorKind;
-use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio::task::{Id, JoinError, JoinSet};
+use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, RunOutcome, SentRequest};
@@ -24,67 +20,15 @@ use crate::calls::Calls;
 use crate::cancel::CancelReason;
 use crate::error::Error;
 use crate::event::{AgentEvent, MessageOrigin};
-use crate::hooks::{
-    AfterToolCallContext, AgentContext, BeforeToolCallContext, Blocked, ToolCallDecision,
-    ToolHooks, TurnContext,
-};
+use crate::hooks::{AgentContext, BeforeToolCallContext, TurnContext};
 use crate::message::{AgentMessage, QueuedMessage, last_non_system, unanswered_calls};
-use crate::tool::{
-    ExecutionMode, SteerSignal, Tool, ToolContext, ToolError, ToolInvocationId, ToolOutput,
-    ToolUpdate, ToolUpdates, execute_call,
+use crate::runtime::{
+    Outcome, STOP_GRACE, ToolHost, after_tool_call, elapsed_ms, error_output, prepare_call, route,
 };
-
-pub struct Routed<'a> {
-    pub tool: Arc<dyn Tool>,
-    pub call: Cow<'a, ToolCall>,
-    /// The dispatcher the model called, when the call was redirected.
-    pub via: Option<Arc<dyn Tool>>,
-}
-
-impl Routed<'_> {
-    pub(crate) fn validate(&self, original: &ToolCall) -> Result<(), String> {
-        if let Some(via) = &self.via {
-            validate_arguments(&**via, original)?;
-        }
-        validate_arguments(&*self.tool, &self.call)
-    }
-}
-
-/// The tool `call` runs. `Err` is the model-facing "not found" text.
-pub fn route<'a>(
-    tools: &[Arc<dyn Tool>],
-    deferred: &[Arc<dyn Tool>],
-    call: &'a ToolCall,
-) -> Result<Routed<'a>, String> {
-    let find = |name: &str| {
-        tools
-            .iter()
-            .chain(deferred)
-            .find(|tool| tool.name() == name)
-            .ok_or_else(|| format!("Tool {name} not found"))
-            .cloned()
-    };
-    let tool = find(&call.name)?;
-    if let Some((name, arguments)) = tool.target(call) {
-        Ok(Routed {
-            tool: find(&name)?,
-            call: Cow::Owned(ToolCall {
-                id: call.id.clone(),
-                name,
-                arguments,
-                arguments_error: None,
-                thought_signature: None,
-            }),
-            via: Some(tool),
-        })
-    } else {
-        Ok(Routed {
-            tool,
-            call: Cow::Borrowed(call),
-            via: None,
-        })
-    }
-}
+use crate::tool::{
+    ExecutionMode, Tool, ToolContext, ToolError, ToolInvocationId, ToolOutput, ToolUpdate,
+    ToolUpdates, execute_call,
+};
 
 /// How a run starts.
 #[allow(clippy::large_enum_variant)] // One owned startup value; boxing would add an allocation.
@@ -131,101 +75,6 @@ struct Completed {
     continue_turn: bool,
     outcome: Option<RunOutcome>,
 }
-
-/// One finished tool call, before it becomes a tool-result message.
-pub(crate) struct Outcome {
-    call_id: String,
-    name: String,
-    pub(crate) output: ToolOutput,
-    duration_ms: Option<u64>,
-    /// Set once the tool is executed; kept whatever it returns. `None` for results the
-    /// loop synthesizes, so the persisted result keeps its provenance.
-    invocation: Option<ToolInvocationId>,
-}
-
-impl Outcome {
-    pub(crate) fn synthetic(call: &ToolCall, output: ToolOutput) -> Self {
-        Self {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output,
-            duration_ms: None,
-            invocation: None,
-        }
-    }
-
-    pub(crate) fn joined(
-        call: &ToolCall,
-        invocation: ToolInvocationId,
-        started: Instant,
-        result: Result<(Result<ToolOutput, ToolError>, u64, bool), JoinError>,
-    ) -> (Self, bool) {
-        let (output, duration_ms, executed) = match result {
-            Ok((result, duration_ms, executed)) => (
-                result.unwrap_or_else(|error| error_output(error.0)),
-                duration_ms,
-                executed,
-            ),
-            Err(error) if error.is_cancelled() => (
-                error_output("Operation aborted"),
-                elapsed_ms(started),
-                false,
-            ),
-            Err(error) => (
-                error_output(format!("Tool {} crashed: {error}", call.name)),
-                elapsed_ms(started),
-                true,
-            ),
-        };
-        (
-            Self {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                output,
-                duration_ms: Some(duration_ms),
-                invocation: Some(invocation),
-            },
-            executed,
-        )
-    }
-
-    /// A nested call's `structured_content` goes only to its caller (see `Calls::call`),
-    /// so its event carries the text and details alone.
-    pub(crate) fn end_event(&self, parent_call_id: Option<String>) -> AgentEvent {
-        let result = if parent_call_id.is_some() {
-            let output = &self.output;
-            ToolOutput {
-                content: output.content.clone(),
-                details: output.details.clone(),
-                structured_content: None,
-                is_error: output.is_error,
-                terminate: output.terminate,
-                end_run: output.end_run,
-            }
-        } else {
-            self.output.clone()
-        };
-        AgentEvent::ToolExecutionEnd {
-            call_id: self.call_id.clone(),
-            name: self.name.clone(),
-            result,
-            parent_call_id,
-            invocation: self.invocation,
-            duration_ms: self.duration_ms,
-        }
-    }
-}
-
-/// What preparing a call yields (pi `prepareToolCall`).
-enum Prepared {
-    /// Not executed: unknown tool, invalid arguments, blocked, or aborted.
-    Immediate(ToolOutput),
-    Ready(Arc<dyn Tool>, ToolCall),
-}
-
-/// How long a stopped call may take to return on its own before its future is dropped.
-/// Covers bash's SIGTERM→SIGKILL grace (1 s) plus its drain.
-pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// The spawned calls of one batch, their shared cancellation, and the channel their
 /// updates arrive on.
@@ -699,18 +548,36 @@ impl Run<'_> {
             // the whole group before any of its calls starts.
             for (index, (call, routed)) in calls.iter().zip(routed).enumerate() {
                 let effective = routed.as_ref().map_or(call, |routed| routed.call.as_ref());
-                self.emit_start(effective).await?;
-                let prepared = match routed {
-                    Ok(routed) => self.prepare(&message, call, routed).await,
-                    Err(text) => Prepared::Immediate(error_output(text.clone())),
+                crate::runtime::emit_start(self.agent, effective, None).await?;
+                let immediate = match routed {
+                    Ok(routed) => {
+                        prepare_call(
+                            &self.agent.runtime.tool_hooks(),
+                            call,
+                            routed,
+                            BeforeToolCallContext {
+                                assistant_message: Some(&message),
+                                tool_call: routed.call.as_ref(),
+                                context: &self.context,
+                                parent: None,
+                            },
+                            &self.cancel,
+                            false,
+                        )
+                        .await
+                    }
+                    Err(text) => Some(error_output(text.clone())),
                 };
-                match prepared {
-                    Prepared::Immediate(output) => {
+                match (immediate, routed) {
+                    (Some(output), _) => {
                         let outcome = Outcome::synthetic(effective, output);
                         self.emit_end(&outcome).await?;
                         slots[index] = Some(outcome);
                     }
-                    Prepared::Ready(tool, call) => ready.push((index, tool, call)),
+                    (None, Ok(routed)) => {
+                        ready.push((index, routed.tool.clone(), routed.call.as_ref().clone()))
+                    }
+                    (None, Err(_)) => unreachable!("unrouted call always yields immediate error"),
                 }
                 if self.cancel.is_cancelled() {
                     break;
@@ -765,34 +632,6 @@ impl Run<'_> {
         Ok((results, terminate))
     }
 
-    /// Validates the dispatcher and target, then clears the routed call with hooks.
-    async fn prepare(
-        &self,
-        message: &AssistantMessage,
-        original: &ToolCall,
-        routed: &Routed<'_>,
-    ) -> Prepared {
-        if let Err(text) = routed.validate(original) {
-            return Prepared::Immediate(error_output(text));
-        }
-        let call = routed.call.as_ref();
-        match before_tool_call(
-            &self.agent.tool_hooks(),
-            BeforeToolCallContext {
-                assistant_message: message,
-                tool_call: call,
-                context: &self.context,
-                parent: None,
-            },
-            &self.cancel,
-        )
-        .await
-        {
-            Some(output) => Prepared::Immediate(output),
-            None => Prepared::Ready(routed.tool.clone(), call.clone()),
-        }
-    }
-
     /// Starts one prepared call on its own task, so the loop never polls tool futures:
     /// a tool waiting on something the loop's `Persist` holds cannot stall the loop. The
     /// call's token is a child of the batch's, so Stop and a failed persist both reach it.
@@ -805,9 +644,14 @@ impl Run<'_> {
         assistant: Arc<AssistantMessage>,
     ) {
         let call = Arc::new(call);
-        let invocation = self.agent.invocation();
+        let invocation = self.agent.runtime.next_invocation();
         let call_id: Arc<str> = Arc::from(call.id.as_str());
-        let calls = Calls::new(self.agent, call_id.clone(), assistant);
+        let calls = Calls::new(
+            self.agent.this.clone() as Weak<dyn ToolHost>,
+            call_id.clone(),
+            Some(assistant),
+            self.agent.runtime.stop_token(),
+        );
         let sender = batch.sender.clone();
         let cx = ToolContext {
             call: Arc::clone(&call),
@@ -815,7 +659,7 @@ impl Run<'_> {
             updates: ToolUpdates::new(move |update| {
                 let _ = sender.send((Arc::clone(&call_id), update));
             }),
-            steer: SteerSignal(self.agent.steer_pending.subscribe()),
+            steer: self.agent.queue.steer_signal(),
             invocation,
             parent: None,
             calls,
@@ -892,8 +736,8 @@ impl Run<'_> {
                 Outcome::joined(&spawned.call, spawned.invocation, spawned.started, result);
             if executed {
                 after_tool_call(
-                    &self.agent.tool_hooks(),
-                    message,
+                    &self.agent.runtime.tool_hooks(),
+                    Some(message),
                     &spawned.call,
                     &self.context,
                     None,
@@ -960,7 +804,7 @@ impl Run<'_> {
         call: &ToolCall,
         text: String,
     ) -> Result<ToolResultMessage, Error> {
-        self.emit_start(call).await?;
+        crate::runtime::emit_start(self.agent, call, None).await?;
         let outcome = Outcome::synthetic(call, error_output(text));
         self.emit_end(&outcome).await?;
         self.add_tool_result(&outcome).await
@@ -1002,7 +846,7 @@ impl Run<'_> {
     /// then the host's steering messages.
     async fn drain_queue(&self, steering: bool) -> Vec<QueuedMessage> {
         let agent = self.agent;
-        let mut messages = agent.take_queued(steering);
+        let mut messages = agent.queue.take_queued(steering);
         if steering {
             messages.extend(agent.hooks.steering().await);
         }
@@ -1079,16 +923,6 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn emit_start(&self, call: &ToolCall) -> Result<(), Error> {
-        self.emit(&AgentEvent::ToolExecutionStart {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            args: call.arguments.clone(),
-            parent_call_id: None,
-        })
-        .await
-    }
-
     async fn emit_end(&self, outcome: &Outcome) -> Result<(), Error> {
         self.emit(&outcome.end_event(None)).await
     }
@@ -1105,184 +939,6 @@ impl Run<'_> {
     async fn persist(&self, event: &AgentEvent) -> Result<bool, Error> {
         self.agent.emit(event).await
     }
-}
-
-/// Returns a synthetic result when the call cannot execute.
-pub(crate) async fn before_tool_call(
-    hooks: &[Arc<dyn ToolHooks>],
-    context: BeforeToolCallContext<'_>,
-    cancel: &CancellationToken,
-) -> Option<ToolOutput> {
-    for hook in hooks {
-        match hook.before_tool_call(context, cancel).await {
-            Err(error) => return Some(error_output(error.0)),
-            Ok(_) if cancel.is_cancelled() => return Some(error_output("Operation aborted")),
-            Ok(ToolCallDecision::Block {
-                reason,
-                terminate,
-                origin,
-            }) => {
-                let mut output =
-                    error_output(reason.unwrap_or_else(|| "Tool execution was blocked".into()));
-                output.terminate = terminate;
-                output.details = Some(serde_json::json!({ "blocked": Blocked { origin } }));
-                return Some(output);
-            }
-            Ok(ToolCallDecision::Allow) => {}
-        }
-    }
-    cancel
-        .is_cancelled()
-        .then(|| error_output("Operation aborted"))
-}
-
-/// Applies `after_tool_call` overrides to an executed call's output.
-pub(crate) async fn after_tool_call(
-    hooks: &[Arc<dyn ToolHooks>],
-    assistant_message: &AssistantMessage,
-    tool_call: &ToolCall,
-    context: &AgentContext,
-    parent: Option<&str>,
-    output: &mut ToolOutput,
-    cancel: &CancellationToken,
-) {
-    for hook in hooks {
-        let overrides = hook
-            .after_tool_call(
-                AfterToolCallContext {
-                    assistant_message,
-                    tool_call,
-                    result: output,
-                    context,
-                    parent,
-                },
-                cancel,
-            )
-            .await;
-        match overrides {
-            Ok(Some(overrides)) => {
-                if let Some(content) = overrides.content {
-                    output.content = content;
-                    output.structured_content = None;
-                }
-                if let Some(details) = overrides.details {
-                    output.details = Some(details);
-                }
-                if let Some(is_error) = overrides.is_error {
-                    output.is_error = is_error;
-                }
-                if let Some(terminate) = overrides.terminate {
-                    output.terminate = terminate;
-                }
-                if let Some(end_run) = overrides.end_run {
-                    output.end_run = end_run;
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(tool = %tool_call.name, %error, "after_tool_call failed; keeping the executed result");
-            }
-        }
-    }
-}
-
-pub(crate) fn elapsed_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-/// An error result with one text block (pi `createErrorToolResult`).
-pub(crate) fn error_output(text: impl Into<String>) -> ToolOutput {
-    ToolOutput {
-        content: vec![UserBlock::Text { text: text.into() }],
-        is_error: true,
-        ..ToolOutput::default()
-    }
-}
-
-/// Values longer than this are named, not quoted, in validation errors; the model has
-/// its own call.
-const QUOTED_VALUE_BYTES: usize = 200;
-
-/// Validates a call's arguments against its tool's JSON Schema, with pi's error text
-/// (`validateToolArguments`). pi's type coercion is not ported. A failed `anyOf`/`oneOf`
-/// reports the branch the value was meant for (the one with no type mismatch at that
-/// spot), so `"path": [26 items]` reads "has more than 20 items", not "not valid under
-/// any of the schemas".
-pub(crate) fn validate_arguments(tool: &dyn Tool, call: &ToolCall) -> Result<(), String> {
-    if let Some(error) = &call.arguments_error {
-        return Err(format!(
-            "Invalid arguments for tool \"{}\": {error}",
-            call.name
-        ));
-    }
-    let validator = jsonschema::validator_for(tool.parameters()).map_err(|error| {
-        format!(
-            "Invalid parameter schema for tool \"{}\": {error}",
-            call.name
-        )
-    })?;
-    let arguments = Value::Object(call.arguments.clone());
-    let mut errors = Vec::new();
-    for error in validator.iter_errors(&arguments) {
-        describe_error(&error, &mut errors);
-    }
-    if errors.is_empty() {
-        return Ok(());
-    }
-    let compact = serde_json::to_string(&arguments).unwrap_or_default();
-    let received = if compact.len() > 4 * QUOTED_VALUE_BYTES {
-        format!("({} bytes; not repeated)", compact.len())
-    } else {
-        serde_json::to_string_pretty(&arguments).unwrap_or_default()
-    };
-    Err(format!(
-        "Validation failed for tool \"{}\":\n{}\n\nReceived arguments:\n{received}",
-        call.name,
-        errors.join("\n")
-    ))
-}
-
-fn describe_error(error: &ValidationError<'_>, lines: &mut Vec<String>) {
-    let at = error.instance_path().as_str();
-    if let ValidationErrorKind::AnyOf { context } | ValidationErrorKind::OneOfNotValid { context } =
-        error.kind()
-        && let Some(branch) = context
-            .iter()
-            .filter(|branch| {
-                !branch.iter().any(|error| {
-                    matches!(error.kind(), ValidationErrorKind::Type { .. })
-                        && error.instance_path().as_str() == at
-                })
-            })
-            .min_by_key(|branch| branch.len())
-    {
-        for error in branch {
-            describe_error(error, lines);
-        }
-        return;
-    }
-    let path = at.trim_start_matches('/').replace('/', ".");
-    let path = match error.kind() {
-        ValidationErrorKind::Required { property } => {
-            let property = property
-                .as_str()
-                .map_or_else(|| property.to_string(), str::to_owned);
-            if path.is_empty() {
-                property
-            } else {
-                format!("{path}.{property}")
-            }
-        }
-        _ if path.is_empty() => "root".to_owned(),
-        _ => path,
-    };
-    let quoted = serde_json::to_string(error.instance().as_ref()).map_or(0, |text| text.len());
-    let message = if quoted > QUOTED_VALUE_BYTES {
-        error.masked_with("the value").to_string()
-    } else {
-        error.to_string()
-    };
-    lines.push(format!("  - {path}: {message}"));
 }
 
 /// A queued input as a pending message with its origin.

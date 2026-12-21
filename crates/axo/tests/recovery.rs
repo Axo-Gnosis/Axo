@@ -1275,7 +1275,10 @@ async fn provider_encoded_session_reopens_and_replays_provider_owned_reasoning()
         .unwrap();
     let session = host.axo.create_session(options(dir.path())).await.unwrap();
     within(session.prompt("first")).await.unwrap();
-    assert_eq!(session.model().api, axo_ai::ApiKind::ProviderEncoded);
+    assert_eq!(
+        session.model().unwrap().as_registry().unwrap().api,
+        axo_ai::ApiKind::ProviderEncoded
+    );
     let session = common::reopen(&host.axo, session, || options(dir.path())).await;
     within(session.prompt("second")).await.unwrap();
     let requests = host.api.requests();

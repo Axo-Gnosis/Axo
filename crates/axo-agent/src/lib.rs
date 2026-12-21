@@ -1,17 +1,19 @@
 //! axo's agent loop: turns, tool execution, hooks, steering/follow-up queues and
 //! cancellation. A port of pi's `@earendil-works/pi-agent-core` (v1.3.0).
 
-pub mod agent;
+mod agent;
 mod calls;
-pub mod cancel;
-pub mod error;
-pub mod event;
-pub mod hooks;
-pub mod message;
+mod cancel;
+mod error;
+mod event;
+mod hooks;
+mod message;
+mod queue;
 mod run;
-pub mod tool;
+mod runtime;
+mod tool;
 
-pub use agent::{Agent, AgentConfig, QueueMode, RemovedQueued, RunOutcome, SentRequest};
+pub use agent::{Agent, AgentConfig, RunOutcome, SentRequest};
 pub use calls::Calls;
 pub use cancel::CancelReason;
 pub use error::Error;
@@ -22,7 +24,10 @@ pub use hooks::{
     TurnFinish,
 };
 pub use message::{AgentMessage, CustomMessage, QueuedMessage, Unanswered, unanswered_calls};
-pub use run::{Routed, route};
+pub use queue::{InputQueue, QueueMode, RemovedQueued};
+pub use runtime::{
+    IndependentGuard, Routed, ToolHost, ToolRuntime, TopLevelResult, execute_top_level_call, route,
+};
 pub use tool::{
     ExecutionMode, Replay, SteerSignal, Tool, ToolContext, ToolError, ToolInvocationId, ToolOutput,
     ToolUpdate, ToolUpdates,

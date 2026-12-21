@@ -41,6 +41,7 @@ pub use policy::policy_methods;
 pub use remote::Failure;
 pub use store::{InstallError, InstalledCopy, InstalledExtension};
 
+use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -333,14 +334,16 @@ impl Deref for ExtensionScope {
 
 enum Role {
     Root {
-        scopes: Mutex<Vec<Weak<Inner>>>,
+        // Type-erased to break the `Inner -> Role -> Inner` auto-trait recursion cycle.
+        scopes: Mutex<Vec<Weak<dyn Any + Send + Sync>>>,
         next_scope: AtomicU64,
         lifecycle: Mutex<Option<Arc<dyn Lifecycle>>>,
         store_work: tokio::sync::RwLock<()>,
     },
     Scope {
         key: String,
-        parent: Arc<Inner>,
+        // Type-erased `Arc<Inner>` to break the `Inner -> Role -> Inner` auto-trait recursion cycle.
+        parent: Arc<dyn Any + Send + Sync>,
     },
 }
 
@@ -428,9 +431,11 @@ impl Extensions {
         }
         scopes.retain(|weak| weak.strong_count() > 0);
         if scopes.iter().any(|weak| {
-            weak.upgrade().is_some_and(|live| {
-                !live.closed.is_cancelled() && live.scope_key() == Some(options.key.as_str())
-            })
+            weak.upgrade()
+                .and_then(|any| any.downcast::<Inner>().ok())
+                .is_some_and(|live| {
+                    !live.closed.is_cancelled() && live.scope_key() == Some(options.key.as_str())
+                })
         }) {
             return Err(BridgeError::InvalidOptions(format!(
                 "duplicate active extension scope key {:?}",
@@ -445,10 +450,11 @@ impl Extensions {
             self.inner.bun.clone(),
             Role::Scope {
                 key: options.key,
-                parent: Arc::clone(&self.inner),
+                parent: Arc::clone(&self.inner) as Arc<dyn Any + Send + Sync>,
             },
         );
-        scopes.push(Arc::downgrade(&inner));
+        let erased = Arc::clone(&inner) as Arc<dyn Any + Send + Sync>;
+        scopes.push(Arc::downgrade(&erased));
         Ok(ExtensionScope(Arc::new(ExtensionSet { inner })))
     }
 
@@ -701,11 +707,19 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn root(self: &Arc<Self>) -> Arc<Self> {
+    fn parent(&self) -> Option<Arc<Inner>> {
         match &self.role {
-            Role::Root { .. } => Arc::clone(self),
-            Role::Scope { parent, .. } => Arc::clone(parent),
+            Role::Root { .. } => None,
+            Role::Scope { parent, .. } => Some(
+                Arc::clone(parent)
+                    .downcast::<Inner>()
+                    .expect("scope parent is Inner"),
+            ),
         }
+    }
+
+    fn root(self: &Arc<Self>) -> Arc<Self> {
+        self.parent().unwrap_or_else(|| Arc::clone(self))
     }
 
     fn live_scopes(&self) -> Vec<Arc<Self>> {
@@ -714,7 +728,10 @@ impl Inner {
         };
         let mut scopes = scopes.lock().unwrap_or_else(PoisonError::into_inner);
         scopes.retain(|weak| weak.strong_count() > 0);
-        scopes.iter().filter_map(Weak::upgrade).collect()
+        scopes
+            .iter()
+            .filter_map(|weak| weak.upgrade().and_then(|any| any.downcast::<Inner>().ok()))
+            .collect()
     }
 
     async fn teardown(self: Arc<Self>) -> Result<(), BridgeError> {

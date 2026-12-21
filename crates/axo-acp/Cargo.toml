@@ -1,0 +1,47 @@
+[package]
+name = "axo-acp"
+version = "0.0.0"
+description = "Agent Client Protocol (ACP) client driver over axo sessions"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = ["client"]
+client = [
+    "dep:agent-client-protocol-schema",
+    "dep:axo-mcp",
+    "axo-mcp/server",
+    "dep:indexmap",
+]
+
+[dependencies]
+agent-client-protocol-schema = { workspace = true, optional = true }
+async-trait.workspace = true
+axo = { path = "../axo" }
+axo-agent = { path = "../axo-agent" }
+axo-ai = { path = "../axo-ai" }
+axo-mcp = { path = "../axo-mcp", optional = true, default-features = false }
+indexmap = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axo-ai = { path = "../axo-ai", features = ["testing"] }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "acp_e2e"
+harness = false
+required-features = ["client"]
+
+[lints]
+workspace = true

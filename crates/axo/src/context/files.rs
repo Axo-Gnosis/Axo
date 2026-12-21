@@ -321,6 +321,57 @@ impl NestedContext {
             seen.admit(key, content);
         }
     }
+
+    /// Resets to startup files plus every context block along the projected branch,
+    /// covering both projected `ToolResult` messages and non-omitted `Entry::HostToolCall` entries.
+    pub(crate) fn restore_from_projection(
+        &self,
+        entries: &[crate::store::SeqEntry],
+        projection: &crate::store::Projection,
+    ) {
+        let mut restored = Vec::new();
+        for_each_projected_context_file(entries, projection, |path, content| {
+            restored.push((file_key(&path), content));
+        });
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = state.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.clone_from(&state.base);
+        for (key, content) in restored {
+            seen.admit(key, content);
+        }
+    }
+}
+
+/// Visits every `<context-file>` block along the projected branch, falling back to
+/// `Entry::HostToolCall` entries that have not been omitted by `ContextEdit`.
+pub(crate) fn for_each_projected_context_file<'a>(
+    entries: &'a [crate::store::SeqEntry],
+    projection: &'a crate::store::Projection,
+    mut visit: impl FnMut(PathBuf, &'a str),
+) {
+    let mut scan_blocks = |blocks: &'a [UserBlock]| {
+        for block in blocks {
+            if let UserBlock::Text { text } = block
+                && let Some((path, content)) = ContextFile::parse(text)
+            {
+                visit(path, content);
+            }
+        }
+    };
+    for source in &projection.sources {
+        if !source.messages.is_empty() {
+            for message in &projection.messages[source.messages.clone()] {
+                if let AgentMessage::Llm(Message::ToolResult(result)) = message {
+                    scan_blocks(&result.content);
+                }
+            }
+        } else if let Some(entry) = entries.get(source.entry_index)
+            && entry.entry.id().is_none_or(|id| !projection.is_omitted(id))
+            && let crate::store::Entry::HostToolCall { content, .. } = &*entry.entry
+        {
+            scan_blocks(content);
+        }
+    }
 }
 
 #[cfg(test)]

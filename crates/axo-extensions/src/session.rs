@@ -1,6 +1,7 @@
-//! Session bindings: the host composes enabled extensions into `SessionOptions::layer`,
-//! attaches the session it opened, and the manager keeps that layer current through
-//! `Session::set_layer`, serves the runner's session actions and forwards its journal entries.
+//! Session bindings: the host composes enabled extensions into `SessionOptions::layers`,
+//! attaches the session it opened, and the manager keeps that `"extensions"` layer current
+//! through `Session::set_layer`, serves the runner's session actions and forwards its journal
+//! entries.
 
 pub(super) mod bindings;
 
@@ -30,6 +31,10 @@ use crate::peer::{Actions, BridgeCode, CallError, Callbacks, Refusal, RunnerRef,
 use crate::reconcile::gate;
 use crate::remote::{self, CALL_DEADLINE, Failure};
 use crate::{ExtensionDiagnostic, ExtensionEvent, ExtensionSet, Inner, Role};
+
+/// Registration layer key owned by the extension bridge inside `SessionOptions::layers`
+/// and `Session::set_layer`.
+const LAYER_KEY: &str = "extensions";
 
 /// The callable wire names for each extension object.
 pub(crate) fn methods() -> &'static BTreeMap<&'static str, Vec<&'static str>> {
@@ -104,11 +109,12 @@ pub(crate) fn collisions(contributions: &[Arc<Contribution>]) -> Vec<ExtensionDi
 }
 
 impl ExtensionSet {
-    /// Replaces `options.layer` with the enabled extensions, root first and then scope.
-    /// A scope also sets `options.models` to its scoped view; the root leaves it unchanged.
-    /// Leaves the host registrations alone. No I/O; starts nothing.
+    /// Inserts or replaces the `"extensions"` layer in `options.layers` with the enabled
+    /// extensions, root first and then scope. A scope also sets `options.models` to its
+    /// scoped view; the root leaves it unchanged. Leaves the host registrations and any
+    /// other layers alone. No I/O; starts nothing.
     pub fn compose(&self, mut options: SessionOptions) -> SessionOptions {
-        options.layer = self.inner.layer();
+        options.layers.insert(LAYER_KEY.into(), self.inner.layer());
         if matches!(self.inner.role, Role::Scope { .. }) {
             options.models = Some(Arc::clone(&self.inner.models));
         }
@@ -216,7 +222,7 @@ impl Inner {
 
     /// Whether this scope owns `id`: it or its nearest attached spawn ancestor is attached here.
     pub(super) async fn owns_session(&self, id: &str) -> bool {
-        let Role::Scope { parent, .. } = &self.role else {
+        let Some(parent) = self.parent() else {
             return true;
         };
         parent
@@ -320,7 +326,7 @@ async fn apply(inner: &Arc<Inner>, id: &str) {
     if session.spawn_link().is_some() {
         return;
     }
-    let diagnostics: Vec<String> = match session.set_layer(inner.layer()).await {
+    let diagnostics: Vec<String> = match session.set_layer(LAYER_KEY, inner.layer()).await {
         Ok(found) => found.iter().map(ToString::to_string).collect(),
         Err(error) => vec![format!("cannot apply extensions: {error}")],
     };

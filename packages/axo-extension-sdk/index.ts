@@ -212,8 +212,9 @@ export interface ToolRun {
 export type ToolHandler = (run: ToolRun) => Promise<ToolResultInput>;
 
 /**
- * Sees the assistant message and tool call. `before` blocks with an optional reason; `after`
- * also sees the full result and may override its fields. `null` keeps the default behavior.
+ * Sees the assistant message (or `null` for a call executed outside a model turn) and tool
+ * call. `before` blocks with an optional reason; `after` also sees the full result and may
+ * override its fields. `null` keeps the default behavior.
  */
 export interface ToolPolicy {
   before?(

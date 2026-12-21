@@ -4,22 +4,28 @@ use axo_ai::thinking::clamp_level;
 use axo_ai::{Model, ServiceTier, ThinkingLevel};
 use axo_macros::expose;
 
+use super::driver::{ActiveModel, SessionBackend};
 use super::{Session, SessionHooks, detached, journal};
-use crate::config::ModelChoice;
+use crate::config::TargetChoice;
 use crate::error::Error;
 use crate::store::{ChangeCause, Entry};
 
 /// A model, thinking level and chosen service tier, journaled in the order they are picked.
-#[derive(Clone)]
+/// Fields are `None` when not applicable to the session's backend (such as `Driven`).
+#[derive(Clone, Default)]
 pub(super) struct Selection {
-    pub(super) model: Model,
-    pub(super) thinking: ThinkingLevel,
-    pub(super) tier: ServiceTier,
+    pub(super) model: Option<ActiveModel>,
+    pub(super) thinking: Option<ThinkingLevel>,
+    pub(super) tier: Option<ServiceTier>,
 }
 
 impl Selection {
     pub(super) fn same_model(&self, other: &Self) -> bool {
-        self.model.provider == other.model.provider && self.model.id == other.model.id
+        match (&self.model, &other.model) {
+            (Some(a), Some(b)) => a.same_id(b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// The entries that move `current` to this selection. Every entry carries `cause`; without
@@ -37,19 +43,28 @@ impl Selection {
             None => (!asked).then_some(ChangeCause::Model),
         };
         selection_entries(
-            (explicit_model || !self.same_model(current)).then_some(&self.model),
-            (self.thinking != current.thinking).then_some(self.thinking),
-            (self.tier != current.tier).then_some(self.tier),
+            self.model
+                .as_ref()
+                .filter(|_| explicit_model || !self.same_model(current)),
+            self.thinking
+                .filter(|level| Some(*level) != current.thinking),
+            self.tier.filter(|tier| Some(*tier) != current.tier),
             (cause.cloned(), adjusted(asked.0), adjusted(asked.1)),
         )
     }
 }
 
-fn model_change(model: &Model, cause: Option<ChangeCause>) -> Entry {
+fn model_change(model: &ActiveModel, cause: Option<ChangeCause>) -> Entry {
+    let (model_name, context_window) = match model {
+        ActiveModel::Registry(_) => (None, None),
+        ActiveModel::Driver(dm) => (Some(dm.name.clone()), dm.context_window),
+    };
     Entry::ModelChange {
         base: journal::base(),
-        provider: model.provider.clone(),
-        model_id: model.id.clone(),
+        provider: model.provider().to_owned(),
+        model_id: model.id().to_owned(),
+        model_name,
+        context_window,
         cause,
     }
 }
@@ -83,7 +98,7 @@ type Causes = (
 );
 
 fn selection_entries(
-    model: Option<&Model>,
+    model: Option<&ActiveModel>,
     thinking: Option<ThinkingLevel>,
     tier: Option<ServiceTier>,
     (model_cause, thinking_cause, tier_cause): Causes,
@@ -97,15 +112,68 @@ fn selection_entries(
 }
 
 impl SessionHooks {
-    pub(super) fn resolve_model(&self, selector: &str) -> Result<ModelChoice, Error> {
-        self.inherited
-            .config
-            .settings
-            .resolve_model(&self.inherited.models, selector)
+    pub(super) fn resolve_target(&self, selector: &str) -> Result<TargetChoice, Error> {
+        let live_models = match &self.backend {
+            SessionBackend::Driver { driver: driver_id } => self
+                .external_driver()
+                .map(|driver| (driver_id.as_str(), driver.available_models())),
+            _ => None,
+        };
+        if let Some((driver_id, ref models)) = live_models {
+            return self.inherited.config.settings.resolve_target_for_driver(
+                &self.inherited.models,
+                &self.inherited.drivers,
+                driver_id,
+                models,
+                selector,
+            );
+        }
+        self.inherited.config.settings.resolve_target(
+            &self.inherited.models,
+            &self.inherited.drivers,
+            selector,
+        )
+    }
+
+    /// Validates that switching to `model` is permitted on this session's backend.
+    pub(super) fn check_model_backend(&self, model: &ActiveModel) -> Result<(), Error> {
+        match (&self.backend, model) {
+            (SessionBackend::Driven, _) => Err(Error::UnsupportedByBackend {
+                capability: "set_model".into(),
+                backend: self.backend.label(),
+            }),
+            (SessionBackend::Native, ActiveModel::Registry(_)) => Ok(()),
+            (SessionBackend::Native, ActiveModel::Driver(dm)) => Err(Error::CrossBackendSwitch {
+                from: "native".into(),
+                to: dm.driver.clone(),
+            }),
+            (SessionBackend::Driver { driver }, ActiveModel::Registry(_)) => {
+                Err(Error::CrossBackendSwitch {
+                    from: driver.clone(),
+                    to: "native".into(),
+                })
+            }
+            (SessionBackend::Driver { driver }, ActiveModel::Driver(dm)) => {
+                if dm.driver != *driver {
+                    return Err(Error::CrossBackendSwitch {
+                        from: driver.clone(),
+                        to: dm.driver.clone(),
+                    });
+                }
+                if !self.capabilities().can_switch_model {
+                    return Err(Error::UnsupportedByBackend {
+                        capability: "set_model".into(),
+                        backend: driver.clone(),
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Records differences between the current branch and the selected setup,
-    /// so reopening restores what is selected.
+    /// so reopening restores what is selected. Skips model/thinking/tier entries when
+    /// none are selected (e.g. `SessionBackend::Driven`).
     pub(super) async fn record_current_selection(
         &self,
         cause: Option<ChangeCause>,
@@ -121,15 +189,22 @@ impl SessionHooks {
         };
         let _order = self.selection_order.lock().await;
         let selection = self.selection();
-        let same_model = model
-            .as_deref()
-            .and_then(|name| name.strip_prefix(&selection.model.provider))
-            .and_then(|suffix| suffix.strip_prefix('/'))
-            == Some(selection.model.id.as_str());
+        let same_model = match &selection.model {
+            Some(selected) => {
+                model
+                    .as_deref()
+                    .and_then(|name| name.strip_prefix(selected.provider()))
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    == Some(selected.id())
+            }
+            None => true,
+        };
         let mut entries = selection_entries(
-            (!same_model).then_some(&selection.model),
-            (thinking != Some(selection.thinking)).then_some(selection.thinking),
-            (tier.unwrap_or_default() != selection.tier).then_some(selection.tier),
+            selection.model.as_ref().filter(|_| !same_model),
+            selection.thinking.filter(|level| thinking != Some(*level)),
+            selection
+                .tier
+                .filter(|selected| tier.unwrap_or_default() != *selected),
             (cause.clone(), cause.clone(), cause.clone()),
         );
         // A child's persona is its SpawnLink spec; agent_change names only root catalog personas.
@@ -149,18 +224,71 @@ impl SessionHooks {
         Ok(())
     }
 
+    /// Runs driver RPCs (model and/or thinking) before journaling when this session is
+    /// backed by an external driver. Returns the finalized `Selection`.
+    pub(super) async fn apply_driver_selection(
+        &self,
+        current: &Selection,
+        desired: Selection,
+        explicit_model: bool,
+        asked_thinking: bool,
+    ) -> Result<Selection, Error> {
+        let Some(driver) = self.external_driver() else {
+            return Ok(desired);
+        };
+        let mut applied = desired;
+        if let Some(ActiveModel::Driver(dm)) = &applied.model
+            && (explicit_model || !applied.same_model(current))
+        {
+            if !self.capabilities().can_switch_model {
+                return Err(Error::UnsupportedByBackend {
+                    capability: "set_model".into(),
+                    backend: self.backend.label(),
+                });
+            }
+            let updated = driver.set_model(&dm.id).await?;
+            applied.model = Some(ActiveModel::Driver(updated));
+        }
+        if let Some(level) = applied.thinking
+            && (asked_thinking || Some(level) != current.thinking)
+        {
+            if self.capabilities().can_switch_thinking {
+                let updated = driver.set_thinking(level).await?;
+                applied.thinking = Some(updated);
+            } else if asked_thinking {
+                return Err(Error::UnsupportedByBackend {
+                    capability: "set_thinking".into(),
+                    backend: self.backend.label(),
+                });
+            } else {
+                applied.thinking = current.thinking;
+            }
+        }
+        Ok(applied)
+    }
+
     /// Records and selects the model, thinking level and tier.
     pub(super) async fn select_model(
         &self,
-        model: Model,
+        model: ActiveModel,
         thinking: Option<ThinkingLevel>,
         tier: Option<ServiceTier>,
         cause: Option<ChangeCause>,
     ) -> Result<(), Error> {
+        self.check_model_backend(&model)?;
+        if tier.is_some() && !self.capabilities().can_switch_tier {
+            return Err(Error::UnsupportedByBackend {
+                capability: "set_service_tier".into(),
+                backend: self.backend.label(),
+            });
+        }
         let _order = self.selection_order.lock().await;
         let current = self.selection();
         let asked = (thinking.is_some(), tier.is_some());
-        let target = self.target_selection(&current, model, thinking, tier);
+        let desired = self.target_selection(&current, model, thinking, tier);
+        let target = self
+            .apply_driver_selection(&current, desired, true, asked.0)
+            .await?;
         self.append(target.entries_from(&current, true, cause.as_ref(), asked))
             .await?;
         let changed = self.select(|setup| setup.selection = target);
@@ -172,33 +300,48 @@ impl SessionHooks {
     fn next_tier(
         &self,
         current: &Selection,
-        model: &Model,
+        model: &ActiveModel,
         explicit: Option<ServiceTier>,
-    ) -> ServiceTier {
-        self.inherited
-            .config
-            .settings
-            .service_tier
-            .on_model_change
-            .select_tier(
-                Some((&current.model.provider, &current.model.id)),
-                model,
-                current.tier,
-                explicit,
-            )
+    ) -> Option<ServiceTier> {
+        match model {
+            ActiveModel::Registry(native) => Some(
+                self.inherited
+                    .config
+                    .settings
+                    .service_tier
+                    .on_model_change
+                    .select_tier(
+                        current.model.as_ref().map(|m| (m.provider(), m.id())),
+                        &native.provider,
+                        &native.id,
+                        current.tier.unwrap_or_default(),
+                        explicit,
+                    ),
+            ),
+            ActiveModel::Driver(_) => explicit,
+        }
     }
 
     pub(super) fn target_selection(
         &self,
         base: &Selection,
-        model: Model,
+        model: ActiveModel,
         thinking: Option<ThinkingLevel>,
         tier: Option<ServiceTier>,
     ) -> Selection {
+        let thinking = match (&model, thinking.or(base.thinking)) {
+            (ActiveModel::Registry(native), level) => Some(clamp_level(
+                native,
+                level.unwrap_or(self.inherited.config.settings.default_thinking_level),
+            )),
+            (ActiveModel::Driver(dm), Some(level)) => Some(dm.clamp_thinking(level)),
+            (ActiveModel::Driver(_), None) => None,
+        };
+        let tier = self.next_tier(base, &model, tier);
         Selection {
-            thinking: clamp_level(&model, thinking.unwrap_or(base.thinking)),
-            tier: self.next_tier(base, &model, tier),
-            model,
+            model: Some(model),
+            thinking,
+            tier,
         }
     }
 
@@ -208,13 +351,13 @@ impl SessionHooks {
 
     /// Adopts the registry's definition of the selected model when it changed since this
     /// session last selected one, so limits, prices and thinking levels from a reload or
-    /// refresh apply from the next request. A copy the host set stays while the registry is
-    /// unchanged, and so does a model the registry no longer has or a policy layer now blocks
-    /// (its request then fails with `UnknownModel` or `ModelBlocked`). Callers hold
-    /// `selection_order`.
+    /// refresh apply from the next request. Native sessions only. Callers hold `selection_order`.
     pub(super) async fn follow_registry_locked(&self) -> Result<(), Error> {
         let current = self.selection();
-        let Some(now) = self.registry_definition(&current.model) else {
+        let Some(ActiveModel::Registry(current_model)) = &current.model else {
+            return Ok(());
+        };
+        let Some(now) = self.registry_definition(current_model) else {
             return Ok(());
         };
         let applied = self
@@ -226,9 +369,9 @@ impl SessionHooks {
         if applied {
             return Ok(());
         }
-        // Provider and id are unchanged, so only a clamped thinking level is journaled.
-        let level = clamp_level(&now, current.thinking);
-        if level != current.thinking {
+        let current_thinking = current.thinking.unwrap_or_default();
+        let level = clamp_level(&now, current_thinking);
+        if level != current_thinking {
             self.append(vec![thinking_change(
                 level,
                 None,
@@ -237,10 +380,9 @@ impl SessionHooks {
             .await?;
         }
         self.select(|setup| {
-            setup.selection.model = (*now).clone();
-            setup.selection.thinking = level;
+            setup.selection.model = Some(ActiveModel::Registry((*now).clone()));
+            setup.selection.thinking = Some(level);
         });
-        // `select` records the definition only when the model value changed.
         *self
             .registry_model
             .lock()
@@ -254,15 +396,65 @@ impl SessionHooks {
         thinking: Option<ThinkingLevel>,
         tier: Option<ServiceTier>,
         cause: Option<ChangeCause>,
-    ) -> Result<(ThinkingLevel, ServiceTier), Error> {
+    ) -> Result<(Option<ThinkingLevel>, Option<ServiceTier>), Error> {
+        let caps = self.capabilities();
+        if thinking.is_some() && !caps.can_switch_thinking {
+            return Err(Error::UnsupportedByBackend {
+                capability: "set_thinking".into(),
+                backend: self.backend.label(),
+            });
+        }
+        if tier.is_some() && !caps.can_switch_tier {
+            return Err(Error::UnsupportedByBackend {
+                capability: "set_service_tier".into(),
+                backend: self.backend.label(),
+            });
+        }
         let _order = self.selection_order.lock().await;
         let current = self.selection();
-        let level = thinking.map_or(current.thinking, |level| clamp_level(&current.model, level));
-        let chosen = tier.unwrap_or(current.tier);
-        let effective = current.model.effective_tier(chosen);
-        let entry = if level != current.thinking {
-            thinking_change(level, (chosen != current.tier).then_some(chosen), cause)
-        } else if chosen != current.tier {
+        let Some(current_model) = current.model.as_ref() else {
+            if let (Some(driver), Some(requested)) = (self.external_driver(), thinking)
+                && tier.is_none()
+            {
+                let applied = driver.set_thinking(requested).await?;
+                if Some(applied) == current.thinking {
+                    return Ok((Some(applied), None));
+                }
+                self.append(vec![thinking_change(applied, None, cause)])
+                    .await?;
+                let changed = self.select(|setup| {
+                    setup.selection.thinking = Some(applied);
+                });
+                self.latch_or_publish(changed).await?;
+                return Ok((Some(applied), None));
+            }
+            return Err(Error::UnsupportedByBackend {
+                capability: if thinking.is_some() {
+                    "set_thinking"
+                } else {
+                    "set_service_tier"
+                }
+                .into(),
+                backend: self.backend.label(),
+            });
+        };
+        let mut level = thinking
+            .map(|level| current_model.clamp_thinking(level))
+            .or(current.thinking);
+        if let (Some(driver), Some(requested)) = (self.external_driver(), thinking) {
+            let clamped = current_model.clamp_thinking(requested);
+            level = Some(driver.set_thinking(clamped).await?);
+        }
+        let chosen = tier.or(current.tier);
+        let effective = match (current_model, chosen) {
+            (ActiveModel::Registry(model), Some(chosen)) => Some(model.effective_tier(chosen)),
+            _ => chosen,
+        };
+        let thinking_changed = level != current.thinking;
+        let tier_changed = chosen != current.tier;
+        let entry = if thinking_changed && let Some(level) = level {
+            thinking_change(level, tier_changed.then_some(chosen).flatten(), cause)
+        } else if tier_changed && let Some(chosen) = chosen {
             tier_change(chosen, cause)
         } else {
             return Ok((level, effective));
@@ -279,10 +471,10 @@ impl SessionHooks {
     /// Applies a resolved `/model` selector and any thinking or tier suffixes.
     pub(super) async fn select_choice(
         &self,
-        choice: ModelChoice,
+        choice: TargetChoice,
         cause: Option<ChangeCause>,
     ) -> Result<(), Error> {
-        match choice.model {
+        match choice.target {
             Some(model) => {
                 self.select_model(model, choice.thinking, choice.tier, cause)
                     .await
@@ -298,37 +490,122 @@ impl SessionHooks {
 
 #[expose(block = SESSION_SELECTION, object = "session")]
 impl Session {
-    /// The selected model.
+    /// The selected model, if this backend has one (`None` on `Driven`).
     #[ext]
-    pub fn model(&self) -> Model {
+    pub fn model(&self) -> Option<ActiveModel> {
         self.hooks.selection().model
     }
 
-    /// The thinking level applied to the selected model.
+    /// The thinking level applied to the selected model, if any.
     #[ext]
-    pub fn thinking(&self) -> ThinkingLevel {
+    pub fn thinking(&self) -> Option<ThinkingLevel> {
         self.hooks.selection().thinking
     }
 
     /// The chosen service tier; it applies only on models that support it.
     #[ext]
-    pub fn service_tier(&self) -> ServiceTier {
+    pub fn service_tier(&self) -> Option<ServiceTier> {
         self.hooks.selection().tier
     }
 
-    /// The tier requests are sent with on the selected model.
+    /// The tier requests are sent with on the selected model, if applicable.
     #[ext]
-    pub fn effective_service_tier(&self) -> ServiceTier {
+    pub fn effective_service_tier(&self) -> Option<ServiceTier> {
         let selection = self.hooks.selection();
-        selection.model.effective_tier(selection.tier)
+        match (selection.model.as_ref(), selection.tier) {
+            (Some(ActiveModel::Registry(model)), Some(tier)) => Some(model.effective_tier(tier)),
+            (_, tier) => tier,
+        }
     }
 
-    /// Switches the model, clamping the thinking level to it: from the next request,
-    /// immediately when no run is active.
+    /// Models available on this session's backend: registry models on `Native`, live
+    /// driver-advertised models (falling back to the host registry) on `Driver`, empty on `Driven`.
     #[ext]
-    pub async fn set_model(&self, model: Model) -> Result<(), Error> {
+    pub fn available_models(&self) -> Vec<ActiveModel> {
+        match &self.hooks.backend {
+            SessionBackend::Native => self
+                .hooks
+                .inherited
+                .models
+                .all()
+                .iter()
+                .map(|m| ActiveModel::Registry((**m).clone()))
+                .collect(),
+            SessionBackend::Driver { driver: driver_id } => {
+                let live = self
+                    .hooks
+                    .external_driver()
+                    .map(|driver| driver.available_models())
+                    .unwrap_or_default();
+                let models = if live.is_empty() {
+                    self.hooks.inherited.drivers.models_for(driver_id)
+                } else {
+                    live
+                };
+                models.into_iter().map(ActiveModel::Driver).collect()
+            }
+            SessionBackend::Driven => Vec::new(),
+        }
+    }
+
+    /// Thinking levels supported on this session's backend and current model.
+    #[ext]
+    pub fn available_thinking(&self) -> Vec<ThinkingLevel> {
+        match &self.hooks.backend {
+            SessionBackend::Native => self
+                .hooks
+                .selection()
+                .model
+                .as_ref()
+                .and_then(ActiveModel::as_registry)
+                .map(axo_ai::thinking::supported_levels)
+                .unwrap_or_default(),
+            SessionBackend::Driver { .. } => {
+                if !self.capabilities().can_switch_thinking {
+                    return Vec::new();
+                }
+                let live = self
+                    .hooks
+                    .external_driver()
+                    .map(|driver| driver.available_thinking())
+                    .unwrap_or_default();
+                if !live.is_empty() {
+                    return live;
+                }
+                self.hooks
+                    .external_driver()
+                    .and_then(|driver| driver.initial_model())
+                    .or_else(|| {
+                        self.hooks
+                            .selection()
+                            .model
+                            .as_ref()
+                            .and_then(ActiveModel::as_driver)
+                            .cloned()
+                    })
+                    .map(|dm| dm.thinking_levels)
+                    .unwrap_or_default()
+            }
+            SessionBackend::Driven => Vec::new(),
+        }
+    }
+
+    /// Switches the model within the current backend, clamping the thinking level to it:
+    /// from the next request, immediately when no run is active. Cross-backend switches
+    /// return `Error::CrossBackendSwitch`.
+    #[ext]
+    pub async fn set_model(&self, model: ActiveModel) -> Result<(), Error> {
         let hooks = self.hooks.clone();
         detached(async move { hooks.select_model(model, None, None, None).await }).await
+    }
+
+    /// Resolves a model selector (`provider/model`, `driver/model`, `@role`, or suffixes)
+    /// and applies it within the current backend.
+    #[ext]
+    pub async fn select_model(&self, selector: &str) -> Result<(), Error> {
+        let choice = self.hooks.resolve_target(selector)?;
+        let hooks = self.hooks.clone();
+        detached(async move { hooks.select_choice(choice, None).await }).await
     }
 
     /// Sets the thinking level, clamped to the model, from the next request (immediately when
@@ -337,10 +614,8 @@ impl Session {
     pub async fn set_thinking(&self, level: ThinkingLevel) -> Result<ThinkingLevel, Error> {
         let hooks = self.hooks.clone();
         detached(async move {
-            hooks
-                .select_suffixes(Some(level), None, None)
-                .await
-                .map(|s| s.0)
+            let (applied, _) = hooks.select_suffixes(Some(level), None, None).await?;
+            Ok(applied.unwrap_or(level))
         })
         .await
     }
@@ -351,10 +626,8 @@ impl Session {
     pub async fn set_service_tier(&self, tier: ServiceTier) -> Result<ServiceTier, Error> {
         let hooks = self.hooks.clone();
         detached(async move {
-            hooks
-                .select_suffixes(None, Some(tier), None)
-                .await
-                .map(|s| s.1)
+            let (_, effective) = hooks.select_suffixes(None, Some(tier), None).await?;
+            Ok(effective.unwrap_or(tier))
         })
         .await
     }

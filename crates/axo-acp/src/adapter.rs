@@ -1,0 +1,756 @@
+//! Vendor-neutral ACP adapter, hook-bridge, and permission seams.
+//!
+//! [`AcpAdapter`] and [`HookBridge`] keep harness-specific launch flags, `_meta`
+//! extensions, tool-call unwrapping, and lifecycle hooks strictly outside `crates/axo-acp`.
+//! [`GenericAcpAdapter`] implements [`AcpAdapter`] for any standard ACP binary.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use async_trait::async_trait;
+use axo::{
+    DeliveryMode, DriverInitContext, DriverModel, DriverRun, GuidanceOptions, SessionCapabilities,
+    SessionGuidance, SessionToolInfo,
+};
+use axo_ai::{AccountUsage, JsonMap, Usage};
+use axo_mcp::server::{CallIdResolver, McpServerOptions};
+use serde_json::Value;
+use uuid::Uuid;
+
+/// Information describing an inbound ACP `session/request_permission` prompt.
+#[derive(Debug, Clone)]
+pub struct PermissionRequestInfo {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub title: String,
+    pub tool_name: Option<String>,
+    pub kind: Option<String>,
+    pub raw_input: Option<Value>,
+    pub options: Vec<PermissionOptionInfo>,
+}
+
+/// One candidate option offered by the ACP agent in `session/request_permission`.
+#[derive(Debug, Clone)]
+pub struct PermissionOptionInfo {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Host decision for an inbound ACP permission request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    SelectOption(String),
+    Cancel,
+}
+
+/// Interactive host handler invoked by [`BuiltinToolPolicy::AskHost`].
+#[async_trait]
+pub trait PermissionHandler: Send + Sync {
+    async fn decide(&self, req: PermissionRequestInfo) -> PermissionDecision;
+}
+
+/// Policy applied to non-`axo` built-in or foreign tool permission requests.
+#[derive(Clone, Default)]
+pub enum BuiltinToolPolicy {
+    /// Reject every built-in or foreign tool permission request (default).
+    #[default]
+    BlockAll,
+    /// Allow read-only built-ins (`read`, `search`, `fetch`, `think`) and reject mutating ones.
+    AllowReadOnly,
+    /// Allow only built-in tools whose name or title matches an entry in this list.
+    AllowList(Vec<String>),
+    /// Delegate each non-`axo` permission request to a host callback.
+    AskHost(Arc<dyn PermissionHandler>),
+    /// Approve every non-`axo` permission request.
+    AllowAll,
+}
+
+impl fmt::Debug for BuiltinToolPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlockAll => f.write_str("BuiltinToolPolicy::BlockAll"),
+            Self::AllowReadOnly => f.write_str("BuiltinToolPolicy::AllowReadOnly"),
+            Self::AllowList(list) => f
+                .debug_tuple("BuiltinToolPolicy::AllowList")
+                .field(list)
+                .finish(),
+            Self::AskHost(_) => f.write_str("BuiltinToolPolicy::AskHost(..)"),
+            Self::AllowAll => f.write_str("BuiltinToolPolicy::AllowAll"),
+        }
+    }
+}
+
+/// Subprocess launch parameters produced by [`AcpAdapter::prepare_launch`].
+#[derive(Debug, Clone)]
+pub struct AcpLaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    /// Optional override for ACP `session/new.cwd`, `session/resume.cwd`, and `session/fork.cwd`.
+    /// When `None`, `axo`'s session `cwd` is used. Adapters can pass an isolated directory so
+    /// the harness never discovers untrusted workspace hook or rule files.
+    pub session_cwd: Option<PathBuf>,
+}
+
+/// Authenticated loopback MCP endpoint exposed to the ACP agent.
+#[derive(Clone)]
+pub struct AcpMcpEndpoint {
+    pub server_name: String,
+    pub url: String,
+    pub token: String,
+}
+
+impl fmt::Debug for AcpMcpEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpMcpEndpoint")
+            .field("server_name", &self.server_name)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Unwrapped MCP or harness tool invocation extracted from an ACP `tool_call`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedToolCall {
+    pub server: Option<String>,
+    pub tool: String,
+    pub arguments: JsonMap,
+}
+
+/// Context-window and per-turn token usage extracted from an ACP `usage_update`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedUsage {
+    pub used: Option<u64>,
+    pub window: Option<u64>,
+    pub turn_usage: Option<Usage>,
+}
+
+/// Agent identity returned by ACP `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentVersionInfo {
+    pub name: String,
+    pub version: String,
+}
+
+/// Role of an ACP conversation registered on a [`HookBridge`].
+#[derive(Clone)]
+pub enum ConversationRole {
+    /// The primary session conversation backed by an [`AcpRunBridge`].
+    Main(Arc<AcpRunBridge>),
+    /// An ephemeral forked conversation serving [`axo::Session::side`].
+    Side(String),
+}
+
+impl fmt::Debug for ConversationRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Main(bridge) => f
+                .debug_tuple("ConversationRole::Main")
+                .field(&bridge.session_id())
+                .finish(),
+            Self::Side(id) => f.debug_tuple("ConversationRole::Side").field(id).finish(),
+        }
+    }
+}
+
+/// Internal round-flush hook wired by [`crate::client::AcpDriver`] into [`AcpRunBridge`].
+#[async_trait]
+pub(crate) trait RoundFlusher: Send + Sync {
+    async fn flush_round(&self) -> Result<(), axo::Error>;
+}
+
+#[derive(Debug, Clone)]
+struct QueuedCall {
+    call_id: String,
+    tool_name: String,
+    arguments: JsonMap,
+}
+
+#[derive(Default)]
+struct CallMatcherInner {
+    pre_queue: VecDeque<QueuedCall>,
+    unmatched_mcp: VecDeque<QueuedCall>,
+    known_pre_ids: HashSet<String>,
+    bound: HashMap<String, String>,
+}
+
+/// Correlates ACP `toolCallId`s (from `PreToolUse` hooks or `session/update` notifications)
+/// with `axo-mcp` `tools/call` executions in FIFO order regardless of arrival order.
+#[derive(Default)]
+pub(crate) struct CallMatcher {
+    inner: Mutex<CallMatcherInner>,
+}
+
+impl CallMatcher {
+    pub(crate) fn enqueue_pre(&self, call_id: String, tool_name: String, arguments: JsonMap) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.known_pre_ids.insert(call_id.clone()) {
+            inner.pre_queue.push_back(QueuedCall {
+                call_id,
+                tool_name,
+                arguments,
+            });
+        }
+    }
+
+    pub(crate) fn correlate_acp_call(
+        &self,
+        acp_id: &str,
+        tool_name: &str,
+        arguments: &JsonMap,
+    ) -> String {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bound) = inner.bound.get(acp_id) {
+            return bound.clone();
+        }
+        if inner.known_pre_ids.contains(acp_id) {
+            inner.bound.insert(acp_id.to_owned(), acp_id.to_owned());
+            return acp_id.to_owned();
+        }
+        if let Some(matched) = pop_matching(&mut inner.unmatched_mcp, tool_name, arguments) {
+            inner
+                .bound
+                .insert(acp_id.to_owned(), matched.call_id.clone());
+            return matched.call_id;
+        }
+        inner.known_pre_ids.insert(acp_id.to_owned());
+        inner.pre_queue.push_back(QueuedCall {
+            call_id: acp_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            arguments: arguments.clone(),
+        });
+        inner.bound.insert(acp_id.to_owned(), acp_id.to_owned());
+        acp_id.to_owned()
+    }
+
+    pub(crate) fn try_late_correlate(
+        &self,
+        acp_id: &str,
+        tool_name: &str,
+        arguments: &JsonMap,
+    ) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(matched) = pop_matching(&mut inner.unmatched_mcp, tool_name, arguments) {
+            inner
+                .bound
+                .insert(acp_id.to_owned(), matched.call_id.clone());
+            return Some(matched.call_id);
+        }
+        None
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.pre_queue.clear();
+        inner.unmatched_mcp.clear();
+        inner.known_pre_ids.clear();
+        inner.bound.clear();
+    }
+}
+
+impl CallIdResolver for CallMatcher {
+    fn resolve(&self, tool_name: &str, arguments: &JsonMap) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(matched) = pop_matching(&mut inner.pre_queue, tool_name, arguments) {
+            return Some(matched.call_id);
+        }
+        let minted = format!("call_{}", Uuid::now_v7());
+        inner.unmatched_mcp.push_back(QueuedCall {
+            call_id: minted.clone(),
+            tool_name: tool_name.to_owned(),
+            arguments: arguments.clone(),
+        });
+        Some(minted)
+    }
+}
+
+fn pop_matching(
+    queue: &mut VecDeque<QueuedCall>,
+    tool_name: &str,
+    arguments: &JsonMap,
+) -> Option<QueuedCall> {
+    if let Some(pos) = queue
+        .iter()
+        .position(|entry| entry.tool_name == tool_name && entry.arguments == *arguments)
+    {
+        return queue.remove(pos);
+    }
+    queue
+        .iter()
+        .position(|entry| entry.tool_name == tool_name)
+        .and_then(|pos| queue.remove(pos))
+}
+
+/// Live bridge owned by [`crate::client::AcpDriver`] and handed to a [`HookBridge`] for the
+/// active main conversation.
+pub struct AcpRunBridge {
+    cx: DriverInitContext,
+    flusher: Mutex<Option<Arc<dyn RoundFlusher>>>,
+    matcher: Arc<CallMatcher>,
+    setup_dirty: AtomicBool,
+}
+
+impl AcpRunBridge {
+    pub(crate) fn new(cx: DriverInitContext) -> Self {
+        Self {
+            cx,
+            flusher: Mutex::new(None),
+            matcher: Arc::new(CallMatcher::default()),
+            setup_dirty: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn attach_flusher(&self, flusher: Arc<dyn RoundFlusher>) {
+        *self.flusher.lock().unwrap_or_else(PoisonError::into_inner) = Some(flusher);
+    }
+
+    pub(crate) fn matcher(&self) -> &Arc<CallMatcher> {
+        &self.matcher
+    }
+
+    /// The `axo` session identifier backing this bridge.
+    pub fn session_id(&self) -> &str {
+        self.cx.session_id()
+    }
+
+    /// Active [`DriverRun`] if a turn is currently executing on this session.
+    pub fn driver_run(&self) -> Option<Arc<DriverRun>> {
+        self.cx.active_run()
+    }
+
+    /// Flushes Round `k-1`'s `(Assistant, ToolResults...)` into the journal before a
+    /// `PreInvocation` hook drains mid-turn steers, preserving call-result adjacency.
+    pub async fn flush_round_before_next_invocation(&self) -> Result<(), axo::Error> {
+        let flusher = self
+            .flusher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(flusher) = flusher {
+            flusher.flush_round().await?;
+        }
+        Ok(())
+    }
+
+    /// Enqueues an exact `(call_id, tool_name, arguments)` observed in a `PreToolUse` hook so
+    /// [`axo_mcp::server::CallIdResolver`] reuses the exact harness `toolCallId`.
+    pub fn enqueue_pre_tool_use(&self, call_id: String, tool_name: String, arguments: JsonMap) {
+        self.matcher.enqueue_pre(call_id, tool_name, arguments);
+    }
+
+    /// Current structured session guidance.
+    pub fn guidance(&self, opts: GuidanceOptions) -> SessionGuidance {
+        self.cx.guidance(opts)
+    }
+
+    /// Current tool catalog using default delivery wording.
+    pub fn tool_catalog(&self) -> Vec<SessionToolInfo> {
+        self.cx.tool_catalog()
+    }
+
+    /// Current tool catalog tailored for `delivery`.
+    pub fn tool_catalog_for(&self, delivery: DeliveryMode) -> Vec<SessionToolInfo> {
+        self.cx.tool_catalog_for(delivery)
+    }
+
+    /// Marks mode, persona, or tool setup as changed since the last hook injection.
+    pub fn set_setup_dirty(&self) {
+        self.setup_dirty.store(true, Ordering::Release);
+    }
+
+    /// Atomically reads and clears the setup-dirty flag.
+    pub fn take_setup_dirty(&self) -> bool {
+        self.setup_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns the built-in FIFO [`CallIdResolver`] fed by [`Self::enqueue_pre_tool_use`] and
+    /// ACP `tool_call` notifications.
+    pub fn call_id_resolver(&self) -> Arc<dyn CallIdResolver> {
+        self.matcher.clone()
+    }
+}
+
+/// Optional adapter-provided hook server bridging external harness lifecycle hooks into `axo`.
+#[async_trait]
+pub trait HookBridge: Send + Sync {
+    /// Environment variables injected into the ACP subprocess (e.g. `AXO_BRIDGE_URL`, token).
+    fn env(&self) -> BTreeMap<String, String>;
+
+    /// Associates an ACP conversation id with either the main session or a side fork.
+    fn register_conversation(&self, conversation_id: String, role: ConversationRole);
+
+    /// Removes a closed or finished ACP conversation id.
+    fn unregister_conversation(&self, conversation_id: &str);
+
+    /// Optional custom [`CallIdResolver`]; when `None`, [`AcpRunBridge::call_id_resolver`] is used.
+    fn call_id_resolver(&self) -> Option<Arc<dyn CallIdResolver>> {
+        None
+    }
+
+    /// Shuts down the hook bridge after the ACP subprocess has exited.
+    async fn shutdown(&self);
+}
+
+/// Vendor-neutral adapter customizing how [`crate::client::AcpDriver`] launches and talks to
+/// one ACP binary.
+#[async_trait]
+pub trait AcpAdapter: Send + Sync {
+    fn id(&self) -> &str;
+    fn display_name(&self) -> &str;
+
+    fn mcp_server_name(&self) -> &str {
+        "axo"
+    }
+
+    fn builtin_policy(&self) -> BuiltinToolPolicy {
+        BuiltinToolPolicy::BlockAll
+    }
+
+    fn models(&self) -> Vec<DriverModel>;
+
+    async fn refresh_models(&self) -> Result<Vec<DriverModel>, axo::Error> {
+        Ok(self.models())
+    }
+
+    async fn usage(&self) -> Result<Option<AccountUsage>, axo::Error> {
+        Ok(None)
+    }
+
+    async fn start_hook_bridge(
+        &self,
+        _cx: &DriverInitContext,
+    ) -> Result<Option<Arc<dyn HookBridge>>, axo::Error> {
+        Ok(None)
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, axo::Error>;
+
+    fn mcp_options(&self, resolver: Option<Arc<dyn CallIdResolver>>) -> McpServerOptions {
+        let mut opts = McpServerOptions::driver();
+        opts.call_id_resolver = resolver;
+        opts
+    }
+
+    fn capabilities(
+        &self,
+        supports_fork: bool,
+        supports_resume: bool,
+        has_hook_bridge: bool,
+    ) -> SessionCapabilities {
+        SessionCapabilities {
+            can_prompt: true,
+            can_steer_mid_turn: has_hook_bridge,
+            can_compact: false,
+            can_shake: false,
+            can_navigate: false,
+            can_fork_leaf: supports_fork,
+            can_fork_at_entry: false,
+            can_side: supports_fork,
+            can_resume: supports_resume,
+            can_switch_model: true,
+            can_switch_thinking: true,
+            can_switch_tier: false,
+        }
+    }
+
+    fn session_new_meta(
+        &self,
+        _cx: &DriverInitContext,
+        _agent_info: &AgentVersionInfo,
+    ) -> Option<Value> {
+        None
+    }
+
+    fn session_resume_meta(
+        &self,
+        _cx: &DriverInitContext,
+        _agent_info: &AgentVersionInfo,
+    ) -> Option<Value> {
+        None
+    }
+
+    fn unwrap_tool_call(&self, title: &str, raw_input: Option<&Value>) -> Option<ParsedToolCall> {
+        default_unwrap_tool_call(self.mcp_server_name(), title, raw_input)
+    }
+
+    fn parse_usage_update(&self, used: u64, size: u64, _meta: Option<&Value>) -> ParsedUsage {
+        ParsedUsage {
+            used: Some(used),
+            window: (size > 0).then_some(size),
+            turn_usage: None,
+        }
+    }
+
+    fn parse_prompt_usage(&self, usage: Option<&Value>) -> Option<Usage> {
+        default_parse_prompt_usage(usage)
+    }
+
+    /// Called with `_meta` from `session/new`, `session/resume`, or `session/load` responses.
+    fn on_session_meta(&self, _meta: Option<&Value>) {}
+
+    fn model_config_id(&self) -> &str {
+        "model"
+    }
+
+    fn thinking_config_id(&self) -> &str {
+        "thought_level"
+    }
+}
+
+/// Ready-to-use [`AcpAdapter`] for any standard ACP binary (`opencode acp`, `goose`, custom
+/// scripts, etc.).
+#[derive(Debug, Clone)]
+pub struct GenericAcpAdapter {
+    pub id: String,
+    pub display_name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub builtin_policy: BuiltinToolPolicy,
+    pub models: Vec<DriverModel>,
+}
+
+impl GenericAcpAdapter {
+    pub fn new(
+        id: impl Into<String>,
+        display_name: impl Into<String>,
+        command: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            display_name: display_name.into(),
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            builtin_policy: BuiltinToolPolicy::BlockAll,
+            models: Vec::new(),
+        }
+    }
+
+    pub fn with_args(mut self, args: Vec<String>) -> Self {
+        self.args = args;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_builtin_policy(mut self, policy: BuiltinToolPolicy) -> Self {
+        self.builtin_policy = policy;
+        self
+    }
+
+    pub fn with_models(mut self, models: Vec<DriverModel>) -> Self {
+        self.models = models;
+        self
+    }
+}
+
+#[async_trait]
+impl AcpAdapter for GenericAcpAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    fn builtin_policy(&self) -> BuiltinToolPolicy {
+        self.builtin_policy.clone()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.models.clone()
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        _mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, axo::Error> {
+        let mut env = self.env.clone();
+        env.extend(hook_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Ok(AcpLaunchSpec {
+            program: self.command.clone(),
+            args: self.args.clone(),
+            env,
+            cwd: cx.cwd().to_path_buf(),
+            session_cwd: None,
+        })
+    }
+}
+
+/// Default MCP tool-call unwrapper recognizing common `<server>/<tool>`, `<server>:<tool>`,
+/// `<server>.<tool>`, and `mcp__<server>__<tool>` naming conventions.
+pub fn default_unwrap_tool_call(
+    mcp_server_name: &str,
+    title: &str,
+    raw_input: Option<&Value>,
+) -> Option<ParsedToolCall> {
+    let trimmed = title.trim();
+    let arguments = raw_input
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(rest) = trimmed.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return Some(ParsedToolCall {
+            server: Some(server.to_owned()),
+            tool: tool.to_owned(),
+            arguments,
+        });
+    }
+
+    for sep in ['/', ':', '.'] {
+        if let Some((server, tool)) = trimmed.split_once(sep)
+            && server == mcp_server_name
+            && !tool.is_empty()
+        {
+            return Some(ParsedToolCall {
+                server: Some(server.to_owned()),
+                tool: tool.to_owned(),
+                arguments,
+            });
+        }
+    }
+
+    None
+}
+
+/// Default parser for ACP `PromptResponse.usage` payloads.
+pub fn default_parse_prompt_usage(usage: Option<&Value>) -> Option<Usage> {
+    let obj = usage?.as_object()?;
+    let pick = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_u64))
+    };
+    let input = pick(&["inputTokens", "input_tokens", "input"]);
+    let output = pick(&["outputTokens", "output_tokens", "output"]);
+    let cache_read = pick(&[
+        "cachedReadTokens",
+        "cachedInputTokens",
+        "cacheReadTokens",
+        "cache_read_input_tokens",
+        "cacheRead",
+        "cache_read",
+    ]);
+    let cache_write = pick(&[
+        "cachedWriteTokens",
+        "cacheWriteTokens",
+        "cache_creation_input_tokens",
+        "cacheWrite",
+        "cache_write",
+    ]);
+    let reasoning = pick(&[
+        "thoughtTokens",
+        "reasoningTokens",
+        "reasoning_tokens",
+        "reasoning",
+    ]);
+    let total = pick(&["totalTokens", "total_tokens", "total"]);
+
+    if input.is_none()
+        && output.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && reasoning.is_none()
+        && total.is_none()
+    {
+        return None;
+    }
+
+    let input = input.unwrap_or(0);
+    let output = output.unwrap_or(0);
+    let cache_read = cache_read.unwrap_or(0);
+    let cache_write = cache_write.unwrap_or(0);
+    let total_tokens = total.unwrap_or_else(|| {
+        input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+    });
+
+    Some(Usage {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: None,
+        reasoning,
+        total_tokens,
+        cost: None,
+    })
+}
+
+/// Selects the first permission option matching `preferred` order, or cancels.
+pub fn pick_permission_option(
+    options: &[agent_client_protocol_schema::v1::PermissionOption],
+    preferred: &[agent_client_protocol_schema::v1::PermissionOptionKind],
+) -> agent_client_protocol_schema::v1::RequestPermissionOutcome {
+    for kind in preferred {
+        if let Some(opt) = options.iter().find(|opt| opt.kind == *kind) {
+            return agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new(
+                    opt.option_id.clone(),
+                ),
+            );
+        }
+    }
+    agent_client_protocol_schema::v1::RequestPermissionOutcome::Cancelled
+}
+
+/// Calls `adapter.unwrap_tool_call` on `title`, falling back to `name` when present.
+pub(crate) fn unwrap_tool_call_with_name(
+    adapter: &dyn AcpAdapter,
+    title: &str,
+    name: Option<&str>,
+    raw_input: Option<&Value>,
+) -> Option<ParsedToolCall> {
+    adapter
+        .unwrap_tool_call(title, raw_input)
+        .or_else(|| name.and_then(|n| adapter.unwrap_tool_call(n, raw_input)))
+}
+
+/// Composes an optional adapter-provided [`CallIdResolver`] with [`AcpRunBridge`]'s fallback
+/// FIFO matcher.
+pub(crate) struct ChainedCallIdResolver {
+    primary: Arc<dyn CallIdResolver>,
+    fallback: Arc<dyn CallIdResolver>,
+}
+
+impl ChainedCallIdResolver {
+    pub(crate) fn new(primary: Arc<dyn CallIdResolver>, fallback: Arc<dyn CallIdResolver>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl CallIdResolver for ChainedCallIdResolver {
+    fn resolve(&self, tool_name: &str, arguments: &JsonMap) -> Option<String> {
+        self.primary
+            .resolve(tool_name, arguments)
+            .or_else(|| self.fallback.resolve(tool_name, arguments))
+    }
+}

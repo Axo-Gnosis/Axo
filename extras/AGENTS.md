@@ -1,6 +1,6 @@
 # Axo-Extras
 
-Optional, host-agnostic capabilities for axo hosts that stay out of axo's core: subscription providers, pi as a model provider, local model files, predictive text, and long-term memory.
+Optional, host-agnostic capabilities for axo hosts that stay out of axo's core: subscription providers, pi as a model provider, Google Antigravity (`agy acp`) external driver, local model files, predictive text, and long-term memory.
 
 See [../AGENTS.md](../AGENTS.md) for the shared Axo Family layering rules and core code invariants. `extras/` is a separate Cargo workspace excluded from the root workspace so core builds and tests stay fast; its crates depend on `../crates/*` by path, and core crates must never depend on anything under `extras/`.
 
@@ -15,12 +15,12 @@ See [../AGENTS.md](../AGENTS.md) for the shared Axo Family layering rules and co
 ## Living Documentation
 
 - **extras/README.md**: the crate table, provider registration, versioning, and checks. Update it with every crate, API, or behavior change.
-- **extras/<crate>/README.md**: the reference for a crate that needs more than a table row (currently `axo-predict`, `axo-memory`, and `axo-pi`).
+- **extras/<crate>/README.md**: the reference for a crate that needs more than a table row (currently `axo-agy`, `axo-predict`, `axo-memory`, and `axo-pi`).
 - **extras/upstream-sync.md**: where the subscription providers' wire details came from, the upstream commits they were reconciled at, and every deliberate difference. Update it whenever a mirrored value or a deliberate difference changes.
 
 ## Versioning
 
-`axo`, `axo-agent`, and `axo-ai` are local path dependencies into `../crates/*`. Two third-party pins still need to match downstream hosts: the `rusqlite` version and the `candle-core` patch (see `extras/README.md` "Versioning"). Keep shared third-party versions in `extras/Cargo.toml` aligned with root `Cargo.toml`.
+`axo`, `axo-acp`, `axo-agent`, and `axo-ai` are local path dependencies into `../crates/*`. Two third-party pins still need to match downstream hosts: the `rusqlite` version and the `candle-core` patch (see `extras/README.md` "Versioning"). Keep shared third-party versions in `extras/Cargo.toml` aligned with root `Cargo.toml`.
 
 ## Development
 

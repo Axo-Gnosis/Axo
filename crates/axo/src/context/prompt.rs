@@ -15,6 +15,7 @@ use crate::context::definitions::LiveDefinitions;
 use crate::context::files::ContextFile;
 use crate::context::skills::{Skill, escape_xml};
 use crate::context::{Diagnostic, DiagnosticOrigin};
+use crate::session::DeliveryMode;
 
 /// A built prompt: section name → rendered `<name>\n{body}\n</name>`, in prompt order
 /// `delegation, system, agent, docs, tools, schemes, work, prose, project_context, skills, team, cwd, dev_shell, date, <host sections>`,
@@ -107,17 +108,17 @@ pub(crate) struct PromptShape {
 const BUNDLED_DELEGATION: &str = include_str!("../../prompts/DELEGATION.md");
 const BUNDLED_SYSTEM: &str = include_str!("../../prompts/SYSTEM.md");
 const BUNDLED_PROSE: &str = include_str!("../../prompts/PROSE.md");
-/// Builds sections without I/O or validation. `system`, `work` and `prose` come
-/// from the overrides, else the bundled file (none for `WORK.md`); an empty
-/// override disables the section. `dev_shell` is the resolved prompt note and
-/// `date` is today as `YYYY-MM-DD`.
-pub(crate) fn build_sections(
+/// Builds unwrapped section bodies without I/O or validation. `system`, `work` and
+/// `prose` come from the overrides, else the bundled file (none for `WORK.md`); an empty
+/// override disables the section. `dev_shell` is the resolved prompt note and `date` is
+/// today as `YYYY-MM-DD`.
+pub(crate) fn build_section_bodies(
     sources: &PromptSources,
     shape: &PromptShape,
     dev_shell: Option<&str>,
     date: &str,
+    delivery: DeliveryMode,
 ) -> Sections {
-    // Bodies first; rendering into tags happens at the end, after host overrides.
     let mut bodies: IndexMap<String, String> = IndexMap::new();
 
     let prompt_file = |name: &str, bundled: &str| -> String {
@@ -146,7 +147,7 @@ pub(crate) fn build_sections(
         );
     }
 
-    bodies.insert("tools".into(), render_guidelines(&shape.tools));
+    bodies.insert("tools".into(), render_guidelines(&shape.tools, delivery));
     if !shape.tools.is_empty() && !shape.scheme_docs.is_empty() {
         let mut body = "Tools accept these URLs as paths. In bash, a URL that is a whole argument, a `--flag=`/`NAME=` value or a redirect target becomes its file path.".to_owned();
         for doc in &shape.scheme_docs {
@@ -228,6 +229,18 @@ pub(crate) fn build_sections(
     bodies
         .into_iter()
         .filter(|(_, body)| !body.trim().is_empty())
+        .collect()
+}
+
+/// Builds sections wrapped in `<name>\n{body}\n</name>` for native transcript system messages.
+pub(crate) fn build_sections(
+    sources: &PromptSources,
+    shape: &PromptShape,
+    dev_shell: Option<&str>,
+    date: &str,
+) -> Sections {
+    build_section_bodies(sources, shape, dev_shell, date, DeliveryMode::Push)
+        .into_iter()
         .map(|(name, body)| {
             let rendered = format!("<{name}>\n{body}\n</{name}>");
             (name, rendered)
@@ -235,13 +248,35 @@ pub(crate) fn build_sections(
         .collect()
 }
 
+/// Delivery-aware guidelines for one tool, rewriting push-delivery wording on `PullOnly` sessions.
+pub(crate) fn tool_guidelines(tool: &dyn Tool, delivery: DeliveryMode) -> Vec<String> {
+    tool.prompt_guidelines()
+        .iter()
+        .filter_map(|rule| {
+            let trimmed = rule.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if delivery == DeliveryMode::PullOnly
+                && tool.name() == "bash"
+                && trimmed.contains(crate::tools::bash::PUSH_GUIDELINE_MARKER)
+            {
+                return Some(crate::tools::bash::PULL_GUIDELINE.to_owned());
+            }
+            Some(trimmed.to_owned())
+        })
+        .collect()
+}
+
 /// Deduplicated, trimmed tool guidelines in tool order.
-fn render_guidelines(tools: &[Arc<dyn Tool>]) -> String {
+fn render_guidelines(tools: &[Arc<dyn Tool>], delivery: DeliveryMode) -> String {
     let mut seen = HashSet::new();
     let mut rules = Vec::new();
-    for rule in tools.iter().flat_map(|tool| tool.prompt_guidelines()) {
-        let rule = rule.trim();
-        if !rule.is_empty() && seen.insert(rule) {
+    for rule in tools
+        .iter()
+        .flat_map(|tool| tool_guidelines(tool.as_ref(), delivery))
+    {
+        if seen.insert(rule.clone()) {
             rules.push(format!("- {rule}"));
         }
     }

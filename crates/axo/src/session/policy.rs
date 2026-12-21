@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use axo_agent::{
-    AfterToolCallContext, AfterToolCallResult, Agent, BeforeToolCallContext, ToolCallDecision,
-    ToolError, ToolHooks,
+    AfterToolCallContext, AfterToolCallResult, BeforeToolCallContext, ToolCallDecision, ToolError,
+    ToolHooks,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -285,11 +285,12 @@ impl SessionHooks {
             .clone()
     }
 
-    /// Stores `policies` and gives the agent the fixed hooks followed by them, under the
-    /// policies lock so concurrent installs land in the order they store.
-    pub(super) fn install_policies(&self, agent: &Agent, policies: Vec<Arc<dyn ToolPolicy>>) {
+    /// Stores `policies` and installs the fixed hooks followed by them onto the shared
+    /// [`ToolRuntime`], under the policies lock so concurrent installs land in order.
+    pub(super) fn install_policies(&self, policies: Vec<Arc<dyn ToolPolicy>>) {
         let mut live = self.policies.lock().unwrap_or_else(PoisonError::into_inner);
-        agent.set_tool_hooks(tool_hooks(&self.fixed_hooks, &self.scope, &policies));
+        self.runtime
+            .set_tool_hooks(tool_hooks(&self.fixed_hooks, &self.scope, &policies));
         *live = policies;
     }
 

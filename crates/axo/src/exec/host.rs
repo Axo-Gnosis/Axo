@@ -192,26 +192,19 @@ impl ProcessSupervisor {
         })
     }
 
-    /// Starts `spec` in a fresh container. Cancelling the returned future at any point
-    /// leaves nothing behind.
+    /// Starts `spec` in a fresh container with stdin closed (`/dev/null`). Cancelling the
+    /// returned future at any point leaves nothing behind.
     #[ext(skip = "live process handles; commands go through tools.runBash")]
     pub async fn spawn(&self, spec: ExecSpec) -> Result<Process, String> {
-        match &self.supervision {
-            Supervision::ProcessGroup => spawn_group(spec),
-            Supervision::Cgroup {
-                program,
-                args,
-                cgroup_root,
-            } => {
-                let root = self
-                    .ready
-                    .get_or_init(|| async { probe(cgroup_root.as_deref()) })
-                    .await
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                spawn_cgroup(program, args, root, spec).await
-            }
-        }
+        self.spawn_inner(spec, false).await
+    }
+
+    /// Starts `spec` in a fresh container with stdin, stdout, and stderr all piped
+    /// (`Process::stdin` is `Some`). Used for interactive stdio protocol subprocesses such as
+    /// ACP or MCP servers so they inherit process-group / cgroup containment and drop safety.
+    #[ext(skip = "live process handles; commands go through tools.runBash")]
+    pub async fn spawn_piped(&self, spec: ExecSpec) -> Result<Process, String> {
+        self.spawn_inner(spec, true).await
     }
 
     /// Runs to completion like `Command::output`, then kills anything left in the
@@ -242,6 +235,25 @@ impl ProcessSupervisor {
 }
 
 impl ProcessSupervisor {
+    async fn spawn_inner(&self, spec: ExecSpec, piped: bool) -> Result<Process, String> {
+        match &self.supervision {
+            Supervision::ProcessGroup => spawn_group(spec, piped),
+            Supervision::Cgroup {
+                program,
+                args,
+                cgroup_root,
+            } => {
+                let root = self
+                    .ready
+                    .get_or_init(|| async { probe(cgroup_root.as_deref()) })
+                    .await
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                spawn_cgroup(program, args, root, spec, piped).await
+            }
+        }
+    }
+
     /// Runs like [`Self::output`], draining stderr and capping stdout at `max_stdout` bytes.
     /// Kills the container and returns `Ok(None)` as soon as stdout exceeds `max_stdout`.
     pub(crate) async fn output_capped(
@@ -374,14 +386,14 @@ fn probe(cgroup_root: Option<&Path>) -> Result<PathBuf, String> {
 
 /// Starts `spec` as the leader of a new process group. Nothing is awaited before the
 /// `Process` owns the group, so cancellation cannot leak anything.
-fn spawn_group(spec: ExecSpec) -> Result<Process, String> {
+fn spawn_group(spec: ExecSpec, piped: bool) -> Result<Process, String> {
     let failed = |err: String| format!("Failed to start {}: {err}", spec.program.display());
     let mut root = Command::new(&spec.program);
     root.args(&spec.args)
         .current_dir(&spec.cwd)
         .env_clear()
         .envs(&spec.env)
-        .stdin(Stdio::null())
+        .stdin(if piped { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -415,6 +427,7 @@ fn spawn_group(spec: ExecSpec) -> Result<Process, String> {
             Some((child, stdin))
         });
     Ok(Process {
+        stdin: if piped { root.stdin.take() } else { None },
         stdout: root.stdout.take(),
         stderr: root.stderr.take(),
         root,
@@ -431,7 +444,12 @@ async fn spawn_cgroup(
     args: &[OsString],
     root: &Path,
     spec: ExecSpec,
+    piped: bool,
 ) -> Result<Process, String> {
+    let records = env_records(&spec.env);
+    if piped && records.len() > super::supervisor::MAX_PIPED_ENV_BYTES {
+        return Err("environment exceeds maximum size".to_owned());
+    }
     let dir = root.join(format!("axo-job-{}", Uuid::now_v7()));
     std::fs::create_dir(&dir).map_err(|err| unavailable(root, err))?;
     // Until `Process` owns the directory, failing or cancelled paths remove it here.
@@ -476,7 +494,7 @@ async fn spawn_cgroup(
     // stdin and is applied only after cgroup entry, at `exec`.
     let mut root = Command::new(program);
     root.args(args)
-        .arg("enter")
+        .arg(if piped { "enter-piped" } else { "enter" })
         .arg(&dir)
         .arg(&spec.program)
         .args(&spec.args)
@@ -509,11 +527,12 @@ async fn spawn_cgroup(
     };
 
     // Declared before `process`: a cancelled write drops `process` first, SIGKILLing
-    // the root while it still waits for EOF, so a partial environment never runs.
+    // the root while it still waits for its environment, so a partial environment never runs.
     let mut env_pipe = root.stdin.take();
     empty.0 = None;
     drop(empty);
-    let process = Process {
+    let mut process = Process {
+        stdin: None,
         stdout: root.stdout.take(),
         stderr: root.stderr.take(),
         root,
@@ -526,10 +545,21 @@ async fn spawn_cgroup(
         closed: false,
     };
     if let Some(pipe) = env_pipe.as_mut() {
-        // A failed write means the root already died; `wait` reports its status.
-        let _ = pipe.write_all(&env_records(&spec.env)).await;
+        if piped {
+            let len = u32::try_from(records.len())
+                .map_err(|_| "environment exceeds maximum size".to_owned())?;
+            let _ = pipe.write_all(&len.to_be_bytes()).await;
+            let _ = pipe.write_all(&records).await;
+        } else {
+            // A failed write means the root already died; `wait` reports its status.
+            let _ = pipe.write_all(&records).await;
+        }
     }
-    drop(env_pipe);
+    if piped {
+        process.stdin = env_pipe;
+    } else {
+        drop(env_pipe);
+    }
     Ok(process)
 }
 
@@ -599,6 +629,8 @@ impl Drop for EmptyDir<'_> {
 /// finishes kills everything in the container; in cgroup mode the guardian then
 /// removes the directory.
 pub struct Process {
+    /// Piped stdin when spawned via [`ProcessSupervisor::spawn_piped`]; `None` for [`ProcessSupervisor::spawn`].
+    pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
     root: Child,

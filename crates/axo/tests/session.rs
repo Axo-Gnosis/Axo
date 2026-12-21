@@ -1048,7 +1048,10 @@ async fn summarized_navigation_uses_effective_branch_and_preserves_live_selectio
     .await;
     let (path, destination) = navigation_history(&host, dir.path()).await;
     let session = host.open_session(&path, options(dir.path())).await.unwrap();
-    session.set_model(live_model).await.unwrap();
+    session
+        .set_model(axo::ActiveModel::Registry(live_model))
+        .await
+        .unwrap();
     let thinking = session
         .set_thinking(axo_ai::ThinkingLevel::High)
         .await
@@ -1160,7 +1163,10 @@ async fn failed_cancelled_and_oversized_navigation_do_not_move_the_leaf() {
         let session = host.open_session(&path, options(dir.path())).await.unwrap();
         if scenario == "oversize" {
             model.context_window = 8192;
-            session.set_model(model).await.unwrap();
+            session
+                .set_model(axo::ActiveModel::Registry(model))
+                .await
+                .unwrap();
         }
         let before = session.attach(None).await.missed;
         let messages = axo::project(&before, None).messages;
@@ -1234,8 +1240,8 @@ async fn suffix_pair_is_one_journal_selection() {
     within(session.prompt("persist this session"))
         .await
         .unwrap();
-    assert_eq!(session.thinking(), ThinkingLevel::Low);
-    assert_eq!(session.service_tier(), ServiceTier::Standard);
+    assert_eq!(session.thinking(), Some(ThinkingLevel::Low));
+    assert_eq!(session.service_tier(), Some(ServiceTier::Standard));
     let before = common::journal(&session).len();
     let selector = || axo::Command::Model {
         model: ":high:fast".into(),
@@ -1248,8 +1254,8 @@ async fn suffix_pair_is_one_journal_selection() {
     assert_eq!(change["type"], "thinking_level_change");
     assert_eq!(change["thinkingLevel"], "high");
     assert_eq!(change["serviceTier"], "fast");
-    assert_eq!(session.thinking(), ThinkingLevel::High);
-    assert_eq!(session.service_tier(), ServiceTier::Fast);
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+    assert_eq!(session.service_tier(), Some(ServiceTier::Fast));
     session.run_command(selector()).await.unwrap();
     assert_eq!(common::journal(&session), lines);
 
@@ -1258,8 +1264,8 @@ async fn suffix_pair_is_one_journal_selection() {
         ..options(dir.path())
     })
     .await;
-    assert_eq!(reopened.thinking(), ThinkingLevel::High);
-    assert_eq!(reopened.service_tier(), ServiceTier::Fast);
+    assert_eq!(reopened.thinking(), Some(ThinkingLevel::High));
+    assert_eq!(reopened.service_tier(), Some(ServiceTier::Fast));
 }
 
 #[tokio::test]
@@ -1283,7 +1289,7 @@ async fn sessions_follow_registry_changes_but_keep_host_copies() {
     };
     host.reload(config(50_000)).await;
     within(session.prompt("first")).await.unwrap();
-    assert_eq!(session.model().context_window, 50_000);
+    assert_eq!(session.model().unwrap().context_window(), Some(50_000));
     let lines = common::journal(&session);
     let prompt = lines
         .iter()
@@ -1296,14 +1302,17 @@ async fn sessions_follow_registry_changes_but_keep_host_copies() {
         "{lines:#?}"
     );
 
-    let mut copy = session.model();
+    let mut copy = session.model().unwrap().as_registry().unwrap().clone();
     copy.context_window = 30_000;
-    session.set_model(copy).await.unwrap();
+    session
+        .set_model(axo::ActiveModel::Registry(copy))
+        .await
+        .unwrap();
     within(session.prompt("second")).await.unwrap();
-    assert_eq!(session.model().context_window, 30_000);
+    assert_eq!(session.model().unwrap().context_window(), Some(30_000));
     host.reload(config(70_000)).await;
     within(session.prompt("third")).await.unwrap();
-    assert_eq!(session.model().context_window, 70_000);
+    assert_eq!(session.model().unwrap().context_window(), Some(70_000));
     let windows: Vec<_> = host
         .api
         .requests()
@@ -1517,7 +1526,10 @@ async fn personas_restore_from_the_journal_and_switch_the_next_request_shape() {
     );
     let snapshot = reopened.attach(None).await.live;
     assert_eq!(snapshot.setup.selected.agent.as_deref(), Some("b"));
-    assert_eq!(snapshot.setup.selected.model.id, reopened.model().id);
+    assert_eq!(
+        snapshot.setup.selected.model.as_ref().unwrap().id(),
+        reopened.model().unwrap().id()
+    );
     assert_eq!(snapshot.setup.selected.thinking, reopened.thinking());
     let initial_tools = requests[0]
         .transcript
@@ -1812,13 +1824,16 @@ mod keywords {
             .unwrap();
         assert!(session.keywords().is_empty());
         session
-            .set_layer(axo::Registrations {
-                definitions: Definitions {
-                    keywords: vec![orchestrate()],
+            .set_layer(
+                "test",
+                axo::Registrations {
+                    definitions: Definitions {
+                        keywords: vec![orchestrate()],
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            })
+            )
             .await
             .unwrap();
         assert!(session.keywords().is_empty());

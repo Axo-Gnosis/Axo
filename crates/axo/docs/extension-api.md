@@ -11,6 +11,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | Method | Parameters | Summary |
 | --- | --- | --- |
 | path |  | The session file path, known even before a lazily created file exists. |
+| backend |  | Which execution backend owns this session (Native, Driven, or Driver). |
+| capabilities |  | Operations supported by this session's backend. |
 | spawnLink |  | The spawn link of a child session; None for root sessions and forks. |
 | agent |  | The selected root persona, or the definition this child was spawned with. |
 | config |  | The effective configuration for this session. |
@@ -27,7 +29,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | commandJobs | callId | The job ids of the commands a tool call started, oldest first, foreground commands included. |
 | background | callId | Requests promotion of each foreground command or script the call started. Work that finishes first stays foreground. |
 | tools |  | The tools this session exposes: direct ones in prompt order, then deferred catalog entries. Reading it promotes nothing. |
-| commands |  | The commands a host may offer: built-ins, modes, registered commands, then skills whose names none of those take. |
+| toolsFor | delivery | Tools this session exposes with descriptions/guidelines tailored to delivery. |
+| commands |  | The commands a host may offer: built-ins, modes, registered commands, then skills whose names none of those take, filtered by this session's capabilities. |
 | modes |  | The mode definitions in force now; empty for children. |
 | keywords |  | Every keyword definition in force now, disabled ones included; empty for children. |
 | keywordMatches | text | The keywords that would fire in text typed as a message right now, as byte ranges into text. A leading /command token is skipped, as on submission. |
@@ -36,11 +39,14 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | setAgent | name? | Switches the root persona, applying its model selector when present: from the next request, immediately when no run is active. Changing the system prompt and tools is cache-heavy on models without mid-conversation system-message and tool changes. |
 | answer | callId, answers | Settles the pending question of tool call call_id. A submission that does not fit the document returns Error::InvalidInput and leaves the question pending. |
 | dismiss | callId | Dismisses a pending question; its call returns a result telling the model to continue without answers. |
-| model |  | The selected model. |
-| thinking |  | The thinking level applied to the selected model. |
+| model |  | The selected model, if this backend has one (None on Driven). |
+| thinking |  | The thinking level applied to the selected model, if any. |
 | serviceTier |  | The chosen service tier; it applies only on models that support it. |
-| effectiveServiceTier |  | The tier requests are sent with on the selected model. |
-| setModel | model | Switches the model, clamping the thinking level to it: from the next request, immediately when no run is active. |
+| effectiveServiceTier |  | The tier requests are sent with on the selected model, if applicable. |
+| availableModels |  | Models available on this session's backend: registry models on Native, live driver-advertised models (falling back to the host registry) on Driver, empty on Driven. |
+| availableThinking |  | Thinking levels supported on this session's backend and current model. |
+| setModel | model | Switches the model within the current backend, clamping the thinking level to it: from the next request, immediately when no run is active. Cross-backend switches return Error::CrossBackendSwitch. |
+| selectModel | selector | Resolves a model selector (provider/model, driver/model, @role, or suffixes) and applies it within the current backend. |
 | setThinking | level | Sets the thinking level, clamped to the model, from the next request (immediately when no run is active); returns the level applied. |
 | setServiceTier | tier | Chooses the service tier from the next request (immediately when no run is active); returns the tier the selected model applies. |
 | contextUsage |  | The current estimated context size and effective compaction limits. |
@@ -64,6 +70,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | jobOutput | jobId, offset, limit | Reads up to one MiB of raw output from a job at a byte offset. |
 | jobChunks | jobId, offset, limit | Reads up to one MiB from a job, labeled by stream, at a byte offset. |
 | entries | after?, limit? | Reads journal entries after a sequence number, with the same limits as host.readSession. |
+| callTool | name, arguments | Executes one top-level tool call directly through this session's tool pipeline. |
 | live |  | Takes a snapshot of the current live session state. |
 | compact | focus? | Summarizes eligible history without submitting an ordinary user turn; focus tells the summary what to prioritize (blank focus counts as none). |
 | shake | mode | Removes eligible blocks into recoverable session artifacts, without model calls. |
@@ -73,6 +80,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | setup |  | The selected setup and the one requests run with. |
 | acceptResult | callId, options | Accepts the pending review: the mode ends and the accepted value is recorded on its mode_change. options.message, else the mode's result.then, is then submitted as a follow-up, which starts a run; a blank message submits nothing. Error::Busy while a run or maintenance is active; an invalid replacement leaves the review pending. An error after the mode change was written (a failed setup latch or follow-up) leaves the result accepted: check LiveSnapshot::pending_result to tell the two apart. |
 | renderSkill | name, args | Renders a discovered skill with command arguments, including skills hidden from the model. |
+| guidance | opts | Builds structured session guidance (unwrapped prompt sections and active mode) for MCP servers, external harness drivers, and host UIs without modifying session state. |
 | inspectPrompt |  | Inspects local builder and recorded prompt state without rebuilding or I/O. |
 | contextFiles |  | Inspects loaded startup files and recorded nested blocks, never rereading disk. This is not the set of files guaranteed to appear in a provider request. |
 | fileLedger |  | Read-only copy of recorded full-file hashes, keyed by canonical file path. |
@@ -89,10 +97,13 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | Rust method | Reason |
 | --- | --- |
 | SESSION_CORE::id | the handle carries it as the id property |
+| SESSION_CORE::active_driver_run | driver runtime handle |
 | SESSION_CORE::append_custom | namespaced per caller; see the wire method |
 | SESSION_CORE::custom | namespaced per caller; see the wire method |
 | SESSION_CORE::command_output | live reader; the wire method reads one page |
 | SESSION_CORE::job_output | live reader; the wire method reads one page |
+| SESSION_CORE::call_tool | takes CancellationToken; see the wire method |
+| SESSION_CORE::execute_tool | host tool execution with explicit call id |
 | SESSION_CORE::schemes | live registry; scheme operations are on tools (e.g. parseUrl, exactUrl, locate, readFile) |
 | SESSION_CORE::parse_command | nested result; the wire method flattens it |
 | SESSION_CORE::shutdown | lifecycle belongs to the host |
@@ -106,7 +117,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | SESSION_REGISTRATIONS::set_schemes | replaces the host's own registrations; extensions register through their manifest |
 | SESSION_REGISTRATIONS::set_tools | replaces the host's own registrations; extensions register through their manifest |
 | SESSION_REGISTRATIONS::set_definitions | replaces the host's own registrations; extensions register through their manifest |
-| SESSION_REGISTRATIONS::set_layer | replaces the host's own registrations; extensions register through their manifest |
+| SESSION_REGISTRATIONS::set_layer | replaces a host composition layer; extensions register through their manifest |
+| SESSION_REGISTRATIONS::remove_layer | removes a host composition layer; extensions register through their manifest |
 | SESSION_FORK::fork | lifecycle belongs to the host |
 | SESSION_DELIVERY::prompt | records caller provenance; see the wire method |
 | SESSION_DELIVERY::prompt_with | records caller provenance; see the wire method |
@@ -204,6 +216,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | --- | --- |
 | AXO::builder | host construction |
 | AXO::models | live registry; reached through the models object |
+| AXO::drivers | live registry; host manages external drivers |
 | AXO::invoke | the dispatcher itself |
 | AXO::invoke_models | the dispatcher itself |
 | AXO::supervisor | live process handles; commands go through tools.runBash |

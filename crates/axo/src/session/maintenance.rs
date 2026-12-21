@@ -235,14 +235,27 @@ impl SessionHooks {
         usage: Usage,
         note: Option<String>,
     ) -> Result<(), Error> {
+        self.record_usage_by(kind, &model.provider, &model.id, usage, note)
+            .await
+    }
+
+    /// Appends a `usage` entry for non-zero `usage` given explicit `(provider, model_id)`.
+    pub(super) async fn record_usage_by(
+        &self,
+        kind: &str,
+        provider: &str,
+        model_id: &str,
+        usage: Usage,
+        note: Option<String>,
+    ) -> Result<(), Error> {
         if usage == Usage::default() {
             return Ok(());
         }
         self.append(vec![Entry::Usage {
             base: journal::base(),
             kind: kind.into(),
-            provider: model.provider.clone(),
-            model: model.id.clone(),
+            provider: provider.to_owned(),
+            model: model_id.to_owned(),
             usage,
             note,
         }])
@@ -262,9 +275,14 @@ impl SessionHooks {
             compaction::summary::SummaryFailure,
         >,
     ) -> Result<Result<(compaction::summary::GeneratedSummary, Model), (Error, bool)>, Error> {
-        let Selection {
-            model, thinking, ..
-        } = self.effective_selection();
+        let Selection { thinking, .. } = self.effective_selection();
+        let model = self
+            .effective_registry_model()
+            .ok_or_else(|| Error::UnsupportedByBackend {
+                capability: kind.to_owned(),
+                backend: self.backend.label(),
+            })?;
+        let thinking = thinking.unwrap_or_default();
         let context = compaction::summary::SummaryContext {
             streamer: self.inherited.streamer.as_ref(),
             model: &model,
@@ -382,7 +400,9 @@ impl SessionHooks {
             let mode = ElisionMode::Clearing {
                 limits,
                 goal: ClearGoal::Below(limits.clearing_target()),
-                gemini: self.effective_model().api == ApiKind::GoogleGenerativeAi,
+                gemini: self
+                    .effective_registry_model()
+                    .is_some_and(|model| model.api == ApiKind::GoogleGenerativeAi),
             };
             if self.elide(mode, cancel).await? {
                 return Ok(true);
@@ -504,7 +524,9 @@ impl SessionHooks {
         if !self.maintenance.settings.enabled {
             return Ok(false);
         }
-        let model = self.effective_model();
+        let Some(model) = self.effective_registry_model() else {
+            return Ok(false);
+        };
         let limits = Limits::resolve(&model, &self.maintenance.settings)?;
         if reason == CompactionReason::Threshold {
             let estimate = compaction::estimate(&self.journal.view().projection);
@@ -578,7 +600,13 @@ impl SessionHooks {
         focus: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let limits = Limits::resolve(&self.effective_model(), &self.maintenance.settings)?;
+        let model = self
+            .effective_registry_model()
+            .ok_or_else(|| Error::UnsupportedByBackend {
+                capability: "navigate".into(),
+                backend: self.backend.label(),
+            })?;
+        let limits = Limits::resolve(&model, &self.maintenance.settings)?;
         let (prepared, revision, scale, from_id) = {
             let view = self.journal.view();
             if let Some(target) = &target
@@ -667,7 +695,7 @@ impl SessionHooks {
 
     async fn standalone(
         self: Arc<Self>,
-        agent: Arc<Agent>,
+        agent: Option<Arc<Agent>>,
         operation: MaintenanceOperation,
         cancel: CancellationToken,
     ) -> Result<(), Error> {
@@ -676,8 +704,13 @@ impl SessionHooks {
             async {
                 match operation {
                     MaintenanceOperation::Compact { focus } => {
-                        let limits =
-                            Limits::resolve(&self.effective_model(), &self.maintenance.settings)?;
+                        let model = self.effective_registry_model().ok_or_else(|| {
+                            Error::UnsupportedByBackend {
+                                capability: "compact".into(),
+                                backend: self.backend.label(),
+                            }
+                        })?;
+                        let limits = Limits::resolve(&model, &self.maintenance.settings)?;
                         self.compact_inner(
                             CompactionReason::Manual,
                             limits,
@@ -700,7 +733,11 @@ impl SessionHooks {
                 }
                 Ok::<(), Error>(())
             },
-            || agent.set_messages(self.journal.view().projection.messages.clone()),
+            || {
+                if let Some(agent) = agent {
+                    agent.set_messages(self.journal.view().projection.messages.clone());
+                }
+            },
         )
         .await
     }
@@ -718,7 +755,7 @@ impl Session {
         detached(
             self.hooks
                 .clone()
-                .standalone(self.agent.clone(), operation, cancel),
+                .standalone(self.hooks.native_agent(), operation, cancel),
         )
         .await
     }
@@ -727,6 +764,12 @@ impl Session {
     /// the summary what to prioritize (blank focus counts as none).
     #[ext]
     pub async fn compact(&self, focus: Option<String>) -> Result<(), Error> {
+        if !self.capabilities().can_compact {
+            return Err(Error::UnsupportedByBackend {
+                capability: "compact".into(),
+                backend: self.hooks.backend.label(),
+            });
+        }
         self.start_maintenance(
             MaintenanceKind::Compact,
             MaintenanceOperation::Compact {
@@ -739,6 +782,12 @@ impl Session {
     /// Removes eligible blocks into recoverable session artifacts, without model calls.
     #[ext]
     pub async fn shake(&self, mode: ShakeMode) -> Result<(), Error> {
+        if !self.capabilities().can_shake {
+            return Err(Error::UnsupportedByBackend {
+                capability: "shake".into(),
+                backend: self.hooks.backend.label(),
+            });
+        }
         self.start_maintenance(MaintenanceKind::Shake, MaintenanceOperation::Shake(mode))
             .await
     }
@@ -754,6 +803,12 @@ impl Session {
         target: Option<EntryId>,
         options: NavigateOptions,
     ) -> Result<(), Error> {
+        if !self.capabilities().can_navigate {
+            return Err(Error::UnsupportedByBackend {
+                capability: "navigate".into(),
+                backend: self.hooks.backend.label(),
+            });
+        }
         let focus = normalize_focus(options.focus);
         if options.summarize {
             return self
@@ -768,7 +823,7 @@ impl Session {
                 "navigate focus requires summarize".into(),
             ));
         }
-        let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
+        let (hooks, agent) = (self.hooks.clone(), self.hooks.native_agent());
         detached(async move {
             // Owns the session like a run, so no prompt starts from the old position.
             if !hooks.claim_idle() {
@@ -793,7 +848,9 @@ impl Session {
             hooks.rebase_promoted();
             hooks.install_tools();
             hooks.sync_sections().await?;
-            agent.set_messages(hooks.journal.view().projection.messages.clone());
+            if let Some(agent) = agent {
+                agent.set_messages(hooks.journal.view().projection.messages.clone());
+            }
             Ok(())
         })
         .await

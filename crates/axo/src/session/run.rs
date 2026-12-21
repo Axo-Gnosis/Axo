@@ -1,11 +1,11 @@
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use axo_agent::{
-    Agent, AgentContext, AgentEvent, AgentMessage, CancelReason, HookError, LoopHooks,
-    MessageOrigin, Persist, PersistError, QueuedMessage, RequestCache, RunOutcome, TurnContext,
-    TurnFinish,
+    Agent, AgentContext, AgentEvent, AgentMessage, CancelReason, HookError, IndependentGuard,
+    LoopHooks, MessageOrigin, Persist, PersistError, QueuedMessage, RequestCache, RunOutcome,
+    SteerSignal, Tool, ToolHost, ToolRuntime, TopLevelResult, TurnContext, TurnFinish,
 };
 use axo_ai::{
     Accumulator, AssistantMessage, JsonMap, Message, Model, StopReason, ToolCall,
@@ -13,18 +13,39 @@ use axo_ai::{
 };
 use futures::FutureExt;
 use serde_json::Value;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::children::ChildState;
+use super::driver::{DriverRun, DriverToolOutcome, RunCancel, SessionDriver};
 use super::{PendingNestedCall, SessionEvent, SessionHooks, journal};
 use crate::compaction::{self, Limits};
 use crate::error::Error;
-use crate::jobs::ChildProgress;
+use crate::jobs::{ChildProgress, Receipts};
 use crate::recovery;
-use crate::store::{self, CompactionReason, Entry, EntryId};
-use crate::tools::output::{MAX_YIELD_FAILURES, YIELD, YIELD_NUDGE};
+use crate::store::{self, CompactionReason, Entry, EntryId, SeqEntry};
+use crate::tools::output::{MAX_YIELD_FAILURES, YIELD, YIELD_NUDGE, YieldState};
 use crate::tools::truncate::floor_char_boundary;
+
+/// Outcome of one standalone top-level tool execution via [`crate::Session::call_tool`].
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallOutcome {
+    pub call_id: String,
+    /// Effective tool name after dispatcher routing.
+    pub name: String,
+    pub content: Vec<UserBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
+    pub is_error: bool,
+    pub end_run: bool,
+    pub duration_ms: u64,
+    pub entry: SeqEntry,
+}
 
 /// The open run's live state, updated and relayed under the same lock.
 #[derive(Default)]
@@ -50,81 +71,434 @@ pub(super) enum RunRequest {
     },
 }
 
-/// Runs `request` and settles it. Callers spawn it, so the run ends (and `run_end` is
-/// written) even when nobody awaits the result.
-pub(super) async fn run_to_settle(
-    agent: Arc<Agent>,
-    hooks: Arc<SessionHooks>,
-    request: RunRequest,
-) -> Result<RunOutcome, Error> {
+async fn acquire_child_slot(hooks: &SessionHooks) -> Option<OwnedSemaphorePermit> {
     // ponytail: a waiting child holds its slot while its own children queue; nested trees at maxConcurrent can deadlock — release the slot while in wait if maxDepth > 1 becomes common.
     // ponytail: only a team's first runs reserve slots together; later member runs queue one by one
-    let _slot = if let Some(child) = &hooks.child {
-        let first_slot = child
-            .first_slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let reserved = match first_slot {
-            Some(receiver) => receiver.await.ok(),
-            None => None,
-        };
-        Some(match reserved {
-            Some(permit) => permit,
-            None => match hooks.inherited.run_slots.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    if let Some(parent) = hooks
-                        .inherited
-                        .sessions
-                        .registry(&child.link.parent_session_id)
-                    {
-                        parent.child_queued(&hooks.session_id);
-                    }
-                    hooks
-                        .inherited
-                        .run_slots
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("never closed")
-                }
-            },
-        })
-    } else {
-        None
+    let child = hooks.child.as_ref()?;
+    let first_slot = child
+        .first_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let reserved = match first_slot {
+        Some(receiver) => receiver.await.ok(),
+        None => None,
     };
-    let result = std::panic::AssertUnwindSafe(async {
-        match request {
-            RunRequest::Prompt(messages) => agent.prompt(messages).await,
-            RunRequest::Continue => agent.continue_run().await,
-            RunRequest::RecoverResponse {
-                response,
-                model,
-                results,
-            } => agent.recover_response(response, model, results).await,
-        }
+    Some(match reserved {
+        Some(permit) => permit,
+        None => match hooks.inherited.run_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(parent) = hooks
+                    .inherited
+                    .sessions
+                    .registry(&child.link.parent_session_id)
+                {
+                    parent.child_queued(&hooks.session_id);
+                }
+                hooks
+                    .inherited
+                    .run_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("never closed")
+            }
+        },
     })
-    .catch_unwind()
-    .await;
-    // A fallible hook may have committed an omission or a prefix of edits before
-    // failing. Reconcile even then; the next prompt must not resurrect raw failures.
-    agent.set_messages(hooks.journal.view().projection.messages.clone());
+}
+
+struct RunActiveGuard {
+    hooks: Arc<SessionHooks>,
+    clear_driver_run: bool,
+}
+
+impl Drop for RunActiveGuard {
+    fn drop(&mut self) {
+        self.hooks.run_active.store(false, Ordering::Release);
+        if self.clear_driver_run {
+            *self
+                .hooks
+                .active_driver_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+}
+
+async fn run_guarded(
+    hooks: &Arc<SessionHooks>,
+    clear_driver_run: bool,
+    panic_label: &'static str,
+    work: impl std::future::Future<Output = Result<RunOutcome, Error>>,
+    after: impl FnOnce(),
+) -> Result<RunOutcome, Error> {
+    let _slot = acquire_child_slot(hooks).await;
+    hooks.run_active.store(true, Ordering::Release);
+    let active = RunActiveGuard {
+        hooks: hooks.clone(),
+        clear_driver_run,
+    };
+    let result = std::panic::AssertUnwindSafe(work).catch_unwind().await;
+    drop(active);
+    after();
     match result {
-        Ok(result) => hooks.settle(&agent, result).await,
+        Ok(result) => hooks.settle_run(result).await,
         Err(panic) => {
             let outcome = if hooks.shutdown.load(Ordering::Acquire) {
                 RunOutcome::Aborted(CancelReason::Shutdown)
             } else {
-                RunOutcome::Failed("Agent task panicked".into())
+                RunOutcome::Failed(panic_label.into())
             };
-            let _ = hooks.settle(&agent, Ok(outcome)).await;
+            let _ = hooks.settle_run(Ok(outcome)).await;
             std::panic::resume_unwind(panic)
         }
     }
 }
 
+/// Runs `request` on a native `Agent` and settles it. Callers spawn it, so the run ends
+/// (and `run_end` is written) even when nobody awaits the result.
+pub(super) async fn run_to_settle(
+    agent: Arc<Agent>,
+    hooks: Arc<SessionHooks>,
+    request: RunRequest,
+) -> Result<RunOutcome, Error> {
+    let run_agent = agent.clone();
+    run_guarded(
+        &hooks,
+        false,
+        "Agent task panicked",
+        async move {
+            match request {
+                RunRequest::Prompt(messages) => run_agent.prompt(messages).await,
+                RunRequest::Continue => run_agent.continue_run().await,
+                RunRequest::RecoverResponse {
+                    response,
+                    model,
+                    results,
+                } => run_agent.recover_response(response, model, results).await,
+            }
+            .map_err(Error::Agent)
+        },
+        || {
+            // A fallible hook may have committed an omission or a prefix of edits before
+            // failing. Reconcile even then; the next prompt must not resurrect raw failures.
+            agent.set_messages(hooks.journal.view().projection.messages.clone());
+        },
+    )
+    .await
+}
+
+/// Runs one prompt/delivery batch on an external [`SessionDriver`] and settles it.
+pub(super) async fn run_external_to_settle(
+    driver: Arc<dyn SessionDriver>,
+    hooks: Arc<SessionHooks>,
+    input: Vec<QueuedMessage>,
+) -> Result<RunOutcome, Error> {
+    let run_hooks = hooks.clone();
+    run_guarded(
+        &hooks,
+        true,
+        "Driver task panicked",
+        async move {
+            run_hooks.begin_child_run();
+            if let Some(child) = &run_hooks.child {
+                // Count round 1 at start so limit == 1 matches native prepare_request semantics.
+                child.budget.request();
+            }
+            let run_id = Uuid::now_v7().to_string();
+            run_hooks
+                .append(vec![Entry::RunStart {
+                    base: journal::base(),
+                    run_id: run_id.clone(),
+                }])
+                .await?;
+            {
+                let mut live = run_hooks.live();
+                live.run_id = Some(run_id.clone());
+                live.usage = Usage::default();
+            }
+            let _ = run_hooks
+                .events
+                .send(Arc::new(SessionEvent::Agent(AgentEvent::AgentStart)));
+
+            run_hooks.apply_keywords(&input).await?;
+            run_hooks.latch().await?;
+
+            let cancel = RunCancel::new();
+            let run = Arc::new(DriverRun::new(
+                run_hooks.clone(),
+                run_id,
+                driver.capabilities().can_steer_mid_turn,
+            ));
+            // Publish the cancel handle before checking shutdown/stop_requested so a Stop
+            // racing with startup is never lost.
+            *run_hooks
+                .active_driver_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((run.clone(), cancel.clone()));
+            if run_hooks.shutdown.load(Ordering::Acquire) {
+                cancel.cancel(CancelReason::Shutdown);
+            } else if run_hooks.stop_requested.swap(false, Ordering::AcqRel) {
+                cancel.cancel(CancelReason::User);
+            }
+
+            driver.run(run, input, cancel).await
+        },
+        || {
+            hooks.relay_live(
+                &AgentEvent::AgentEnd {
+                    messages: Vec::new(),
+                },
+                |live| {
+                    live.streaming = None;
+                    live.tool_calls.clear();
+                },
+            );
+            hooks.publish_child_tools(Vec::new());
+        },
+    )
+    .await
+}
+
 impl SessionHooks {
+    pub(super) fn child_state(&self) -> Option<&ChildState> {
+        self.child.as_ref()
+    }
+
+    pub(super) fn yield_state(&self) -> Option<&Arc<YieldState>> {
+        self.child.as_ref().and_then(|child| child.output.as_ref())
+    }
+
+    pub(super) fn begin_child_run(&self) {
+        if let Some(child) = &self.child {
+            child.budget.reset();
+            if let Some(output) = &child.output {
+                output.reset();
+            }
+            if let Some(parent) = self
+                .inherited
+                .sessions
+                .registry(&child.link.parent_session_id)
+            {
+                parent.child_running(&self.session_id);
+            }
+        }
+    }
+
+    pub(super) fn publish_child_progress(&self, usage: Usage) {
+        if let Some(child) = &self.child
+            && let Some(parent) = self.parent_registry()
+        {
+            let turns = child.budget.requests();
+            parent.child_progress(
+                &self.session_id,
+                ChildProgress {
+                    turns,
+                    max_turns: child.budget.limit,
+                    wrapping_up: turns >= child.budget.limit,
+                    yield_failures: child.output.as_ref().map_or(0, |output| output.failures()),
+                    usage,
+                    tools: Vec::new(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn relay_tool_start(&self, call: ToolCall) {
+        let event = AgentEvent::ToolExecutionStart {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            args: call.arguments.clone(),
+            parent_call_id: None,
+        };
+        let tools = self.relay_live(&event, |live| {
+            live.tool_calls.push(call);
+            tool_names(live)
+        });
+        self.publish_child_tools(tools);
+    }
+
+    pub(super) fn relay_tool_end(
+        &self,
+        call_id: String,
+        name: String,
+        result: axo_agent::ToolOutput,
+        duration_ms: Option<u64>,
+    ) {
+        let event = AgentEvent::ToolExecutionEnd {
+            call_id: call_id.clone(),
+            name,
+            result,
+            parent_call_id: None,
+            invocation: None,
+            duration_ms,
+        };
+        let tools = self.relay_live(&event, |live| {
+            live.tool_calls.retain(|call| call.id != call_id);
+            tool_names(live)
+        });
+        self.publish_child_tools(tools);
+    }
+
+    /// Appends `batch` and settles `receipts` even if the append fails.
+    pub(super) async fn append_settled(
+        &self,
+        batch: Vec<Entry>,
+        receipts: Receipts,
+    ) -> Result<Vec<SeqEntry>, Error> {
+        let appended = self.append(batch).await;
+        self.tools
+            .runner
+            .jobs
+            .settle(receipts, appended.is_ok())
+            .await;
+        appended
+    }
+
+    /// Appends `batch` and settles every `Receipts` in order, even if the append fails.
+    pub(super) async fn append_settled_many(
+        &self,
+        batch: Vec<Entry>,
+        receipts: Vec<Receipts>,
+    ) -> Result<Vec<SeqEntry>, Error> {
+        let appended = self.append(batch).await;
+        let ok = appended.is_ok();
+        for receipt in receipts {
+            self.tools.runner.jobs.settle(receipt, ok).await;
+        }
+        appended
+    }
+
+    /// Executes one top-level tool call and settles its `JobRegistry` receipts before
+    /// releasing its `IndependentGuard`.
+    pub(super) async fn execute_and_settle_tool(
+        self: &Arc<Self>,
+        call_id: String,
+        name: String,
+        arguments: JsonMap,
+        steer: SteerSignal,
+        cancel: CancellationToken,
+        build_entry: impl FnOnce(&TopLevelResult, &mut Receipts) -> Option<Entry>,
+    ) -> Result<(TopLevelResult, Option<SeqEntry>), Error> {
+        let call = ToolCall {
+            id: call_id,
+            name,
+            arguments,
+            arguments_error: None,
+            thought_signature: None,
+        };
+        let mut top = axo_agent::execute_top_level_call(self.clone(), call, steer, cancel).await;
+        let guard: Option<IndependentGuard> = top.guard.take();
+        let mut receipts = guard
+            .as_ref()
+            .map(|guard| {
+                self.tools
+                    .runner
+                    .jobs
+                    .receipts(&MessageOrigin::Tool(guard.id()))
+            })
+            .unwrap_or_default();
+        let entry = build_entry(&top, &mut receipts);
+        let settled = if let Some(entry) = entry {
+            let mut batch = Vec::with_capacity(2);
+            // The start first: a receipt never names a job whose start is not on disk.
+            batch.extend(receipts.start.take());
+            batch.push(entry);
+            let appended = self.append_settled(batch, receipts).await;
+            drop(guard);
+            appended?.pop()
+        } else {
+            self.tools.runner.jobs.settle(receipts, true).await;
+            drop(guard);
+            None
+        };
+        Ok((top, settled))
+    }
+
+    pub(super) async fn execute_tool(
+        self: &Arc<Self>,
+        call_id: Option<String>,
+        name: String,
+        arguments: JsonMap,
+        cancel: CancellationToken,
+    ) -> Result<DriverToolOutcome, Error> {
+        let call_id = call_id.unwrap_or_else(|| format!("call_{}", Uuid::now_v7()));
+        if let Some(run) = self.active_driver_run() {
+            return run.execute_tool(call_id, name, arguments, cancel).await;
+        }
+        let (outcome, _) = self
+            .execute_standalone_tool(call_id, name, arguments, cancel)
+            .await?;
+        Ok(outcome)
+    }
+
+    async fn execute_standalone_tool(
+        self: &Arc<Self>,
+        call_id: String,
+        name: String,
+        arguments: JsonMap,
+        cancel: CancellationToken,
+    ) -> Result<(DriverToolOutcome, SeqEntry), Error> {
+        let (top, entry) = self
+            .execute_and_settle_tool(
+                call_id,
+                name,
+                arguments,
+                SteerSignal::never(),
+                cancel,
+                |top, receipts| {
+                    Some(Entry::HostToolCall {
+                        base: journal::base(),
+                        call_id: top.call_id.clone(),
+                        name: top.name.clone(),
+                        arguments: top.arguments.clone(),
+                        content: top.output.content.clone(),
+                        details: top.output.details.clone(),
+                        is_error: top.output.is_error,
+                        admitted_jobs: std::mem::take(&mut receipts.admitted_jobs),
+                        delivered_jobs: std::mem::take(&mut receipts.delivered_jobs),
+                    })
+                },
+            )
+            .await?;
+        let entry = entry.expect("host_tool_call appended");
+        Ok((
+            DriverToolOutcome {
+                call_id: top.call_id,
+                name: top.name,
+                arguments: top.arguments,
+                output: top.output,
+                duration_ms: top.duration_ms,
+            },
+            entry,
+        ))
+    }
+
+    pub(super) async fn call_tool_with_id(
+        self: &Arc<Self>,
+        call_id: Option<String>,
+        name: &str,
+        arguments: JsonMap,
+        cancel: CancellationToken,
+    ) -> Result<ToolCallOutcome, Error> {
+        let call_id = call_id.unwrap_or_else(|| format!("call_{}", Uuid::now_v7()));
+        let (outcome, entry) = self
+            .execute_standalone_tool(call_id, name.to_owned(), arguments, cancel)
+            .await?;
+        Ok(ToolCallOutcome {
+            call_id: outcome.call_id,
+            name: outcome.name,
+            content: outcome.output.content,
+            details: outcome.output.details,
+            structured_content: outcome.output.structured_content,
+            is_error: outcome.output.is_error,
+            end_run: outcome.output.end_run,
+            duration_ms: outcome.duration_ms,
+            entry,
+        })
+    }
+
     pub(super) fn live(&self) -> MutexGuard<'_, LiveRun> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -138,7 +512,11 @@ impl SessionHooks {
     }
 
     /// Keep live state and its event on the same side of an attach snapshot.
-    fn relay_live<T>(&self, event: &AgentEvent, update: impl FnOnce(&mut LiveRun) -> T) -> T {
+    pub(super) fn relay_live<T>(
+        &self,
+        event: &AgentEvent,
+        update: impl FnOnce(&mut LiveRun) -> T,
+    ) -> T {
         let mut live = self.live();
         let out = update(&mut live);
         let _ = self
@@ -149,7 +527,7 @@ impl SessionHooks {
 
     /// Show a child's executing tools on its parent's job row, so hosts see them without
     /// subscribing to the child.
-    fn publish_child_tools(&self, tools: Vec<String>) {
+    pub(super) fn publish_child_tools(&self, tools: Vec<String>) {
         if let Some(parent) = self.parent_registry() {
             parent.child_tools(&self.session_id, tools);
         }
@@ -207,15 +585,11 @@ impl SessionHooks {
     /// admissions the run never committed are released first. A failed run, or a failed
     /// `run_end`, pauses automatic delivery until the user acts; a Stop already latched
     /// when pressed, so input sent since then still starts the next run.
-    async fn settle(
-        &self,
-        agent: &Agent,
-        result: Result<RunOutcome, axo_agent::Error>,
-    ) -> Result<RunOutcome, Error> {
+    async fn settle_run(&self, result: Result<RunOutcome, Error>) -> Result<RunOutcome, Error> {
         self.tools
             .runner
             .jobs
-            .release_uncommitted(|id| agent.is_nested_invocation_active(id));
+            .release_uncommitted(|id| self.runtime.is_independent_active(id));
         if !matches!(
             result,
             Ok(RunOutcome::Done | RunOutcome::Aborted(CancelReason::User))
@@ -287,7 +661,7 @@ impl SessionHooks {
         }
         self.release_or_deliver();
         closed?;
-        result.map_err(Error::Agent)
+        result
     }
 
     fn yield_nudge(&self) -> bool {
@@ -304,6 +678,40 @@ fn tool_names(live: &LiveRun) -> Vec<String> {
         .iter()
         .map(|call| call.name.clone())
         .collect()
+}
+
+#[async_trait]
+impl ToolHost for SessionHooks {
+    fn tools_snapshot(&self) -> (Vec<Arc<dyn Tool>>, Vec<Arc<dyn Tool>>) {
+        (self.declared_tools(), self.catalog())
+    }
+
+    fn context_snapshot(&self) -> AgentContext {
+        let (tools, deferred) = self.tools_snapshot();
+        AgentContext {
+            messages: self.projected_messages(),
+            tools,
+            deferred,
+        }
+    }
+
+    fn runtime(&self) -> &Arc<ToolRuntime> {
+        &self.runtime
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) || self.runtime.is_stopped()
+    }
+
+    async fn emit_event(&self, event: &AgentEvent) -> Result<bool, axo_agent::Error> {
+        if !matches!(event, AgentEvent::AgentEnd { .. }) && self.shutting_down() {
+            return Ok(false);
+        }
+        Persist::persist(self, event)
+            .await
+            .map_err(axo_agent::Error::Persist)?;
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -354,7 +762,9 @@ impl LoopHooks for SessionHooks {
         let result: Result<TurnFinish, Error> = async {
             let response = turn.message;
             self.check_live(cancel)?;
-            let model = self.effective_model();
+            let model = self.effective_registry_model().ok_or_else(|| {
+                Error::InvalidHistory("Native turn without registry model".into())
+            })?;
             if !recovery::served_by(response, &model) {
                 let state = {
                     let view = self.journal.view();
@@ -601,20 +1011,8 @@ impl Persist for SessionHooks {
     /// only the journal task; live state changes under a lock that is never held across
     /// an await.
     async fn persist(&self, event: &AgentEvent) -> Result<(), PersistError> {
-        if matches!(event, AgentEvent::AgentStart)
-            && let Some(child) = &self.child
-        {
-            child.budget.reset();
-            if let Some(output) = &child.output {
-                output.reset();
-            }
-            if let Some(parent) = self
-                .inherited
-                .sessions
-                .registry(&child.link.parent_session_id)
-            {
-                parent.child_running(&self.session_id);
-            }
+        if matches!(event, AgentEvent::AgentStart) {
+            self.begin_child_run();
         }
         match event {
             // A resumed run keeps the id of the run it continues.
@@ -660,9 +1058,9 @@ impl Persist for SessionHooks {
                     setup: is_assistant.then(|| self.reply_setup()),
                     prompt_estimate,
                 });
-                let appended = self.append(batch).await;
-                jobs.settle(receipts, appended.is_ok()).await;
-                appended.map_err(|err| PersistError(err.to_string()))?;
+                self.append_settled(batch, receipts)
+                    .await
+                    .map_err(|err| PersistError(err.to_string()))?;
                 let (open, usage) = {
                     let mut live = self.live();
                     if let AgentMessage::Llm(Message::Assistant(response)) = message {
@@ -670,26 +1068,8 @@ impl Persist for SessionHooks {
                     }
                     (live.run_id.is_some(), live.usage.clone())
                 };
-                if matches!(message, AgentMessage::Llm(Message::Assistant(_)))
-                    && let Some(child) = &self.child
-                    && let Some(parent) = self.parent_registry()
-                    && open
-                {
-                    let turns = child.budget.requests();
-                    parent.child_progress(
-                        &self.session_id,
-                        ChildProgress {
-                            turns,
-                            max_turns: child.budget.limit,
-                            wrapping_up: turns >= child.budget.limit,
-                            yield_failures: child
-                                .output
-                                .as_ref()
-                                .map_or(0, |output| output.failures()),
-                            usage,
-                            tools: Vec::new(),
-                        },
-                    );
+                if matches!(message, AgentMessage::Llm(Message::Assistant(_))) && open {
+                    self.publish_child_progress(usage);
                 }
             }
             AgentEvent::ToolExecutionStart {
@@ -759,8 +1139,7 @@ impl Persist for SessionHooks {
                     admitted_jobs: std::mem::take(&mut receipts.admitted_jobs),
                     delivered_jobs: std::mem::take(&mut receipts.delivered_jobs),
                 });
-                let appended = self.append(batch).await;
-                jobs.settle(receipts, appended.is_ok()).await;
+                let appended = self.append_settled(batch, receipts).await;
                 // Subscribers see the end even if its record failed, so no call stays pending.
                 let _ = self
                     .events
@@ -793,7 +1172,7 @@ impl Persist for SessionHooks {
         }
         if matches!(event, AgentEvent::AgentStart)
             && self.stop_requested.swap(false, Ordering::AcqRel)
-            && let Some(agent) = self.agent.get().and_then(Weak::upgrade)
+            && let Some(agent) = self.native_agent()
         {
             agent.cancel(CancelReason::User);
         }

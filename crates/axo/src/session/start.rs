@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use axo_agent::{Agent, AgentConfig, AgentMessage, Tool, ToolHooks};
-use axo_ai::{Message, Model, Models, ServiceTier, Streamer, ThinkingLevel, Usage};
+use axo_agent::{Agent, AgentConfig, AgentMessage, InputQueue, Tool, ToolHooks, ToolRuntime};
+use axo_ai::{Message, Models, ServiceTier, Streamer, ThinkingLevel, Usage};
 use futures::future::{BoxFuture, join_all};
+use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -13,19 +14,24 @@ use tracing::warn;
 use super::children::{self, ChildState, SessionTable, TurnBudget};
 use super::codemode::CodemodeTool;
 use super::delivery::{ActivityState, enqueue};
+use super::driver::{
+    ActiveModel, DriverInitContext, DriverRegistry, SessionBackend, SessionCapabilities,
+    SessionDriverFactory,
+};
+use super::events::ContextUsage;
 use super::journal::Journal;
 use super::maintenance::Maintenance;
 use super::policy::{ModeGate, tool_hooks};
 use super::prompt::{PromptState, SessionPrompt, ShapeBase, ToolBase, shape};
 use super::registrations::check_section_name;
 use super::resume::Resumption;
-use super::run::{LiveRun, RunRequest, run_to_settle};
+use super::run::{LiveRun, RunRequest, run_external_to_settle, run_to_settle};
 use super::setup::{Setup, SetupState};
 use super::spawn::SpawnTool;
 use super::team::{self, TeamSeat};
 use super::{
-    AgentRoutes, Layers, LiveSchemes, RecoveryPolicy, Selection, Session, SessionHooks, ToolScope,
-    entries_usage, modes, session_schemes,
+    AgentRoutes, Engine, EngineWeak, Layers, LiveSchemes, RecoveryPolicy, Selection, Session,
+    SessionHooks, ToolScope, entries_usage, modes, session_schemes,
 };
 use crate::commands;
 use crate::compaction;
@@ -60,8 +66,10 @@ pub(crate) struct Inherited {
     pub(crate) definition_diagnostics: Vec<Diagnostic>,
     pub(crate) agent: Option<AgentSpec>,
     pub(crate) streamer: Arc<dyn Streamer>,
-    /// Where `/model` looks up models.
+    /// Where `/model` looks up native models.
     pub(crate) models: Arc<Models>,
+    /// Registered external session drivers.
+    pub(crate) drivers: Arc<DriverRegistry>,
     pub(crate) exec: Arc<dyn ExecEnv>,
     /// Runs every local command in its own supervised container (process group or cgroup).
     pub(crate) supervisor: Arc<ProcessSupervisor>,
@@ -81,10 +89,14 @@ pub(crate) struct SessionSetup {
     pub(crate) inherited: Arc<Inherited>,
     pub(crate) layers: Layers,
     pub(crate) merged: Option<(ResolvedDefinitions, Vec<Diagnostic>)>,
-    pub(crate) model: Model,
-    /// Already clamped to the model.
-    pub(crate) thinking: ThinkingLevel,
-    pub(crate) tier: ServiceTier,
+    pub(crate) backend: SessionBackend,
+    pub(crate) driver_factory: Option<Arc<dyn SessionDriverFactory>>,
+    /// `None` => call `factory.create(cx)`; `Some(saved)` => call `factory.resume(cx, saved)`.
+    pub(crate) driver_resume: Option<Option<Value>>,
+    pub(crate) model: Option<ActiveModel>,
+    /// Already clamped to the model when present.
+    pub(crate) thinking: Option<ThinkingLevel>,
+    pub(crate) tier: Option<ServiceTier>,
     /// The header id, forwarded to providers as the session id.
     pub(crate) session_id: String,
     pub(crate) writer: Box<dyn SessionWriter>,
@@ -150,6 +162,9 @@ impl Session {
             inherited,
             mut layers,
             merged,
+            backend,
+            driver_factory,
+            driver_resume,
             model,
             thinking,
             tier,
@@ -168,7 +183,9 @@ impl Session {
             ..
         } = inherited.as_ref();
         let mut section_diagnostics = Vec::new();
-        for sections in [&mut layers.host.sections, &mut layers.layer.sections] {
+        for sections in std::iter::once(&mut layers.host.sections)
+            .chain(layers.layers.values_mut().map(|layer| &mut layer.sections))
+        {
             sections.retain(|(name, _)| match check_section_name(name) {
                 Ok(()) => true,
                 Err(message) => {
@@ -181,10 +198,8 @@ impl Session {
             });
         }
         let (resolved, merge_diagnostics) = merged.unwrap_or_else(|| {
-            merge(
-                &inherited.files,
-                &[&layers.layer.definitions, &layers.host.definitions],
-            )
+            let chain = layers.definitions_chain();
+            merge(&inherited.files, &chain)
         });
         let definitions = Arc::new(LiveDefinitions::new(resolved));
         let resolved = definitions.get();
@@ -425,6 +440,19 @@ impl Session {
             warn!("{diagnostic}");
         }
 
+        let initial_driver_context = if matches!(backend, SessionBackend::Driver { .. }) {
+            projection
+                .driver_context_used
+                .zip(projection.context_window)
+                .map(|(tokens, window)| ContextUsage {
+                    tokens,
+                    window,
+                    trigger: None,
+                    reserve: None,
+                })
+        } else {
+            None
+        };
         let journal = Journal::start(writer, entries, projection, events.clone());
         let child = link.map(|link| ChildState {
             budget: Arc::new(TurnBudget::new(
@@ -443,6 +471,12 @@ impl Session {
             scope: scope.clone(),
         }));
         let tool_hooks = tool_hooks(&fixed_hooks, &scope, &joined_policies);
+        let queue = InputQueue::new(settings.steering_mode, settings.follow_up_mode);
+        let runtime = ToolRuntime::new(tool_hooks);
+        let registry_model = model
+            .as_ref()
+            .and_then(ActiveModel::as_registry)
+            .and_then(|native| inherited.models.lookup(&native.provider, &native.id));
         let canonical_path = tokio::task::spawn_blocking({
             let path = path.clone();
             move || crate::tools::file_key(&path)
@@ -461,6 +495,14 @@ impl Session {
             SessionHooks {
                 events: events.clone(),
                 inherited: inherited.clone(),
+                backend: backend.clone(),
+                capabilities: OnceLock::new(),
+                engine: OnceLock::new(),
+                queue: queue.clone(),
+                runtime: runtime.clone(),
+                run_active: AtomicBool::new(false),
+                active_driver_run: Mutex::new(None),
+                driver_context: Mutex::new(initial_driver_context),
                 definitions: definitions.clone(),
                 session_id: session_id.clone(),
                 shape_base: Mutex::new(shape_base),
@@ -492,7 +534,7 @@ impl Session {
                 queue_order: tokio::sync::Mutex::new(()),
                 quiet: Mutex::new(Vec::new()),
                 selection_order: tokio::sync::Mutex::new(()),
-                registry_model: Mutex::new(inherited.models.lookup(&model.provider, &model.id)),
+                registry_model: Mutex::new(registry_model),
                 maintenance: Maintenance {
                     settings: settings.compaction.clone(),
                     prompts: summary_prompts,
@@ -522,7 +564,6 @@ impl Session {
                     }),
                 },
                 auto_paused: AtomicBool::new(false),
-                agent: OnceLock::new(),
                 this: this.clone(),
                 own_usage: Mutex::new(own_usage),
                 last_tree: Mutex::new(tree_usage),
@@ -535,30 +576,15 @@ impl Session {
                 child,
             }
         });
-        let agent = Agent::new(AgentConfig {
-            thinking,
-            service_tier: tier,
-            tools,
-            hooks: hooks.clone(),
-            tool_hooks,
-            persist: Some(hooks.clone()),
-            steering_mode: settings.steering_mode,
-            follow_up_mode: settings.follow_up_mode,
-            session_id: Some(session_id.clone()),
-            ..AgentConfig::new(inherited.streamer.clone(), model)
-        });
-        let _ = hooks.agent.set(Arc::downgrade(&agent));
-        inherited
-            .sessions
-            .register_open(hooks.canonical_path.clone(), Arc::downgrade(&hooks));
-        tokio::spawn(super::prompt_cache::keep_warm(
-            Arc::downgrade(&hooks),
-            agent.last_request(),
-        ));
-        hooks.rebase_promoted();
+        if backend.is_native() {
+            hooks.rebase_promoted();
+        }
         hooks.install_tools();
         // The baseline later announcements compare against.
         hooks.sync_pending_result();
+        inherited
+            .sessions
+            .register_open(hooks.canonical_path.clone(), Arc::downgrade(&hooks));
         if hooks.child.is_some() {
             tokio::spawn(children::park_when_idle(
                 Arc::downgrade(&hooks),
@@ -575,91 +601,272 @@ impl Session {
             }
         }
 
+        let resolved = inherited
+            .exec
+            .resolve(&hooks.inherited.cwd, &CancellationToken::new(), &|_| {})
+            .await;
+        hooks.prompt.refresh(resolved.prompt_note);
+        hooks.prompt.take_pending();
+
+        enum DeferredRun {
+            Native(Arc<Agent>, Box<RunRequest>),
+            External(
+                Arc<dyn super::driver::SessionDriver>,
+                Vec<axo_agent::QueuedMessage>,
+            ),
+        }
+
+        fn restore_tool_state(hooks: &SessionHooks) -> crate::store::Projection {
+            let view = hooks.journal.view();
+            hooks
+                .tools
+                .ledger
+                .restore_from_projection(&view.entries, &view.projection);
+            hooks
+                .tools
+                .context
+                .restore_from_projection(&view.entries, &view.projection);
+            view.projection.clone()
+        }
+
+        fn requeue_after_recovery(
+            hooks: &SessionHooks,
+            queued: Vec<(SubmissionKind, axo_agent::QueuedMessage)>,
+            wake: bool,
+        ) -> Option<Vec<axo_agent::QueuedMessage>> {
+            let mut prompts = Vec::new();
+            for (kind, message) in queued {
+                match kind {
+                    SubmissionKind::Prompt | SubmissionKind::Mail if wake => {
+                        prompts.push(message);
+                    }
+                    _ => enqueue(hooks, kind, message),
+                }
+            }
+            if prompts.is_empty() {
+                if wake {
+                    hooks.release_or_deliver();
+                }
+                None
+            } else {
+                let mut input = hooks.reserve_delivery();
+                input.extend(prompts);
+                Some(input)
+            }
+        }
+
+        struct StartContext<'a> {
+            hooks: &'a Arc<SessionHooks>,
+            inherited: &'a Arc<Inherited>,
+            session_id: &'a str,
+            model: &'a Option<ActiveModel>,
+            thinking: Option<ThinkingLevel>,
+            tier: Option<ServiceTier>,
+            recovery: Option<RecoveryPolicy>,
+            unfinished: Vec<crate::jobs::JobId>,
+        }
+
+        async fn start_native(
+            ctx: StartContext<'_>,
+            tools: Vec<Arc<dyn Tool>>,
+        ) -> Result<(Engine, Option<DeferredRun>), Error> {
+            let native_model = ctx
+                .model
+                .as_ref()
+                .and_then(ActiveModel::as_registry)
+                .cloned()
+                .ok_or(Error::NoModel)?;
+            let agent = Agent::new(AgentConfig {
+                thinking: ctx.thinking.unwrap_or_default(),
+                service_tier: ctx.tier.unwrap_or_default(),
+                tools,
+                hooks: ctx.hooks.clone(),
+                persist: Some(ctx.hooks.clone()),
+                queue: ctx.hooks.queue.clone(),
+                runtime: ctx.hooks.runtime.clone(),
+                session_id: Some(ctx.session_id.to_owned()),
+                ..AgentConfig::new(ctx.inherited.streamer.clone(), native_model)
+            });
+            let _ = ctx.hooks.capabilities.set(SessionCapabilities::native());
+            let _ = ctx
+                .hooks
+                .engine
+                .set(EngineWeak::Native(Arc::downgrade(&agent)));
+            ctx.hooks.install_tools();
+            tokio::spawn(super::prompt_cache::keep_warm(
+                Arc::downgrade(ctx.hooks),
+                agent.last_request(),
+            ));
+
+            // Nothing else runs on the session yet: these writes go in order.
+            ctx.hooks.record_current_selection(None).await?;
+            ctx.hooks.sync_sections().await?;
+            if ctx.recovery.is_some() {
+                ctx.hooks.reconcile_jobs(ctx.unfinished).await?;
+            }
+            let resume = match ctx.recovery {
+                Some(policy) => ctx.hooks.recover(policy).await?,
+                None => None,
+            };
+            // After recovery's results, so a replayed `write` finds the file it saw.
+            let projection = restore_tool_state(ctx.hooks);
+            agent.set_messages(projection.messages);
+
+            let request = match resume {
+                None => None,
+                Some(Resumption::RecoverResponse(request)) => Some(request),
+                Some(Resumption::Continue(queued)) => {
+                    let has_turns = agent
+                        .messages()
+                        .iter()
+                        .any(|message| !matches!(message, AgentMessage::Llm(Message::System(_))));
+                    // With no turn to continue, the requeued input starts the run instead.
+                    let mut first = Vec::new();
+                    for (kind, message) in queued {
+                        if has_turns || kind == SubmissionKind::Quiet {
+                            enqueue(ctx.hooks, kind, message);
+                        } else {
+                            first.push(message);
+                        }
+                    }
+                    Some(if first.is_empty() {
+                        RunRequest::Continue
+                    } else {
+                        let mut input = ctx.hooks.reserve_delivery();
+                        input.extend(first);
+                        RunRequest::Prompt(input)
+                    })
+                }
+                Some(Resumption::Requeue { queued, wake }) => {
+                    requeue_after_recovery(ctx.hooks, queued, wake).map(RunRequest::Prompt)
+                }
+            };
+            let deferred = request.map(|req| DeferredRun::Native(agent.clone(), Box::new(req)));
+            Ok((Engine::Native(agent), deferred))
+        }
+
+        async fn start_driven(ctx: StartContext<'_>) -> Result<Engine, Error> {
+            let _ = ctx.hooks.capabilities.set(SessionCapabilities::driven());
+            let _ = ctx.hooks.engine.set(EngineWeak::Driven);
+            ctx.hooks.record_current_selection(None).await?;
+            if ctx.recovery.is_some() {
+                ctx.hooks.reconcile_jobs(ctx.unfinished).await?;
+            }
+            restore_tool_state(ctx.hooks);
+            Ok(Engine::Driven)
+        }
+
+        async fn start_driver(
+            ctx: StartContext<'_>,
+            driver_id: &str,
+            driver_factory: Option<Arc<dyn super::driver::SessionDriverFactory>>,
+            driver_resume: Option<Option<serde_json::Value>>,
+        ) -> Result<(Engine, Option<DeferredRun>), Error> {
+            let factory =
+                driver_factory.ok_or_else(|| Error::DriverNotFound(driver_id.to_owned()))?;
+            // Keep reconcile + recover before factory.resume/create so Entry::RunEnd(Interrupted)
+            // lands before new DriverState writes and FileLedger is populated before MCP starts.
+            if ctx.recovery.is_some() {
+                ctx.hooks.reconcile_jobs(ctx.unfinished).await?;
+            }
+            let resume = match ctx.recovery {
+                Some(policy) => ctx.hooks.recover(policy).await?,
+                None => None,
+            };
+            restore_tool_state(ctx.hooks);
+            let cx = DriverInitContext::new(
+                Arc::downgrade(ctx.hooks),
+                ctx.session_id.to_owned(),
+                ctx.inherited.cwd.clone(),
+                ctx.inherited.supervisor.clone(),
+                ctx.hooks.tools.clone(),
+                ctx.model.as_ref().map(|m| m.id().to_owned()),
+                ctx.thinking,
+            );
+            let driver = match driver_resume {
+                Some(saved) => factory.resume(cx, saved).await?,
+                None => factory.create(cx).await?,
+            };
+            let _ = ctx.hooks.capabilities.set(driver.capabilities());
+            let _ = ctx
+                .hooks
+                .engine
+                .set(EngineWeak::External(Arc::downgrade(&driver)));
+
+            let initial_model = driver.initial_model().map(ActiveModel::Driver);
+            let initial_thinking = driver.initial_thinking();
+            if initial_model.is_some() || initial_thinking.is_some() {
+                let mut setup = ctx.hooks.setup();
+                if setup.selected.selection.model.is_none()
+                    && let Some(model) = initial_model
+                {
+                    setup.selected.selection.model = Some(model.clone());
+                    setup.effective.selection.model = Some(model);
+                } else if let (
+                    Some(ActiveModel::Driver(current)),
+                    Some(ActiveModel::Driver(advertised)),
+                ) = (&mut setup.selected.selection.model, initial_model)
+                    && current.driver == advertised.driver
+                    && current.id == advertised.id
+                {
+                    *current = advertised.clone();
+                    setup.effective.selection.model = Some(ActiveModel::Driver(advertised));
+                }
+                if setup.selected.selection.thinking.is_none()
+                    && let Some(level) = initial_thinking
+                {
+                    setup.selected.selection.thinking = Some(level);
+                    setup.effective.selection.thinking = Some(level);
+                }
+            }
+            ctx.hooks.record_current_selection(None).await?;
+
+            let deferred = match resume {
+                Some(Resumption::Requeue { queued, wake }) => {
+                    requeue_after_recovery(ctx.hooks, queued, wake)
+                        .map(|input| DeferredRun::External(driver.clone(), input))
+                }
+                _ => None,
+            };
+            Ok((Engine::External(driver), deferred))
+        }
+
+        let start_ctx = StartContext {
+            hooks: &hooks,
+            inherited: &inherited,
+            session_id: &session_id,
+            model: &model,
+            thinking,
+            tier,
+            recovery,
+            unfinished,
+        };
+        let (engine, deferred_run) = match &backend {
+            SessionBackend::Native => start_native(start_ctx, tools).await?,
+            SessionBackend::Driven => (start_driven(start_ctx).await?, None),
+            SessionBackend::Driver { driver: driver_id } => {
+                start_driver(start_ctx, driver_id, driver_factory, driver_resume).await?
+            }
+        };
+
         let session = Session {
-            agent,
+            engine,
             hooks,
             inherited,
             diagnostics,
         };
-        let resolved = session
-            .inherited
-            .exec
-            .resolve(
-                &session.hooks.inherited.cwd,
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await;
-        session.hooks.prompt.refresh(resolved.prompt_note);
-        session.hooks.prompt.take_pending();
-
-        // Nothing else runs on the session yet: these writes go in order.
-        session.hooks.record_current_selection(None).await?;
-        session.hooks.sync_sections().await?;
-        if recovery.is_some() {
-            session.reconcile_jobs(unfinished).await?;
-        }
-        let resume = match recovery {
-            Some(policy) => session.recover(policy).await?,
-            None => None,
-        };
-        {
-            // After recovery's results, so a replayed `write` finds the file it saw.
-            let messages = &session.hooks.journal.view().projection.messages;
-            session.hooks.tools.ledger.restore(messages);
-            session.hooks.tools.context.restore(messages);
-            session.agent.set_messages(messages.clone());
-        }
-
-        let agent = &session.agent;
-        let request = match resume {
-            None => None,
-            Some(Resumption::RecoverResponse(request)) => Some(request),
-            Some(Resumption::Continue(queued)) => {
-                let has_turns = agent
-                    .messages()
-                    .iter()
-                    .any(|message| !matches!(message, AgentMessage::Llm(Message::System(_))));
-                // With no turn to continue, the requeued input starts the run instead.
-                let mut first = Vec::new();
-                for (kind, message) in queued {
-                    if has_turns || kind == SubmissionKind::Quiet {
-                        enqueue(agent, &session.hooks, kind, message);
-                    } else {
-                        first.push(message);
-                    }
-                }
-                Some(if first.is_empty() {
-                    RunRequest::Continue
-                } else {
-                    RunRequest::Prompt(first)
-                })
-            }
-            Some(Resumption::Requeue { queued, wake }) => {
-                let mut prompts = Vec::new();
-                for (kind, message) in queued {
-                    match kind {
-                        SubmissionKind::Prompt | SubmissionKind::Mail if wake => {
-                            prompts.push(message);
-                        }
-                        _ => enqueue(agent, &session.hooks, kind, message),
-                    }
-                }
-                (!prompts.is_empty()).then_some(RunRequest::Prompt(prompts))
-            }
-        };
-        if let Some(request) = request {
-            let request = match request {
-                RunRequest::Prompt(messages) => {
-                    let mut input = session.hooks.reserve_delivery();
-                    input.extend(messages);
-                    RunRequest::Prompt(input)
-                }
-                other => other,
-            };
-            let run = run_to_settle(session.agent.clone(), session.hooks.clone(), request);
+        if let Some(deferred_run) = deferred_run {
+            let hooks = session.hooks.clone();
             tokio::spawn(async move {
-                if let Err(err) = run.await {
+                let outcome = match deferred_run {
+                    DeferredRun::Native(agent, request) => {
+                        run_to_settle(agent, hooks, *request).await
+                    }
+                    DeferredRun::External(driver, input) => {
+                        run_external_to_settle(driver, hooks, input).await
+                    }
+                };
+                if let Err(err) = outcome {
                     warn!(%err, "resumed run failed");
                 }
             });

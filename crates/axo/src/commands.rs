@@ -16,7 +16,7 @@ use crate::context::modes::ModeSpec;
 use crate::context::skills::{Skill, next_command_arg};
 use crate::context::{Diagnostic, DiagnosticOrigin};
 use crate::error::Error;
-use crate::session::{Session, ShakeMode, normalize_focus};
+use crate::session::{Session, SessionCapabilities, ShakeMode, normalize_focus};
 use crate::store::EntryId;
 
 /// A built-in session operation, mode or registered command, decoded and validated.
@@ -403,27 +403,41 @@ impl Command {
     }
 }
 
-/// Built-ins in table order, then modes, then effective registered commands, then skills
-/// not hidden by any of them.
-pub fn catalog(
+/// Built-ins supported by `capabilities`, then modes, then effective registered commands,
+/// then skills (when `capabilities.can_prompt`) not hidden by any of them.
+pub(crate) fn catalog_for(
     skills: &[Skill],
     modes: &[Arc<ModeSpec>],
     registered: &[RegisteredCommand],
+    capabilities: SessionCapabilities,
 ) -> Vec<CommandInfo> {
+    let builtin_allowed = |name: &str| match name {
+        "compact" => capabilities.can_compact,
+        "shake" => capabilities.can_shake,
+        "model" => capabilities.can_switch_model,
+        "thinking" => capabilities.can_switch_thinking,
+        "tier" => capabilities.can_switch_tier,
+        "navigate" => capabilities.can_navigate,
+        _ => true,
+    };
     let registered = effective(registered, modes);
-    let builtins = BUILTINS.iter().map(|builtin| CommandInfo {
-        name: builtin.name.to_owned(),
-        description: builtin.description.to_owned(),
-        policy: builtin.policy,
-        origin: None,
-        kind: CommandKind::Builtin {
-            parameters: Value::clone(&builtin.parameters),
-        },
-    });
+    let builtins = BUILTINS
+        .iter()
+        .filter(|builtin| builtin_allowed(builtin.name))
+        .map(|builtin| CommandInfo {
+            name: builtin.name.to_owned(),
+            description: builtin.description.to_owned(),
+            policy: builtin.policy,
+            origin: None,
+            kind: CommandKind::Builtin {
+                parameters: Value::clone(&builtin.parameters),
+            },
+        });
     let skills = skills
         .iter()
         .filter(|skill| {
-            !is_builtin(&skill.name)
+            capabilities.can_prompt
+                && !is_builtin(&skill.name)
                 && !modes.iter().any(|mode| mode.name == skill.name)
                 && !registered.iter().any(|command| command.name == skill.name)
         })
@@ -459,6 +473,17 @@ pub fn catalog(
         .chain(registered)
         .chain(skills)
         .collect()
+}
+
+/// Built-ins in table order, then modes, then effective registered commands, then skills
+/// not hidden by any of them.
+#[cfg(test)]
+pub fn catalog(
+    skills: &[Skill],
+    modes: &[Arc<ModeSpec>],
+    registered: &[RegisteredCommand],
+) -> Vec<CommandInfo> {
+    catalog_for(skills, modes, registered, SessionCapabilities::native())
 }
 
 /// Whether a registered command name is non-empty with no whitespace or `/`.

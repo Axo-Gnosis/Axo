@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
-use axo_agent::{Agent, AgentMessage, CustomMessage, QueuedMessage, RunOutcome};
+use axo_agent::{AgentMessage, CustomMessage, QueuedMessage, RunOutcome};
 use axo_ai::{Message, UserBlock, UserMessage, now_ms};
 use axo_macros::expose;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::journal::{self, View};
+use super::run::run_external_to_settle;
 use super::{
-    MaintenanceKind, RunRequest, Session, SessionEvent, SessionHooks, detached, run_to_settle,
+    Engine, MaintenanceKind, RunRequest, Session, SessionEvent, SessionHooks, detached,
+    run_to_settle,
 };
-use crate::config::ModelChoice;
+use crate::config::TargetChoice;
 use crate::context::keywords::{self, KeywordSpec};
 use crate::context::prompt::escape_wrappers;
 use crate::coordination::SubmissionProvenance;
@@ -247,35 +249,90 @@ impl Drop for Preparing {
     }
 }
 
+impl Engine {
+    /// Runs one prompt/delivery batch to settlement on this engine.
+    /// On `Engine::Driven`, releases ownership and returns `UnsupportedByBackend`.
+    pub(super) async fn run_prompt(
+        self,
+        hooks: Arc<SessionHooks>,
+        messages: Vec<QueuedMessage>,
+    ) -> Result<RunOutcome, Error> {
+        match self {
+            Engine::Native(agent) => {
+                run_to_settle(agent, hooks, RunRequest::Prompt(messages)).await
+            }
+            Engine::External(driver) => run_external_to_settle(driver, hooks, messages).await,
+            Engine::Driven => {
+                hooks.release_or_deliver();
+                Err(Error::UnsupportedByBackend {
+                    capability: "prompt".into(),
+                    backend: "driven".into(),
+                })
+            }
+        }
+    }
+}
+
 fn spawn_run(
-    agent: Arc<Agent>,
+    engine: Engine,
     hooks: Arc<SessionHooks>,
     messages: Vec<QueuedMessage>,
     failed: &'static str,
 ) {
     tokio::spawn(async move {
-        if let Err(err) = run_to_settle(agent, hooks, RunRequest::Prompt(messages)).await {
+        if matches!(engine, Engine::Driven) {
+            return;
+        }
+        if let Err(err) = engine.run_prompt(hooks, messages).await {
             warn!(%err, "{failed}");
         }
     });
 }
 
 impl SessionHooks {
-    /// The agent and these hooks, while the session lives.
-    fn owners(&self) -> Option<(Arc<Agent>, Arc<SessionHooks>)> {
-        Some((
-            self.agent.get().and_then(Weak::upgrade)?,
-            self.this.upgrade()?,
-        ))
+    /// Checks backend capability caps for a submission of `kind`.
+    fn check_submission_caps(&self, kind: SubmissionKind, is_post: bool) -> Result<(), Error> {
+        let caps = self.capabilities();
+        if !caps.can_prompt && kind != SubmissionKind::Mail {
+            let capability = if is_post {
+                "post"
+            } else {
+                match kind {
+                    SubmissionKind::Steer => "steer",
+                    SubmissionKind::FollowUp => "follow_up",
+                    SubmissionKind::Quiet => "post",
+                    _ => "prompt",
+                }
+            };
+            return Err(Error::UnsupportedByBackend {
+                capability: capability.into(),
+                backend: self.backend.label(),
+            });
+        }
+        if kind == SubmissionKind::Steer
+            && !caps.can_steer_mid_turn
+            && self.activity.borrow().running
+        {
+            return Err(Error::UnsupportedByBackend {
+                capability: "steer_mid_turn".into(),
+                backend: self.backend.label(),
+            });
+        }
+        Ok(())
     }
 
-    /// Submission ids waiting in the agent's queues, the mail queue and the quiet queue.
+    /// The live engine and these hooks, while the session lives (None for `Driven`).
+    fn runnable_owners(&self) -> Option<(Engine, Arc<SessionHooks>)> {
+        let engine = self.engine_strong()?;
+        if matches!(engine, Engine::Driven) {
+            return None;
+        }
+        Some((engine, self.this.upgrade()?))
+    }
+
+    /// Submission ids waiting in the input queue, the mail queue and the quiet queue.
     pub(super) fn queued_submissions(&self) -> Vec<String> {
-        let mut ids = self
-            .agent
-            .get()
-            .and_then(Weak::upgrade)
-            .map_or_else(Vec::new, |agent| agent.queued_ids());
+        let mut ids = self.queue.queued_ids();
         ids.extend(self.tools.runner.jobs.mail_ids());
         ids.extend(
             self.quiet
@@ -293,7 +350,8 @@ impl SessionHooks {
     }
 
     fn deliverable(&self, activity: &Activity) -> bool {
-        !self.auto_paused.load(Ordering::Acquire)
+        self.capabilities().can_prompt
+            && !self.auto_paused.load(Ordering::Acquire)
             && !self.shutdown.load(Ordering::Acquire)
             && self.preparing.load(Ordering::Acquire) == 0
             && activity.maintenance.is_none()
@@ -343,23 +401,23 @@ impl SessionHooks {
                 return false;
             }
             if self.deliverable(activity)
-                && let Some((agent, hooks)) = self.owners()
+                && let Some((engine, hooks)) = self.runnable_owners()
             {
-                let queued = agent.take_next_input();
+                let queued = self.queue.take_next_input();
                 let delivery = if !queued.is_empty() || self.tools.runner.jobs.has_pending() {
                     self.reserve_delivery()
                 } else {
                     Vec::new()
                 };
                 if !queued.is_empty() || !delivery.is_empty() {
-                    next = Some((agent, hooks, delivery, queued));
+                    next = Some((engine, hooks, delivery, queued));
                 }
             }
             let was_running = activity.running;
             activity.running = next.is_some();
             was_running != activity.running
         });
-        if let Some((agent, hooks, delivery, queued)) = next {
+        if let Some((engine, hooks, delivery, queued)) = next {
             let failed = if queued.is_empty() {
                 "job result delivery run failed"
             } else {
@@ -367,7 +425,7 @@ impl SessionHooks {
             };
             let mut messages = delivery;
             messages.extend(queued);
-            spawn_run(agent, hooks, messages, failed);
+            spawn_run(engine, hooks, messages, failed);
         }
     }
 
@@ -476,7 +534,7 @@ impl SessionHooks {
             let Some((name, selector)) = found else {
                 continue;
             };
-            let choice = match self.resolve_model(&selector) {
+            let choice = match self.resolve_target(&selector) {
                 Ok(choice) => choice,
                 Err(error) => {
                     warn!(%error, keyword = %name, "keyword model unavailable at delivery");
@@ -487,17 +545,24 @@ impl SessionHooks {
                 name,
                 submission_id: id.to_owned(),
             };
-            self.select_choice(choice, Some(cause)).await?;
+            if let Err(error) = self.select_choice(choice, Some(cause)).await {
+                warn!(%error, "keyword model could not be applied at delivery");
+            }
         }
         Ok(())
     }
 
     /// The model selector of the first matched keyword that names one, resolved like
     /// `/model`'s; resolution errors return before anything is written.
-    fn keyword_choice(&self, matched: &[Arc<KeywordSpec>]) -> Result<Option<ModelChoice>, Error> {
-        keyword_model(matched.iter().map(AsRef::as_ref))
-            .map(|(_, selector)| self.resolve_model(selector))
-            .transpose()
+    fn keyword_choice(&self, matched: &[Arc<KeywordSpec>]) -> Result<Option<TargetChoice>, Error> {
+        let Some((_, selector)) = keyword_model(matched.iter().map(AsRef::as_ref)) else {
+            return Ok(None);
+        };
+        let choice = self.resolve_target(selector)?;
+        if let Some(target) = &choice.target {
+            self.check_model_backend(target)?;
+        }
+        Ok(Some(choice))
     }
 }
 
@@ -540,6 +605,12 @@ impl Session {
         request: PromptRequest,
         provenance: Option<crate::coordination::SubmissionProvenance>,
     ) -> Result<PromptResult, Error> {
+        if !self.capabilities().can_prompt {
+            return Err(Error::UnsupportedByBackend {
+                capability: "prompt".into(),
+                backend: self.hooks.backend.label(),
+            });
+        }
         let request_id = request.request_id.as_deref();
         // Fast path: a duplicate or busy prompt does no file or image work.
         if let Some(existing) = self.admit(request_id).await? {
@@ -588,7 +659,7 @@ impl Session {
         };
         // From the claim on, the submission, its run and the release belong to one task:
         // a dropped caller cannot strand the session busy.
-        let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
+        let (hooks, engine) = (self.hooks.clone(), self.engine.clone());
         detached(async move {
             let submission = match queued.await {
                 Ok(mut appended) => appended.remove(0),
@@ -608,7 +679,7 @@ impl Session {
             // Pending job results precede the user's message.
             let mut messages = hooks.reserve_delivery();
             messages.push(message);
-            let outcome = run_to_settle(agent, hooks, RunRequest::Prompt(messages)).await?;
+            let outcome = engine.run_prompt(hooks, messages).await?;
             Ok(PromptResult::Settled {
                 submission,
                 outcome,
@@ -680,21 +751,17 @@ impl Session {
     /// the host to edit and resubmit. `Error::NotQueued` once it was delivered or withdrawn.
     #[ext]
     pub async fn withdraw(&self, submission_id: &str) -> Result<QueuedInput, Error> {
-        let (hooks, agent, id) = (
-            self.hooks.clone(),
-            self.agent.clone(),
-            submission_id.to_owned(),
-        );
+        let (hooks, id) = (self.hooks.clone(), submission_id.to_owned());
         // Detached, so a dropped caller cannot leave the message removed but not recorded.
         detached(async move {
-            // Wait for a submission being appended to reach the agent's queue.
+            // Wait for a submission being appended to reach the queue.
             let order = hooks.queue_order.lock().await;
             let Some(input) = hooks.journal.view().entries.iter().rev()
                 .find(|seq| matches!(&*seq.entry, Entry::Submission { submission_id, .. } if submission_id == &id))
                 .and_then(|seq| QueuedInput::from_submission(&seq.entry)) else {
                 return Err(Error::NotQueued(id));
             };
-            let Some(removed) = agent.remove_queued(&id) else {
+            let Some(removed) = hooks.queue.remove_queued(&id) else {
                 return Err(Error::NotQueued(id));
             };
             let tombstone = Entry::SubmissionWithdrawn {
@@ -704,7 +771,7 @@ impl Session {
             if let Err(error) = hooks.append(vec![tombstone]).await {
                 {
                     let _live = hooks.live();
-                    agent.restore_queued(removed);
+                    hooks.queue.restore_queued(removed);
                     let _ = hooks.events.send(Arc::new(SessionEvent::QueueChanged));
                 }
                 drop(order);
@@ -729,6 +796,12 @@ impl Session {
         message: HostMessage,
         provenance: Option<crate::coordination::SubmissionProvenance>,
     ) -> Result<(), Error> {
+        let kind = match message.delivery {
+            HostDelivery::Steer => SubmissionKind::Steer,
+            HostDelivery::FollowUp => SubmissionKind::FollowUp,
+            HostDelivery::Quiet => SubmissionKind::Quiet,
+        };
+        self.hooks.check_submission_caps(kind, true)?;
         if message.custom_type.is_empty() || message.text.trim().is_empty() {
             return Err(Error::InvalidInput(
                 "Host messages need a custom type and text".into(),
@@ -740,11 +813,6 @@ impl Session {
                 message.custom_type
             )));
         }
-        let kind = match message.delivery {
-            HostDelivery::Steer => SubmissionKind::Steer,
-            HostDelivery::FollowUp => SubmissionKind::FollowUp,
-            HostDelivery::Quiet => SubmissionKind::Quiet,
-        };
         let submission_id = Uuid::now_v7().to_string();
         let entry = Entry::Submission {
             base: journal::base(),
@@ -807,6 +875,7 @@ impl Session {
         input: PromptInput,
         provenance: Option<SubmissionProvenance>,
     ) -> Result<String, Error> {
+        self.hooks.check_submission_caps(kind, false)?;
         let keywords = if matches!(kind, SubmissionKind::Steer | SubmissionKind::FollowUp) {
             self.hooks.matched_keywords(&input.parts)
         } else {
@@ -831,10 +900,18 @@ impl Session {
         message: QueuedMessage,
         saved: Option<SavedFiles>,
     ) -> Result<(), Error> {
-        let (hooks, agent) = (self.hooks.clone(), self.agent.clone());
+        let hooks = self.hooks.clone();
         detached(async move {
             // Awaits only the journal, which never waits on the session.
             let order = hooks.queue_order.lock().await;
+            let is_post = matches!(
+                &entry,
+                Entry::Submission {
+                    custom: Some(_),
+                    ..
+                }
+            );
+            hooks.check_submission_caps(kind, is_post)?;
             hooks.append(vec![entry]).await?;
             if let Some(saved) = saved {
                 saved.keep();
@@ -846,10 +923,13 @@ impl Session {
             }
             if matches!(kind, SubmissionKind::Steer | SubmissionKind::FollowUp) {
                 let _live = hooks.live();
-                enqueue(&agent, &hooks, kind, message);
+                enqueue(&hooks, kind, message);
                 let _ = hooks.events.send(Arc::new(SessionEvent::QueueChanged));
             } else {
-                enqueue(&agent, &hooks, kind, message);
+                enqueue(&hooks, kind, message);
+            }
+            if kind == SubmissionKind::Steer && hooks.is_run_active() {
+                hooks.notify_driver_steer();
             }
             drop(order);
             if kind != SubmissionKind::Quiet {
@@ -956,15 +1036,10 @@ pub(super) fn keyword_spans(
     .collect()
 }
 
-pub(super) fn enqueue(
-    agent: &Agent,
-    hooks: &SessionHooks,
-    kind: SubmissionKind,
-    message: QueuedMessage,
-) {
+pub(super) fn enqueue(hooks: &SessionHooks, kind: SubmissionKind, message: QueuedMessage) {
     match kind {
-        SubmissionKind::FollowUp => agent.follow_up(message),
-        SubmissionKind::Prompt | SubmissionKind::Steer => agent.steer(message),
+        SubmissionKind::FollowUp => hooks.queue.follow_up(message),
+        SubmissionKind::Prompt | SubmissionKind::Steer => hooks.queue.steer(message),
         SubmissionKind::Mail => hooks.tools.runner.jobs.post_mail(message),
         SubmissionKind::Quiet => hooks
             .quiet

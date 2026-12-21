@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axo_agent::{AgentMessage, CustomMessage};
-use axo_ai::{Message, ServiceTier, StopReason, ThinkingLevel, UserBlock};
+use axo_ai::{ApiKind, Message, ServiceTier, StopReason, ThinkingLevel, UserBlock};
 use axo_macros::expose;
 use serde_json::{Value, json};
 
@@ -37,6 +37,12 @@ pub struct Projection {
     pub sources: Vec<ProjectedSource>,
     /// `provider/model-id` of the latest `model_change` on the path.
     pub model: Option<String>,
+    /// Display name of the latest `model_change`, if recorded (used by external drivers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    /// Context window of the latest `model_change`, if recorded (used by external drivers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// The latest `thinking_level_change` on the path.
     pub thinking: Option<ThinkingLevel>,
     /// The latest `service_tier_change` on the path.
@@ -47,6 +53,12 @@ pub struct Projection {
     pub mode: Option<String>,
     /// Selection saved by the latest mode change, cleared by model, thinking or tier changes.
     pub mode_restore: Option<ModeRestore>,
+    /// Latest `(driver, state, last_dispatched_submission_id)` from `driver_state` on the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_state: Option<(String, Value, Option<String>)>,
+    /// Latest context tokens observed on a driver-backed (`ProviderEncoded`) reply on the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_context_used: Option<u64>,
     #[serde(skip)]
     #[specta(skip)]
     processed: usize,
@@ -121,32 +133,62 @@ impl Projection {
                 self.mode_restore.clone_from(restore);
             }
             Entry::ModelChange {
-                provider, model_id, ..
+                provider,
+                model_id,
+                model_name,
+                context_window,
+                ..
             } => {
                 let next = format!("{provider}/{model_id}");
                 if self.model.as_deref() != Some(next.as_str()) {
                     self.calibration = None;
                 }
                 self.model = Some(next);
+                self.model_name.clone_from(model_name);
+                self.context_window = *context_window;
                 self.mode_restore = None;
+            }
+            Entry::DriverState {
+                driver,
+                state,
+                last_dispatched_submission_id,
+                ..
+            } => {
+                self.driver_state = Some((
+                    driver.clone(),
+                    state.clone(),
+                    last_dispatched_submission_id.clone(),
+                ));
             }
             Entry::Message {
                 message: AgentMessage::Llm(Message::Assistant(assistant)),
-                prompt_estimate: Some(estimate),
+                prompt_estimate,
                 ..
-            } if *estimate > 0
-                && !matches!(
-                    assistant.stop_reason,
-                    StopReason::Error | StopReason::Aborted
-                ) =>
+            } if !matches!(
+                assistant.stop_reason,
+                StopReason::Error | StopReason::Aborted
+            ) =>
             {
                 let input = assistant
                     .usage
                     .input
                     .saturating_add(assistant.usage.cache_read)
                     .saturating_add(assistant.usage.cache_write);
-                if input > 0 {
+                if let Some(estimate) = prompt_estimate
+                    && *estimate > 0
+                    && input > 0
+                {
                     self.calibration = Some((input, *estimate));
+                }
+                if assistant.api == ApiKind::ProviderEncoded {
+                    let used = if input > 0 {
+                        input
+                    } else {
+                        assistant.usage.total_tokens
+                    };
+                    if used > 0 {
+                        self.driver_context_used = Some(used);
+                    }
                 }
             }
             Entry::ThinkingLevelChange {

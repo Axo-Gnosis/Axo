@@ -57,10 +57,12 @@ pub struct TurnContext<'a> {
 /// Context passed to `before_tool_call`. `tool_call.arguments` are already validated.
 #[derive(Clone, Copy)]
 pub struct BeforeToolCallContext<'a> {
-    pub assistant_message: &'a AssistantMessage,
+    /// The assistant message that issued the call, or `None` for calls executed
+    /// outside a model turn.
+    pub assistant_message: Option<&'a AssistantMessage>,
     pub tool_call: &'a ToolCall,
     pub context: &'a AgentContext,
-    /// For a nested call, the id of the model-issued call in `assistant_message`.
+    /// For a nested call, the id of the parent call.
     pub parent: Option<&'a str>,
 }
 
@@ -96,12 +98,14 @@ impl Blocked {
 
 /// Context passed to `after_tool_call`; `result.is_error` is the current error flag.
 pub struct AfterToolCallContext<'a> {
-    pub assistant_message: &'a AssistantMessage,
+    /// The assistant message that issued the call, or `None` for calls executed
+    /// outside a model turn.
+    pub assistant_message: Option<&'a AssistantMessage>,
     pub tool_call: &'a ToolCall,
     /// The executed result, including overrides from earlier hooks in the list.
     pub result: &'a ToolOutput,
     pub context: &'a AgentContext,
-    /// For a nested call, the id of the model-issued call in `assistant_message`.
+    /// For a nested call, the id of the parent call.
     pub parent: Option<&'a str>,
 }
 

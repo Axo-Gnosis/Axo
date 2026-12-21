@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axo_agent::{AgentMessage, BeforeToolCallContext, ToolCallDecision, ToolError, ToolHooks};
-use axo_ai::thinking::clamp_level;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::delivery::Activity;
+use super::driver::{ActiveModel, SessionBackend};
 use super::spawn::child_seed;
 use super::team::TeamState;
 use super::{
@@ -58,11 +58,53 @@ struct Slot {
     live: Option<Arc<Session>>,
     weak: Weak<Session>,
     residency: CancellationToken,
+    /// Callers in `SessionTable::session` currently waiting to pin or revive this child.
+    waiters: usize,
+    /// `park` was requested while `waiters > 0`; defer parking until the last waiter drops.
+    park_pending: bool,
+}
+
+impl Slot {
+    fn take_parked(&mut self, force: bool) -> Option<(Arc<Session>, String)> {
+        if !force && self.waiters > 0 {
+            self.park_pending = true;
+            return None;
+        }
+        self.park_pending = false;
+        let live = self.live.take()?;
+        self.residency.cancel();
+        Some((live, self.seed.link.parent_session_id.clone()))
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.residency.cancel();
+    }
+}
+
+/// Keeps a child slot from being parked while a `SessionTable::session` caller waits to pin it.
+struct WaiterGuard<'a> {
+    table: &'a SessionTable,
+    id: String,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let parked = {
+            let mut slots = self
+                .table
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            slots.get_mut(&self.id).and_then(|slot| {
+                slot.waiters = slot.waiters.saturating_sub(1);
+                (slot.waiters == 0 && slot.park_pending)
+                    .then(|| slot.take_parked(true))
+                    .flatten()
+            })
+        };
+        self.table.finish_park(&self.id, parked);
     }
 }
 
@@ -110,6 +152,7 @@ impl SessionTable {
     pub(crate) fn insert_live(&self, id: String, seed: Arc<ChildSeed>, session: Arc<Session>) {
         let old = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let waiters = slots.get(&id).map_or(0, |slot| slot.waiters);
             slots
                 .insert(
                     id.clone(),
@@ -118,6 +161,8 @@ impl SessionTable {
                         weak: Arc::downgrade(&session),
                         live: Some(session),
                         residency: CancellationToken::new(),
+                        waiters,
+                        park_pending: false,
                     },
                 )
                 .inspect(|slot| slot.residency.cancel())
@@ -139,6 +184,8 @@ impl SessionTable {
                 live: None,
                 weak: Weak::new(),
                 residency: CancellationToken::new(),
+                waiters: 0,
+                park_pending: false,
             });
     }
 
@@ -197,21 +244,21 @@ impl SessionTable {
         team
     }
 
-    pub(crate) fn park(&self, id: &str) {
-        let parked = {
-            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            slots.get_mut(id).and_then(|slot| {
-                let live = slot.live.take()?;
-                slot.residency.cancel();
-                Some((live, slot.seed.link.parent_session_id.clone()))
-            })
-        };
+    fn finish_park(&self, id: &str, parked: Option<(Arc<Session>, String)>) {
         if let Some((session, parent)) = parked {
             if let Some(parent) = self.registry(&parent) {
                 parent.set_resident(id, false);
             }
             drop(session);
         }
+    }
+
+    pub(crate) fn park(&self, id: &str) {
+        let parked = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get_mut(id).and_then(|slot| slot.take_parked(false))
+        };
+        self.finish_park(id, parked);
     }
 
     pub(crate) fn remove(&self, ids: &[String]) {
@@ -327,6 +374,19 @@ impl SessionTable {
             .known_seed(id)
             .await
             .ok_or_else(|| Error::SessionNotFound(id.to_owned()))?;
+        let _waiter = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get_mut(id).map(|slot| {
+                slot.waiters += 1;
+                WaiterGuard {
+                    table: self,
+                    id: id.to_owned(),
+                }
+            })
+        };
+        if let Some(session) = self.pin(id) {
+            return Ok(session);
+        }
         let _gate = self.revive.lock().await;
         if let Some(session) = self.pin(id) {
             return Ok(session);
@@ -373,16 +433,58 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
     let projection = project(&entries, None);
     let settings = &seed.inherited.config.settings;
     let selector = projection.model.as_deref().unwrap_or_default();
-    let model = settings
-        .recorded_model(&seed.inherited.models, selector)?
-        .model
-        .ok_or_else(|| Error::ModelNotFound(selector.to_owned()))?;
-    let thinking = clamp_level(
-        &model,
-        projection
-            .thinking
-            .unwrap_or(settings.default_thinking_level),
-    );
+    let backend = header.backend.clone();
+    let (driver_factory, driver_resume, model, thinking, tier) = match &backend {
+        SessionBackend::Native => {
+            let model = settings
+                .recorded_target(&seed.inherited.models, &seed.inherited.drivers, selector)?
+                .target
+                .and_then(|target| match target {
+                    ActiveModel::Registry(m) => Some(ActiveModel::Registry(m)),
+                    ActiveModel::Driver(_) => None,
+                })
+                .ok_or_else(|| Error::ModelNotFound(selector.to_owned()))?;
+            let thinking = model.clamp_thinking(
+                projection
+                    .thinking
+                    .unwrap_or(settings.default_thinking_level),
+            );
+            (
+                None,
+                None,
+                Some(model),
+                Some(thinking),
+                Some(projection.tier.unwrap_or_default()),
+            )
+        }
+        SessionBackend::Driver { driver } => {
+            let factory = seed
+                .inherited
+                .drivers
+                .get(driver)
+                .ok_or_else(|| Error::DriverNotFound(driver.clone()))?;
+            let (model, _) = crate::axo::resolve_recorded_driver_model(
+                settings,
+                &seed.inherited.models,
+                &seed.inherited.drivers,
+                driver,
+                selector,
+                &projection,
+            )?;
+            let model = model.map(ActiveModel::Driver);
+            let thinking = projection.thinking.map(|level| {
+                model
+                    .as_ref()
+                    .map_or(level, |target| target.clamp_thinking(level))
+            });
+            let saved = projection
+                .driver_state
+                .as_ref()
+                .map(|(_, state, _)| state.clone());
+            (Some(factory), Some(saved), model, thinking, None)
+        }
+        SessionBackend::Driven => (None, None, None, None, None),
+    };
     Box::pin(Session::start(SessionSetup {
         inherited: seed.inherited.clone(),
         layers: Layers {
@@ -390,9 +492,12 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
             ..Default::default()
         },
         merged: None,
+        backend,
+        driver_factory,
+        driver_resume,
         model,
         thinking,
-        tier: projection.tier.unwrap_or_default(),
+        tier,
         session_id: header.id,
         writer,
         entries,

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "axo-agy",
     "axo-anthropic-auth",
     "axo-codex",
     "axo-memory",
@@ -18,11 +19,14 @@ repository = "https://git.ryot.foo/toph/axo"
 
 [workspace.dependencies]
 axo = { path = "../crates/axo" }
+axo-acp = { path = "../crates/axo-acp" }
 axo-agent = { path = "../crates/axo-agent" }
 axo-ai = { path = "../crates/axo-ai" }
 # Versions and features match axo's `[workspace.dependencies]`.
 async-trait = "0.1.92"
+axum = "0.8"
 base64 = "0.23.1"
+flate2 = "=1.1.11"
 futures = "0.3.34"
 jiff = "0.2.38"
 rand = "0.10.3"
@@ -32,6 +36,7 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde_norway = "0.9.42"
 sha2 = "0.11.1"
+tar = { version = "=0.4.47", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "process"] }

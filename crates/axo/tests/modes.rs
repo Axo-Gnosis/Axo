@@ -279,19 +279,21 @@ async fn mode_model_override_restores_only_its_own_selection() {
     let mut opts = mode_options(dir.path());
     opts.host.definitions.modes[0].model = Some("test/planner".into());
     let session = host.axo.create_session(opts).await.unwrap();
-    assert_eq!(session.model().id, "m");
+    assert_eq!(session.model().unwrap().id(), "m");
     session.set_mode(Some("plan")).await.unwrap();
-    assert_eq!(session.model().id, "planner");
+    assert_eq!(session.model().unwrap().id(), "planner");
     session.set_mode(None).await.unwrap();
-    assert_eq!(session.model().id, "m");
+    assert_eq!(session.model().unwrap().id(), "m");
     session.set_mode(Some("plan")).await.unwrap();
-    assert_eq!(session.model().id, "planner");
+    assert_eq!(session.model().unwrap().id(), "planner");
     session
-        .set_model(host.models.find("test/third").unwrap().clone())
+        .set_model(axo::ActiveModel::Registry(
+            host.models.find("test/third").unwrap().clone(),
+        ))
         .await
         .unwrap();
     session.set_mode(None).await.unwrap();
-    assert_eq!(session.model().id, "third");
+    assert_eq!(session.model().unwrap().id(), "third");
     assert!(session.mode().is_none());
     session.shutdown().await;
 }
@@ -320,9 +322,9 @@ async fn explicit_same_model_clears_mode_restore_after_reopen() {
         };
         let session = host.axo.create_session(mode_options()).await.unwrap();
         within(session.prompt("start")).await.unwrap();
-        assert_eq!(session.model().id, "m");
+        assert_eq!(session.model().unwrap().id(), "m");
         session.set_mode(Some("plan")).await.unwrap();
-        assert_eq!(session.model().id, "planner");
+        assert_eq!(session.model().unwrap().id(), "planner");
         let before = session.attach(None).await.missed.len();
 
         if via_persona {
@@ -363,7 +365,7 @@ async fn explicit_same_model_clears_mode_restore_after_reopen() {
             .unwrap();
         assert_eq!(reopened.mode().unwrap().name, "plan");
         reopened.set_mode(None).await.unwrap();
-        assert_eq!(reopened.model().id, "planner");
+        assert_eq!(reopened.model().unwrap().id(), "planner");
         reopened.shutdown().await;
     }
 }
@@ -385,10 +387,10 @@ async fn planner_session(dir: &Path) -> (common::Host, axo::Session) {
 
 fn assert_original_selection(session: &axo::Session) {
     assert!(session.mode().is_none());
-    assert_eq!(session.model().id, "m");
-    assert_eq!(session.thinking(), ThinkingLevel::Low);
+    assert_eq!(session.model().unwrap().id(), "m");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::Low));
     // Fast is the chosen tier even though m only serves Standard.
-    assert_eq!(session.service_tier(), ServiceTier::Fast);
+    assert_eq!(session.service_tier(), Some(ServiceTier::Fast));
 }
 
 #[tokio::test]
@@ -397,7 +399,7 @@ async fn registry_clamp_preserves_mode_restore() {
     let (host, session) = planner_session(dir.path()).await;
     assert_original_selection(&session);
     session.set_mode(Some("plan")).await.unwrap();
-    assert_eq!(session.thinking(), ThinkingLevel::High);
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
     let saved = axo::project(&session.attach(None).await.missed, None)
         .mode_restore
         .expect("entering plan saved the original selection");
@@ -407,8 +409,8 @@ async fn registry_clamp_preserves_mode_restore() {
     }}});
     host.reload(config).await;
     within(session.prompt("Plan.")).await.unwrap();
-    assert_eq!(session.model().id, "planner");
-    assert_eq!(session.thinking(), ThinkingLevel::Off);
+    assert_eq!(session.model().unwrap().id(), "planner");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::Off));
     let lines = journal(&session);
     let clamp = common::only(&lines, "registry clamp", |line| {
         line["type"] == "thinking_level_change" && line["cause"]["type"] == "registry"
@@ -442,9 +444,9 @@ async fn navigation_out_of_removed_mode_restores_selection() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&pinned, &session.mode().unwrap()));
-    assert_eq!(session.model().id, "planner");
-    assert_eq!(session.thinking(), ThinkingLevel::High);
-    assert_eq!(session.service_tier(), ServiceTier::Standard);
+    assert_eq!(session.model().unwrap().id(), "planner");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+    assert_eq!(session.service_tier(), Some(ServiceTier::Standard));
     let before = EntryId(before.entry.id().unwrap().to_owned());
     within(session.navigate(Some(before), Default::default()))
         .await
@@ -682,15 +684,15 @@ async fn navigation_across_a_mode_boundary_switches_its_model() {
     within(session.navigate(Some(before), Default::default()))
         .await
         .unwrap();
-    assert_eq!(session.model().id, "m");
+    assert_eq!(session.model().unwrap().id(), "m");
     assert!(session.mode().is_none());
     within(session.navigate(Some(entered), Default::default()))
         .await
         .unwrap();
-    assert_eq!(session.model().id, "planner");
+    assert_eq!(session.model().unwrap().id(), "planner");
     assert_eq!(session.mode().unwrap().name, "plan");
     session.set_mode(None).await.unwrap();
-    assert_eq!(session.model().id, "m");
+    assert_eq!(session.model().unwrap().id(), "m");
     session.shutdown().await;
 }
 

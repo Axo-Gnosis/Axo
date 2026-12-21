@@ -86,3 +86,29 @@ Runs pi's own library, so it mirrors no wire values. It pins a commit of pi's ma
 
 - No `catchRedirect`: axo's login interaction has no seam for a host to catch a browser redirect, so pi's own loopback listener and a pasted redirect URL serve the sign-in.
 - No `ModelRuntime.dispose()`: the helper keeps one runtime for its whole life and never retires it.
+
+## `axo-agy`
+
+Drives Google Antigravity (`agy acp`) over ACP + HTTP MCP + isolated `agy` plugin hooks, and fetches managed releases from the official ACP Registry.
+
+**Reconciled at** `agy` `1.6.1` (live-verified 2026-12-21 on `gemini-helium:low`) and ACP Registry `v1/latest` (`antigravity-acp` `1.5.32`).
+
+**Wire & CLI values**
+
+- Launch command: `agy acp --stdio --disable-telemetry --include-default-customizations=false --gemini-dir <abs-dir> --agent <axo|axo-search>` (minimum supported version `MIN_AGY_VERSION = "1.5.29"`).
+- Isolation: `<data_dir>/gemini/config/plugins/axo-bridge/` holds `plugin.json`, `agents/axo.md` (`excludeDefaultComponents: true`, `inheritMcp: true`, `tools: []`), `agents/axo-search.md` (`excludeDefaultComponents: true`, `inheritMcp: false`, `tools: [search_web]`), `hooks.json` (`PreToolUse` with `matcher: "*"`, `PreInvocation`, `Stop`, each `timeout: 3`), and a regular-file copy (not symlink) of `axo-agy-hook`. ACP `session/new.cwd` points to `<data_dir>/empty-ws/` so repo `.agents/hooks.json` never runs inside `agy`.
+- ACP `_meta.antigravity` extensions:
+  - `session/new` / `session/resume`: `_meta.antigravity.systemPrompt.append` delivers `axo`'s guidance and `call_mcp_tool` catalog.
+  - `session/new` / `session/resume` responses: `_meta.antigravity.tier.name` caches the account plan name.
+  - `usage_update` `_meta.antigravity.turnUsage` (`inputTokens`, `outputTokens`, `cachedInputTokens` / `cachedReadTokens`, `reasoningTokens`, `totalTokens`) populates per-turn usage.
+  - Config options (`session/set_config_option`): `"model"` and `"thought_level"` (`none`, `low`, `medium`, `high`, `xhigh`, `max`); re-applied after `session/resume` because `agy` resets the model to default on resume.
+- Tool call wrapping: `agy` routes dynamic HTTP MCP tools through `call_mcp_tool` with `ServerName: "axo"`, `ToolName`, and `Arguments`, and reports titles like `MCP Tool <name>`; `AgyAdapter::unwrap_tool_call` unwraps both back to canonical `axo` tool names and arguments.
+- Hook protocol (`axo-agy-hook`): `PreToolUse` reads `conversationId` and `toolCall { id | toolCallId, name, args | arguments }` and replies with `{"decision": "allow"}` or `{"decision": "deny", "reason": "..."}`; `PreInvocation` reads `conversationId` and `invocationNum` and replies with `{"injectSteps": [...]}` (`systemMessage`/`userMessage`) or `{"terminationBehavior": "terminate"}`; `Stop` reads `conversationId`, `terminationReason`, and `continuationActive` and replies with `{"decision": "continue", "reason": "..."}`. All hook events filter strictly by `conversationId` (`Main` vs `Side` vs unknown).
+- Quota usage: `agy usage --json` outputs `{ "status": "success", "command": { "data": { "groups": [{ "name", "buckets": [{ "id", "name", "window", "remaining_fraction", "reset_time" }] }] } } }`.
+- ACP Registry manifest: `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`, entry `id == "antigravity-acp"`, `distribution.binary.<os>-<arch>` (`.tar.gz` with `cmd: "./antigravity"` on Linux/macOS, raw `.exe` with `cmd: "./cli_windows_x64.exe"` on Windows).
+
+**Deliberate differences**
+
+- Never runs `agy acp --login` without explicit host invocation (`Agy::login`) and never reads or modifies `~/.gemini/config/` or `~/.gemini/antigravity-cli/conversations/`.
+- `agy usage --json` does not accept `--gemini-dir` on `1.6.1`, so usage refreshes open `agy`'s CLI log without creating conversations.
+- Offline fallback catalog lists 8 Gemini/Antigravity models until the first live `session/new` returns live `configOptions`.
