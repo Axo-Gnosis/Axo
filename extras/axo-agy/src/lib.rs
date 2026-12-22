@@ -9,6 +9,7 @@ mod binary;
 mod bridge;
 mod command;
 mod error;
+mod models;
 pub mod plugin;
 pub mod prompt;
 mod search;

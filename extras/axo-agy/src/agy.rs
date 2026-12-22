@@ -28,7 +28,7 @@ use crate::search::{
     build_search_tool,
 };
 use crate::worker::{WarmAcpWorker, WarmProfile, WarmPromptRequest};
-use crate::{auth, binary, plugin, usage};
+use crate::{auth, binary, models, plugin, usage};
 
 /// Driver id under which [`Agy::driver_factory`] registers (model selectors `agy/<model>`).
 pub const DRIVER_ID: &str = "agy";
@@ -97,6 +97,8 @@ pub(crate) struct AgyInner {
     binary: watch::Sender<BinaryState>,
     /// Last subscription tier name seen in `_meta.antigravity.tier.name`.
     pub(crate) cached_plan: Mutex<Option<String>>,
+    /// Last model catalog fetched from `agy models`.
+    pub(crate) cached_models: Mutex<Option<Vec<DriverModel>>>,
     /// Last `agy login --status` answer; held while probing so concurrent readers share one.
     auth: tokio::sync::Mutex<Option<CachedAuth>>,
     search: WorkerSlot,
@@ -134,6 +136,7 @@ impl Agy {
                 empty_ws: base.empty_ws,
                 binary: watch::channel(BinaryState::Missing).0,
                 cached_plan: Mutex::new(None),
+                cached_models: Mutex::new(None),
                 auth: tokio::sync::Mutex::new(None),
                 search: WorkerSlot::default(),
                 complete: WorkerSlot::default(),
@@ -249,7 +252,35 @@ impl Agy {
         let binary = self.binary().await?;
         auth::logout(&binary.path, &self.inner.supervisor, &self.inner.env).await?;
         *self.inner.auth.lock().await = None;
+        *self
+            .inner
+            .cached_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         Ok(())
+    }
+
+    /// Last live model catalog fetched from `agy models`, or the offline fallback list.
+    pub(crate) fn cached_models(&self) -> Vec<DriverModel> {
+        self.inner
+            .cached_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(models::builtin_models)
+    }
+
+    /// Fetches the live model catalog from `agy models` and updates the cached list.
+    pub async fn refresh_models(&self) -> Result<Vec<DriverModel>, Error> {
+        let binary = self.binary().await?;
+        let fetched =
+            models::fetch_models(&binary.path, &self.inner.supervisor, &self.inner.env).await?;
+        *self
+            .inner
+            .cached_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(fetched.clone());
+        Ok(fetched)
     }
 
     /// Account quota from `agy usage --json`, with the last seen plan name. `Ok(None)` without

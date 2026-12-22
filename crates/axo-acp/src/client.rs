@@ -1060,6 +1060,12 @@ impl SessionDriver for AcpDriver {
     }
 
     async fn set_model(&self, model_id: &str) -> Result<DriverModel, axo::Error> {
+        if !self.adapter.accepts_model(model_id) {
+            return Err(axo::Error::InvalidInput(format!(
+                "model `{model_id}` is not supported by driver `{}`",
+                self.adapter.id()
+            )));
+        }
         let config_id = self
             .config
             .lock()
@@ -1415,6 +1421,12 @@ async fn apply_wanted_config(
     reapply: bool,
 ) -> Result<(), Error> {
     if let Some(want_model) = want_model {
+        if !adapter.accepts_model(want_model) {
+            return Err(Error::Axo(axo::Error::InvalidInput(format!(
+                "model `{want_model}` is not supported by driver `{}`",
+                adapter.id()
+            ))));
+        }
         if reapply
             || config
                 .current_model

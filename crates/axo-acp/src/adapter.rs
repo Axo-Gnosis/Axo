@@ -506,6 +506,11 @@ pub trait AcpAdapter: Send + Sync {
 
     fn models(&self) -> Vec<DriverModel>;
 
+    /// Whether `model_id` advertised by the ACP agent should be exposed to `axo`.
+    fn accepts_model(&self, _model_id: &str) -> bool {
+        true
+    }
+
     async fn refresh_models(&self) -> Result<Vec<DriverModel>, axo::Error> {
         Ok(self.models())
     }

@@ -13,16 +13,14 @@ use axo_acp::{
     AcpAdapter, AcpLaunchSpec, AcpMcpEndpoint, AgentVersionInfo, BuiltinToolPolicy, HookBridge,
     ParsedToolCall, ParsedUsage,
 };
-use axo_ai::{JsonMap, ThinkingLevel};
+use axo_ai::JsonMap;
 use serde_json::{Value, json};
 
 use crate::agy::{Agy, DRIVER_ID};
 use crate::bridge::AgyHookBridge;
-use crate::plugin;
-use crate::prompt;
+use crate::{models, plugin, prompt};
 
 const DISPLAY_NAME: &str = "Google Antigravity";
-const GEMINI_CONTEXT_WINDOW: u64 = 1_048_576;
 const LOG_KEEP_COUNT: usize = 10;
 
 /// Protocol adapter for `agy acp`; reads options and binary from the [`Agy`] it serves.
@@ -58,7 +56,15 @@ impl AcpAdapter for AgyAdapter {
     }
 
     fn models(&self) -> Vec<DriverModel> {
-        builtin_models()
+        self.agy.cached_models()
+    }
+
+    fn accepts_model(&self, model_id: &str) -> bool {
+        !models::is_blocked_model(model_id)
+    }
+
+    async fn refresh_models(&self) -> Result<Vec<DriverModel>, axo::Error> {
+        Ok(self.agy.refresh_models().await?)
     }
 
     async fn discard_session(&self, external_session_id: &str) -> Result<(), axo::Error> {
@@ -174,90 +180,6 @@ impl AcpAdapter for AgyAdapter {
                 .unwrap_or_else(PoisonError::into_inner) = Some(plan.to_owned());
         }
     }
-}
-
-/// Built-in offline `agy` model catalog matching observed `agy models`.
-fn builtin_models() -> Vec<DriverModel> {
-    let gemini_standard_thinking = vec![
-        ThinkingLevel::Off,
-        ThinkingLevel::Low,
-        ThinkingLevel::Medium,
-        ThinkingLevel::High,
-    ];
-    let gemini_fast_thinking = vec![
-        ThinkingLevel::Off,
-        ThinkingLevel::Minimal,
-        ThinkingLevel::Low,
-        ThinkingLevel::Medium,
-        ThinkingLevel::High,
-    ];
-    let claude_thinking = vec![
-        ThinkingLevel::Off,
-        ThinkingLevel::Low,
-        ThinkingLevel::Medium,
-        ThinkingLevel::High,
-        ThinkingLevel::XHigh,
-        ThinkingLevel::Max,
-    ];
-
-    vec![
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "gemini-4-neon".into(),
-            name: "Gemini 4 Neon".into(),
-            context_window: Some(GEMINI_CONTEXT_WINDOW),
-            thinking_levels: gemini_standard_thinking.clone(),
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "gemini-4-carbon".into(),
-            name: "Gemini 4 Carbon".into(),
-            context_window: Some(GEMINI_CONTEXT_WINDOW),
-            thinking_levels: gemini_standard_thinking.clone(),
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "gemini-helium".into(),
-            name: "Gemini Helium".into(),
-            context_window: Some(GEMINI_CONTEXT_WINDOW),
-            thinking_levels: gemini_fast_thinking.clone(),
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "gemini-4-hydrogen".into(),
-            name: "Gemini 4 Hydrogen".into(),
-            context_window: Some(GEMINI_CONTEXT_WINDOW),
-            thinking_levels: gemini_fast_thinking,
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "gemini-pro-orchestrator-neon".into(),
-            name: "Gemini Pro Orchestrator Neon".into(),
-            context_window: Some(GEMINI_CONTEXT_WINDOW),
-            thinking_levels: gemini_standard_thinking.clone(),
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "gemini-pro-orchestrator".into(),
-            name: "Gemini Pro Orchestrator".into(),
-            context_window: Some(GEMINI_CONTEXT_WINDOW),
-            thinking_levels: gemini_standard_thinking,
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "claude-opus-5-5".into(),
-            name: "Claude Opus 5.5".into(),
-            context_window: None,
-            thinking_levels: claude_thinking.clone(),
-        },
-        DriverModel {
-            driver: DRIVER_ID.into(),
-            id: "claude-sonnet-5-5".into(),
-            name: "Claude Sonnet 5.5".into(),
-            context_window: None,
-            thinking_levels: claude_thinking,
-        },
-    ]
 }
 
 fn build_session_meta(

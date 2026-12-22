@@ -92,16 +92,28 @@ impl ConfigSnapshot {
             self.model_config_id = model_opt.id.0.to_string();
             self.has_model_option = true;
             if let SessionConfigKind::Select(select) = &model_opt.kind {
+                let current_id = select.current_value.0.as_ref();
                 let mut models = Vec::new();
                 for opt in flatten_select_options(&select.options) {
                     let id = opt.value.0.as_ref();
+                    if !adapter.accepts_model(id) {
+                        continue;
+                    }
                     let base = known_models.iter().find(|m| m.id == id);
-                    let thinking_levels = if !self.available_thinking.is_empty() {
-                        self.available_thinking.clone()
-                    } else if self.config_options_seen && !self.has_thinking_option {
-                        Vec::new()
+                    // ACP only reports `thought_level` for the active model; keep each other
+                    // known model's own levels instead of overwriting them with the active one's.
+                    let thinking_levels = if id == current_id {
+                        if !self.available_thinking.is_empty() {
+                            self.available_thinking.clone()
+                        } else if self.config_options_seen && !self.has_thinking_option {
+                            Vec::new()
+                        } else {
+                            base.map_or_else(Vec::new, |m| m.thinking_levels.clone())
+                        }
                     } else if let Some(base) = base {
                         base.thinking_levels.clone()
+                    } else if !self.available_thinking.is_empty() {
+                        self.available_thinking.clone()
                     } else {
                         Vec::new()
                     };
@@ -117,23 +129,24 @@ impl ConfigSnapshot {
                         thinking_levels,
                     });
                 }
-                let current_id = select.current_value.0.as_ref();
                 self.current_model =
                     models
                         .iter()
                         .find(|m| m.id == current_id)
                         .cloned()
                         .or_else(|| {
-                            (!current_id.is_empty()).then(|| DriverModel {
-                                driver: adapter.id().to_owned(),
-                                id: current_id.to_owned(),
-                                name: current_id.to_owned(),
-                                context_window: known_models
-                                    .iter()
-                                    .find(|m| m.id == current_id)
-                                    .and_then(|m| m.context_window),
-                                thinking_levels: self.available_thinking.clone(),
-                            })
+                            (!current_id.is_empty() && adapter.accepts_model(current_id)).then(
+                                || DriverModel {
+                                    driver: adapter.id().to_owned(),
+                                    id: current_id.to_owned(),
+                                    name: current_id.to_owned(),
+                                    context_window: known_models
+                                        .iter()
+                                        .find(|m| m.id == current_id)
+                                        .and_then(|m| m.context_window),
+                                    thinking_levels: self.available_thinking.clone(),
+                                },
+                            )
                         });
                 if !models.is_empty() {
                     self.available_models = models;
@@ -223,5 +236,138 @@ fn parse_thinking_level(raw: &str) -> Option<ThinkingLevel> {
         "xhigh" | "very_high" | "extra_high" => Some(ThinkingLevel::XHigh),
         "max" => Some(ThinkingLevel::Max),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use agent_client_protocol_schema::v1::SessionConfigSelect;
+    use async_trait::async_trait;
+    use axo::DriverInitContext;
+
+    use super::*;
+    use crate::{AcpLaunchSpec, AcpMcpEndpoint};
+
+    struct TestAdapter {
+        models: Vec<DriverModel>,
+    }
+
+    #[async_trait]
+    impl AcpAdapter for TestAdapter {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        fn display_name(&self) -> &str {
+            "Test"
+        }
+
+        fn models(&self) -> Vec<DriverModel> {
+            self.models.clone()
+        }
+
+        fn accepts_model(&self, model_id: &str) -> bool {
+            !model_id.contains("orchestrator")
+        }
+
+        async fn prepare_launch(
+            &self,
+            _cx: &DriverInitContext,
+            _mcp: &AcpMcpEndpoint,
+            _hook_env: &BTreeMap<String, String>,
+        ) -> Result<AcpLaunchSpec, axo::Error> {
+            Ok(AcpLaunchSpec {
+                program: PathBuf::from("true"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: PathBuf::from("."),
+                session_cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn apply_options_filters_blocked_models_and_preserves_other_model_thinking() {
+        let adapter = TestAdapter {
+            models: vec![
+                DriverModel {
+                    driver: "test".into(),
+                    id: "neon".into(),
+                    name: "Neon".into(),
+                    context_window: Some(1_000_000),
+                    thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::High],
+                },
+                DriverModel {
+                    driver: "test".into(),
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    context_window: None,
+                    thinking_levels: vec![
+                        ThinkingLevel::Low,
+                        ThinkingLevel::Medium,
+                        ThinkingLevel::High,
+                    ],
+                },
+            ],
+        };
+        let mut snap = ConfigSnapshot::initial(&adapter);
+        let options = vec![
+            SessionConfigOption::new(
+                "model",
+                "Model",
+                SessionConfigKind::Select(SessionConfigSelect::new(
+                    "neon",
+                    SessionConfigSelectOptions::Ungrouped(vec![
+                        SessionConfigSelectOption::new("neon", "Neon"),
+                        SessionConfigSelectOption::new("claude", "Claude"),
+                        SessionConfigSelectOption::new("orchestrator-neon", "Orchestrator"),
+                    ]),
+                )),
+            )
+            .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::new(
+                "thought_level",
+                "Thinking Level",
+                SessionConfigKind::Select(SessionConfigSelect::new(
+                    "high",
+                    SessionConfigSelectOptions::Ungrouped(vec![
+                        SessionConfigSelectOption::new("low", "Low"),
+                        SessionConfigSelectOption::new("medium", "Medium"),
+                        SessionConfigSelectOption::new("high", "High"),
+                        SessionConfigSelectOption::new("xhigh", "Extra"),
+                    ]),
+                )),
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        ];
+
+        snap.apply_options(&adapter, &options);
+
+        let ids: Vec<&str> = snap
+            .available_models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["neon", "claude"]);
+        assert_eq!(
+            snap.available_models[0].thinking_levels,
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::XHigh,
+            ]
+        );
+        assert_eq!(
+            snap.available_models[1].thinking_levels,
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ]
+        );
     }
 }
