@@ -1,18 +1,20 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axo::{
-    AcceptResultOptions, ActiveModel, ChangeScope, CompletionRequest, DeliveryMode,
-    DriverInitContext, DriverModel, DriverRun, DriverSideAnswer, DriverSideRequest, Entry, EntryId,
-    Error, GuidanceOptions, HostDelivery, HostMessage, MidTurnAck, ModeResult, ModeSpec,
-    RecoveryPolicy, Registrations, RestoreFile, RestoreRequest, RestoreResult, RunCancel,
-    SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory, SessionEvent,
-    SessionOptions, SideRequest, SideUpdate, ToolInvocationStyle,
+    AcceptResultOptions, ActiveModel, ChangeScope, CompletionRequest, DeliveryMode, DriverAnswer,
+    DriverCompleteRequest, DriverInitContext, DriverModel, DriverRun, DriverSideRequest, Entry,
+    EntryId, Error, GuidanceOptions, HandoffOutcome, HandoffRequest, HostDelivery, HostMessage,
+    MidTurnAck, ModeResult, ModeSpec, RecoveryPolicy, Registrations, RequestedTarget, RestoreFile,
+    RestoreRequest, RestoreResult, RunCancel, SelectionSkip, SessionBackend, SessionCapabilities,
+    SessionDriver, SessionDriverFactory, SessionEvent, SessionOptions, SideRequest, SideUpdate,
+    SkipReason, ToolInvocationStyle,
 };
 use axo_agent::{AgentMessage, CancelReason, QueuedMessage, RunOutcome};
-use axo_ai::testing::reply_text;
+use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{
     ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, JsonMap, Message, ScriptedTurn,
     ServiceTier, StopReason, ThinkingLevel, ToolCall, ToolResultMessage, Usage, UserBlock, now_ms,
@@ -484,6 +486,13 @@ struct FakeDriverState {
     seen_inputs: Arc<Mutex<Vec<Vec<String>>>>,
     cancel_reasons: Arc<Mutex<Vec<Option<CancelReason>>>>,
     mode: Arc<Mutex<FakeRunMode>>,
+    /// Answers for `complete`, in order; `None` or running out fails the request.
+    completions: Arc<Mutex<VecDeque<Option<String>>>>,
+    /// `compacted_context` as each new external conversation saw it.
+    seeds: Arc<Mutex<Vec<Option<String>>>>,
+    deleted: Arc<Mutex<Vec<Value>>>,
+    /// Input tokens each reply reports on top of 10; compaction measures the context by it.
+    extra_input: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Default)]
@@ -554,6 +563,11 @@ impl SessionDriverFactory for FakeDriverFactory {
             .initial_model_id()
             .and_then(|id| self.models.iter().find(|m| m.id == id).cloned())
             .unwrap_or_else(|| self.models[0].clone());
+        self.state
+            .seeds
+            .lock()
+            .unwrap()
+            .push(cx.compacted_context());
         Ok(Arc::new(FakeDriver {
             id: self.id.clone(),
             cx,
@@ -571,6 +585,32 @@ impl SessionDriverFactory for FakeDriverFactory {
     ) -> Result<Arc<dyn SessionDriver>, Error> {
         self.state.resumed_states.lock().unwrap().push(saved_state);
         self.create(cx).await
+    }
+
+    async fn complete(
+        &self,
+        _req: DriverCompleteRequest,
+        _on_delta: Arc<dyn Fn(String) + Send + Sync>,
+        _cancel: CancellationToken,
+    ) -> Result<DriverAnswer, Error> {
+        let next = self.state.completions.lock().unwrap().pop_front();
+        let text = next
+            .flatten()
+            .ok_or_else(|| Error::Side("completion failed".into()))?;
+        Ok(DriverAnswer {
+            text,
+            usage: Usage {
+                input: 7,
+                output: 2,
+                ..Usage::default()
+            },
+            model_id: None,
+        })
+    }
+
+    async fn delete_session(&self, saved_state: Value) -> Result<(), Error> {
+        self.state.deleted.lock().unwrap().push(saved_state);
+        Ok(())
     }
 }
 
@@ -597,7 +637,7 @@ impl FakeDriver {
             thinking_level: None,
             service_tier: ServiceTier::Standard,
             usage: Usage {
-                input: 10,
+                input: 10 + self.state.extra_input.load(Ordering::Acquire) as u64,
                 output: 5,
                 ..Usage::default()
             },
@@ -882,10 +922,10 @@ impl SessionDriver for FakeDriver {
         request: &DriverSideRequest,
         on_delta: Arc<dyn Fn(String) + Send + Sync>,
         _cancel: CancellationToken,
-    ) -> Result<DriverSideAnswer, Error> {
+    ) -> Result<DriverAnswer, Error> {
         on_delta("part1 ".into());
         on_delta("part2".into());
-        Ok(DriverSideAnswer {
+        Ok(DriverAnswer {
             text: format!("part1 part2 ({})", request.prompt),
             usage: Usage {
                 input: 4,
@@ -894,6 +934,15 @@ impl SessionDriver for FakeDriver {
             },
             model_id: None,
         })
+    }
+
+    async fn reset_compacted(&self) -> Result<(), Error> {
+        self.state
+            .seeds
+            .lock()
+            .unwrap()
+            .push(self.cx.compacted_context());
+        Ok(())
     }
 
     async fn shutdown(&self) {
@@ -1006,7 +1055,8 @@ async fn target_resolver_and_cross_backend_guards() {
     // Cross-backend switch Driver -> Native is rejected cleanly.
     assert!(matches!(
         session.select_model("test/m").await,
-        Err(Error::CrossBackendSwitch { from, to }) if from == "fake" && to == "native"
+        Err(Error::CrossBackendSwitch { from, to, target: Some(target) })
+            if from == "fake" && to == "native" && target.selector == "test/m"
     ));
     assert_eq!(session.model().unwrap().id(), "alpha");
 
@@ -1020,7 +1070,7 @@ async fn target_resolver_and_cross_backend_guards() {
     let native = axo.create_session(options(dir.path())).await.unwrap();
     assert!(matches!(
         native.select_model("fake/alpha").await,
-        Err(Error::CrossBackendSwitch { from, to }) if from == "native" && to == "fake"
+        Err(Error::CrossBackendSwitch { from, to, .. }) if from == "native" && to == "fake"
     ));
     native.shutdown().await;
 
@@ -1581,12 +1631,12 @@ impl SessionDriver for DynamicDriver {
         request: &DriverSideRequest,
         _on_delta: Arc<dyn Fn(String) + Send + Sync>,
         _cancel: CancellationToken,
-    ) -> Result<DriverSideAnswer, Error> {
+    ) -> Result<DriverAnswer, Error> {
         self.side_requests
             .lock()
             .unwrap()
             .push((request.model_id.clone(), request.thinking));
-        Ok(DriverSideAnswer {
+        Ok(DriverAnswer {
             text: "ok".into(),
             usage: Usage {
                 input: 3,
@@ -1725,7 +1775,7 @@ async fn available_models_thinking_live_fallback_mode_and_side_overrides() {
     session.select_model("@dynrole").await.unwrap();
     assert_eq!(session.thinking(), Some(ThinkingLevel::High));
 
-    // Side tier override rejected; model + thinking override forwarded and DriverSideAnswer.model_id recorded.
+    // Side tier override rejected; model + thinking override forwarded and DriverAnswer.model_id recorded.
     assert!(matches!(
         session
             .side(SideRequest {
@@ -1953,4 +2003,306 @@ async fn external_child_budget_progress_and_yield_nudge() {
         "expected commit_round to publish child_progress with turns=1, wrapping_up=true, yield_failures>=1"
     );
     parent.shutdown().await;
+}
+
+/// A native host with driver `fake` registered; its models run on another backend.
+async fn cross_backend_host(
+    dir: &Path,
+    turns: Vec<ScriptedTurn>,
+) -> (common::Host, FakeDriverState) {
+    let host = common::host(dir, turns).await;
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_compact = true;
+    let state = factory.state.clone();
+    host.axo.drivers().register(Arc::new(factory)).unwrap();
+    (host, state)
+}
+
+fn to(model: &str) -> HandoffRequest {
+    HandoffRequest {
+        model: model.into(),
+        thinking: None,
+        mode: None,
+    }
+}
+
+fn remote_plan() -> ModeSpec {
+    ModeSpec {
+        name: "remote".into(),
+        description: "Runs elsewhere".into(),
+        body: "Plan remotely.".into(),
+        model: Some("fake/alpha:high".into()),
+        result: Some(ModeResult {
+            schema: json!({"type": "object", "properties": {"plan": {"type": "string"}}, "required": ["plan"]}),
+            review: true,
+            then: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn high_alpha() -> RequestedTarget {
+    RequestedTarget {
+        selector: "fake/alpha".into(),
+        thinking: Some(ThinkingLevel::High),
+    }
+}
+
+#[tokio::test]
+async fn cross_backend_side_repairs_one_bad_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(dir.path(), Vec::new()).await;
+    state
+        .completions
+        .lock()
+        .unwrap()
+        .extend([Some("not json".into()), Some(r#"{"ok":true}"#.into())]);
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    let mut events = session.attach(None).await.events;
+    let answer = within(session.side(SideRequest {
+        prompt: "ok?".into(),
+        model: Some("fake/alpha".into()),
+        output: Some(json!({"type": "object", "required": ["ok"]})),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(answer.value, Some(json!({"ok": true})));
+    assert_eq!((answer.usage.input, answer.usage.output), (14, 4));
+    let restarts = drain(&mut events)
+        .iter()
+        .filter(|event| {
+            matches!(
+                &***event,
+                SessionEvent::Side {
+                    update: SideUpdate::Restart,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(restarts, 1);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_backend_mode_is_kept_mid_turn_and_refused_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let enter = reply_tool_calls(&[("c1", "enter_mode", json!({"mode": "remote"}))]);
+    let (host, _) = cross_backend_host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(enter),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+    let mut opts = options(dir.path());
+    opts.host.definitions.modes.push(remote_plan());
+    let session = host.axo.create_session(opts).await.unwrap();
+
+    let refused = session.set_mode(Some("remote")).await;
+    assert!(
+        matches!(&refused, Err(Error::CrossBackendSwitch { target: Some(target), .. }) if *target == high_alpha()),
+        "{refused:?}"
+    );
+    assert_eq!(session.mode(), None);
+
+    let mut events = session.attach(None).await.events;
+    within(session.prompt("plan this")).await.unwrap();
+    assert_eq!(session.mode().unwrap().name, "remote");
+    assert_eq!(session.model().unwrap().selector(), "test/m");
+    let kept: Vec<_> = drain(&mut events)
+        .iter()
+        .filter_map(|event| match &**event {
+            SessionEvent::SelectionKept { cause, skipped } => {
+                Some((cause.clone(), skipped.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let skipped = SelectionSkip::Model {
+        requested: high_alpha(),
+        reason: SkipReason::CrossBackend { to: "fake".into() },
+    };
+    let cause = axo::ChangeCause::ModeEntered {
+        name: "remote".into(),
+    };
+    assert_eq!(kept, vec![(cause, vec![skipped])]);
+    session.shutdown().await;
+}
+
+/// Guards data loss: only a journal that was never used on any branch may be deleted.
+#[tokio::test]
+async fn handoff_keeps_a_session_whose_active_branch_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) =
+        cross_backend_host(dir.path(), vec![ScriptedTurn::Reply(reply_text("answer"))]).await;
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(session.prompt("question")).await.unwrap();
+    session.navigate(None, Default::default()).await.unwrap();
+    let path = session.path().to_path_buf();
+    let moved = within(session.handoff(to("fake/beta"))).await.unwrap();
+    assert_ne!(moved.outcome, HandoffOutcome::EmptySwap);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("question"));
+    moved.session.shutdown().await;
+    session.shutdown().await;
+
+    // An unused session is replaced, and its external conversation deleted.
+    let unused = host.axo.create_session(options(dir.path())).await.unwrap();
+    let swapped = within(unused.handoff(to("fake/beta"))).await.unwrap();
+    assert_eq!(swapped.outcome, HandoffOutcome::EmptySwap);
+    assert!(!unused.path().exists());
+    assert_eq!(state.seeds.lock().unwrap().last(), Some(&None));
+}
+
+/// Guards data loss: the conversation lives in every hop's journal, not in one process.
+#[tokio::test]
+async fn handoff_chain_keeps_the_conversation_and_its_driver_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(
+        dir.path(),
+        vec![ScriptedTurn::Reply(reply_text("first answer"))],
+    )
+    .await;
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(session.prompt("first question")).await.unwrap();
+    let hop = within(session.handoff(to("fake/beta"))).await.unwrap();
+    assert_eq!(hop.outcome, HandoffOutcome::Excerpt);
+    let hop = hop.session;
+    let seed = state
+        .seeds
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert!(seed.contains("<compaction-summary>"), "{seed}");
+    assert!(seed.contains("[User]: first question") && seed.contains("[Assistant]: first answer"));
+    assert!(seed.contains("local://handoff-history.md"));
+
+    // Handing off again before typing keeps the first hop.
+    let back = within(hop.handoff(to("test/m"))).await.unwrap();
+    assert_eq!(back.outcome, HandoffOutcome::FullHistory);
+    assert!(hop.path().exists());
+    let copied = std::fs::read_to_string(back.session.path()).unwrap();
+    assert!(copied.contains("first question") && copied.contains("first answer"));
+    back.session.shutdown().await;
+
+    // Reopened with only the host's own layers, the driver is seeded again.
+    let path = hop.path().to_path_buf();
+    hop.shutdown().await;
+    drop(hop);
+    let opts = SessionOptions {
+        model: None,
+        ..options(dir.path())
+    };
+    let reopened = host.axo.open_session(&path, opts).await.unwrap();
+    assert_eq!(state.seeds.lock().unwrap().last(), Some(&Some(seed)));
+    reopened.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn handoff_mode_reports_the_other_backend_as_its_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let submit = reply_tool_calls(&[("y1", "yield", json!({"plan": "do it"}))]);
+    let (host, state) = cross_backend_host(dir.path(), vec![ScriptedTurn::Reply(submit)]).await;
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/beta:high".into());
+    let mut spec = remote_plan();
+    spec.model = Some("test/m".into());
+    opts.host.definitions.modes.push(spec);
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("hello")).await.unwrap();
+    let Err(Error::CrossBackendSwitch {
+        target: Some(target),
+        ..
+    }) = session.set_mode(Some("remote")).await
+    else {
+        panic!("expected a cross-backend refusal");
+    };
+    let planning = within(session.handoff(HandoffRequest {
+        model: target.selector,
+        thinking: target.thinking,
+        mode: Some("remote".into()),
+    }))
+    .await
+    .unwrap()
+    .session;
+    assert_eq!(planning.mode().unwrap().name, "remote");
+    within(planning.prompt("plan")).await.unwrap();
+    let pending = planning.attach(None).await.live.pending_result.unwrap();
+    let accepted = planning
+        .accept_result(&pending.call_id, AcceptResultOptions::default())
+        .await
+        .unwrap();
+    let restore = RequestedTarget {
+        selector: "fake/beta".into(),
+        thinking: Some(ThinkingLevel::High),
+    };
+    assert_eq!(accepted.restore_skipped, Some(restore));
+    assert_eq!(planning.mode(), None);
+    assert_eq!(planning.model().unwrap().selector(), "test/m");
+    assert!(state.completions.lock().unwrap().is_empty());
+    planning.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn driver_compaction_records_usage_when_the_split_turn_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id": "m"}]),
+        json!({"compaction": {"keepRecentTokens": 1}}),
+        Vec::new(),
+    )
+    .await;
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_compact = true;
+    let state = factory.state.clone();
+    host.axo.drivers().register(Arc::new(factory)).unwrap();
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    state.extra_input.store(10_000, Ordering::Release);
+    for text in ["one ", "two "] {
+        within(session.prompt(text.repeat(4000))).await.unwrap();
+    }
+    state
+        .completions
+        .lock()
+        .unwrap()
+        .extend([Some("history".into()), None]);
+    let failed = within(session.compact(None)).await;
+    assert!(matches!(failed, Err(Error::Compaction(_))), "{failed:?}");
+    let entries = session.attach(None).await.missed;
+    let billed = entries.iter().find_map(|seq| match &*seq.entry {
+        Entry::Usage { kind, usage, .. } if kind == "compaction" => Some(usage.input),
+        _ => None,
+    });
+    assert_eq!(billed, Some(7));
+
+    state
+        .completions
+        .lock()
+        .unwrap()
+        .extend([Some("history".into()), Some("split".into())]);
+    within(session.compact(None)).await.unwrap();
+    let seed = state
+        .seeds
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert!(
+        seed.contains("history\n\n---") && seed.contains("split"),
+        "{seed}"
+    );
+    assert!(seed.contains("[Assistant]: driver ok"), "{seed}");
+    session.shutdown().await;
 }

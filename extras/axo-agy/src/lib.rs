@@ -1,23 +1,25 @@
-//! Google Antigravity (`agy acp`) external driver, isolated `axo-bridge` plugin,
-//! binary resolver, warm web-search worker/tool, and quota usage for `axo`.
+//! Google Antigravity (`agy acp`) for `axo`: an external session driver with an isolated
+//! `axo-bridge` plugin and hook bridge, sign-in, toolless completion, web search, quota
+//! usage, conversation cleanup, and `agy` binary management, all owned by one [`Agy`] handle.
 
-pub mod adapter;
-pub mod binary;
-pub mod bridge;
-pub mod error;
+mod adapter;
+mod agy;
+mod auth;
+mod binary;
+mod bridge;
+mod command;
+mod error;
 pub mod plugin;
 pub mod prompt;
-pub mod search;
-pub mod usage;
+mod search;
+mod usage;
+mod worker;
 
-pub use adapter::{Agy, AgyAdapter, AgyOptions, builtin_models};
+pub use agy::{Agy, AgyOptions, DRIVER_ID};
 pub use binary::{
-    ACP_REGISTRY_URL, AGY_REGISTRY_AGENT_ID, BinaryPolicy, BinarySource, BinaryState,
-    MIN_AGY_VERSION, RegistryRelease, ResolvedBinary, ensure_binary, resolve_existing,
-    update_managed, version_meets_minimum,
+    ACP_REGISTRY_URL, BinaryPolicy, BinarySource, BinaryState, MIN_AGY_VERSION, ResolvedBinary,
 };
 pub use bridge::AgyHookBridge;
 pub use error::Error;
 pub use plugin::StagedPlugin;
-pub use search::{SearchRequest, SearchResult, SearchToolOptions, SearchWorker, build_search_tool};
-pub use usage::{fetch_usage, parse_usage_json};
+pub use search::{SearchRequest, SearchResult, SearchToolOptions};

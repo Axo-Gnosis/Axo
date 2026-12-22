@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{DriverToolOutcome, MidTurnAck, PendingMidTurn};
 use crate::error::Error;
 use crate::exec::host::ProcessSupervisor;
+use crate::jobs::child::turn_budget_wrap_up;
 use crate::session::events::{ContextUsage, SessionEvent};
 use crate::session::prompt::{DeliveryMode, GuidanceOptions, SessionGuidance};
 use crate::session::{SessionHooks, SessionToolInfo, journal};
@@ -111,6 +112,15 @@ impl DriverInitContext {
                 delivery: opts.delivery,
                 invocation: opts.invocation,
             })
+    }
+
+    /// Serialized compaction summary plus kept pre-compaction turns from the latest
+    /// `Entry::Compaction` on the active branch, if any.
+    #[ext(skip = "driver initialization context")]
+    pub fn compacted_context(&self) -> Option<String> {
+        self.hooks
+            .upgrade()
+            .and_then(|hooks| hooks.compacted_context_for_driver())
     }
 
     #[ext(skip = "driver initialization context")]
@@ -222,6 +232,7 @@ pub struct DriverRun {
     can_steer_mid_turn: bool,
     executed: Mutex<HashMap<String, DriverToolOutcome>>,
     end_run_requested: AtomicBool,
+    wrap_up_emitted: AtomicBool,
 }
 
 impl DriverRun {
@@ -236,6 +247,7 @@ impl DriverRun {
             can_steer_mid_turn,
             executed: Mutex::new(HashMap::new()),
             end_run_requested: AtomicBool::new(false),
+            wrap_up_emitted: AtomicBool::new(false),
         }
     }
 }
@@ -341,7 +353,7 @@ impl DriverRun {
             })
             .await?;
 
-        if top.output.end_run {
+        if top.output.end_run || top.output.terminate {
             self.end_run_requested.store(true, Ordering::Release);
         }
 
@@ -599,6 +611,22 @@ impl DriverRun {
     #[ext(skip = "driver run bridge")]
     pub fn end_run_requested(&self) -> bool {
         self.end_run_requested.load(Ordering::Acquire)
+    }
+
+    /// Returns the one-shot child turn-budget wrap-up notice once the budget is reached.
+    #[ext(skip = "driver run bridge")]
+    pub fn take_budget_wrap_up(&self) -> Option<String> {
+        let child = self.hooks.child_state()?;
+        if child.budget.requests() < child.budget.limit {
+            return None;
+        }
+        if self.wrap_up_emitted.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(turn_budget_wrap_up(
+            child.budget.limit,
+            child.output.is_some(),
+        ))
     }
 
     /// Returns the yield nudge text when a child with an output schema ended without calling

@@ -8,6 +8,7 @@ pub(crate) mod delivery;
 pub(crate) mod driver;
 pub(crate) mod events;
 pub(crate) mod fork;
+pub(crate) mod handoff;
 pub(crate) mod journal;
 pub(crate) mod maintenance;
 pub(crate) mod modes;
@@ -56,9 +57,9 @@ pub use self::delivery::{
     Activity, HostDelivery, HostMessage, PromptRequest, PromptResult, QueuedInput,
 };
 pub use self::driver::{
-    ActiveModel, DriverInfo, DriverInitContext, DriverModel, DriverRegistry, DriverRun,
-    DriverSideAnswer, DriverSideRequest, DriverToolOutcome, MidTurnAck, PendingMidTurn, RunCancel,
-    SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
+    ActiveModel, DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext, DriverModel,
+    DriverRegistry, DriverRun, DriverSideRequest, DriverToolOutcome, MidTurnAck, PendingMidTurn,
+    RunCancel, SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
 };
 pub use self::events::{
     Attach, ContextUsage, LiveSnapshot, PendingNestedCall, ResultResolution, SessionEvent,
@@ -69,7 +70,7 @@ use self::maintenance::Maintenance;
 pub(crate) use self::maintenance::normalize_focus;
 pub use self::maintenance::{MaintenanceKind, NavigateOptions, ShakeMode};
 pub(crate) use self::modes::MODE_NOTICE;
-pub use self::modes::{AcceptResultOptions, PendingResult};
+pub use self::modes::{AcceptResultOptions, PendingResult, ResultAccepted};
 use self::policy::ScopeCell;
 pub use self::policy::{ToolPolicy, ToolScope};
 pub use self::prompt::{
@@ -85,6 +86,7 @@ pub use self::restore::{
 pub use self::run::ToolCallOutcome;
 use self::run::{LiveRun, RunRequest, run_to_settle};
 use self::selection::Selection;
+pub use self::selection::{RequestedTarget, SelectionSkip, SkipReason};
 use self::setup::SetupState;
 pub use self::setup::{RequestSetup, SetupSnapshot};
 pub use self::side::{LiveSide, SideRequest, SideResult, SideUpdate};
@@ -94,7 +96,11 @@ pub use self::spawn::{
 };
 pub(crate) use self::start::{Inherited, SessionSetup};
 pub(crate) use self::surface::TOOL_CATALOG;
-pub use self::{fork::Fork, registrations::Registrations};
+pub use self::{
+    fork::Fork,
+    handoff::{HandoffOutcome, HandoffRequest, HandoffResult},
+    registrations::Registrations,
+};
 use crate::commands::{self, Command, CommandInfo, RegisteredCommand};
 use crate::compaction::{self, Limits};
 use crate::config::{EffectiveConfig, ProjectAccess};
@@ -1201,7 +1207,7 @@ impl Session {
             if let Some(choice) = &choice
                 && let Some(target) = &choice.target
             {
-                hooks.check_model_backend(target)?;
+                hooks.check_model_backend(target, choice.thinking)?;
             }
             let name = spec.as_ref().map(|spec| spec.name.clone());
             let mut entries = vec![Entry::AgentChange {

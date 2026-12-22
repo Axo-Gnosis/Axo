@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axo::{
-    Axo, ChangeScope, ConfigLayer, ConfigSource, DriverInitContext, DriverModel, Entry, EntryId,
-    Error as AxoError, GuidanceOptions, JsonlStore, ModeSpec, ProjectAccess, RecoveryPolicy,
-    SessionBackend, SessionEvent, SessionOptions, SideRequest, SideUpdate, StaticEnv, UserConfig,
+    Axo, ChangeScope, ConfigLayer, ConfigSource, DriverAnswer, DriverCompleteRequest,
+    DriverInitContext, DriverModel, Entry, EntryId, Error as AxoError, GuidanceOptions, JsonlStore,
+    ModeSpec, ProjectAccess, RecoveryPolicy, SessionBackend, SessionDriver, SessionDriverFactory,
+    SessionEvent, SessionOptions, SideRequest, SideUpdate, StaticEnv, UserConfig,
 };
 use axo_acp::{
     AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AcpRunBridge, BuiltinToolPolicy,
@@ -21,6 +22,7 @@ use axo_acp::{
 use axo_agent::{AgentEvent, AgentMessage, CancelReason, RunOutcome};
 use axo_ai::{
     FileCredentialStore, Message, Models, ModelsConfig, ModelsOptions, StopReason, ThinkingLevel,
+    UserBlock,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -75,6 +77,9 @@ fn main() -> ExitCode {
 
         test_late_axo_mcp_flip_and_drop_thought_option().await;
         println!("acp_e2e: late_axo_mcp_flip_and_drop_thought_option ... ok");
+
+        test_compaction_seed_retire_and_delete().await;
+        println!("acp_e2e: compaction_seed_retire_and_delete ... ok");
     });
 
     ExitCode::SUCCESS
@@ -133,6 +138,14 @@ async fn build_test_host_with_adapter(
     dir: &Path,
     adapter: Arc<dyn AcpAdapter>,
 ) -> (Arc<Axo>, PathBuf) {
+    build_test_host_with_factory(dir, Arc::new(AcpDriverFactory::new(adapter)), json!({})).await
+}
+
+async fn build_test_host_with_factory(
+    dir: &Path,
+    factory: Arc<dyn SessionDriverFactory>,
+    settings: Value,
+) -> (Arc<Axo>, PathBuf) {
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
 
@@ -165,7 +178,7 @@ async fn build_test_host_with_adapter(
         user: UserConfig {
             layer: ConfigLayer {
                 origin: "user".into(),
-                settings: Some(json!({})),
+                settings: Some(settings),
                 ..Default::default()
             },
             context_files: vec![],
@@ -175,7 +188,7 @@ async fn build_test_host_with_adapter(
     let axo = Axo::builder(models, Arc::new(JsonlStore::new(dir.join("sessions"))))
         .config(config)
         .cache_dir(dir.join("cache"))
-        .driver(Arc::new(AcpDriverFactory::new(adapter)))
+        .driver(factory)
         .unwrap()
         .build();
 
@@ -968,6 +981,248 @@ async fn test_late_axo_mcp_flip_and_drop_thought_option() {
     within(session.shutdown()).await;
 }
 
+const SEED_MARKER: &str = "SEED-SUMMARY-MARKER";
+
+/// `GenericAcpAdapter` plus manual compaction and a record of discarded conversations.
+struct CompactingAdapter {
+    inner: GenericAcpAdapter,
+    discarded: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl AcpAdapter for CompactingAdapter {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, AxoError> {
+        self.inner.prepare_launch(cx, mcp, hook_env).await
+    }
+
+    fn supports_compaction(&self) -> bool {
+        true
+    }
+
+    async fn discard_session(&self, external_session_id: &str) -> Result<(), AxoError> {
+        self.discarded
+            .lock()
+            .unwrap()
+            .push(external_session_id.to_owned());
+        Ok(())
+    }
+}
+
+/// `AcpDriverFactory` whose one-shot completion (the compaction summariser) is canned.
+struct SummarizingFactory {
+    inner: AcpDriverFactory,
+}
+
+#[async_trait]
+impl SessionDriverFactory for SummarizingFactory {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    async fn create(&self, cx: DriverInitContext) -> Result<Arc<dyn SessionDriver>, AxoError> {
+        self.inner.create(cx).await
+    }
+
+    async fn resume(
+        &self,
+        cx: DriverInitContext,
+        saved_state: Option<Value>,
+    ) -> Result<Arc<dyn SessionDriver>, AxoError> {
+        self.inner.resume(cx, saved_state).await
+    }
+
+    async fn complete(
+        &self,
+        _req: DriverCompleteRequest,
+        _on_delta: Arc<dyn Fn(String) + Send + Sync>,
+        _cancel: CancellationToken,
+    ) -> Result<DriverAnswer, AxoError> {
+        Ok(DriverAnswer {
+            text: SEED_MARKER.into(),
+            usage: Default::default(),
+            model_id: None,
+        })
+    }
+
+    async fn delete_session(&self, saved_state: Value) -> Result<(), AxoError> {
+        self.inner.delete_session(saved_state).await
+    }
+}
+
+/// `(session, text)` of every `session/prompt` the fake agent received, in order.
+fn prompt_log(state_dir: &Path) -> Vec<(String, String)> {
+    std::fs::read_to_string(state_dir.join("prompts.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let v: Value = serde_json::from_str(line).unwrap();
+            (
+                v["session"].as_str().unwrap().to_owned(),
+                v["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn closed_log(state_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(state_dir.join("closed_sessions.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn journaled_user_text(entries: &[axo::SeqEntry]) -> String {
+    entries
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::User(user)),
+                ..
+            } => Some(user.content.iter().filter_map(|b| match b {
+                UserBlock::Text { text } => Some(text.clone()),
+                UserBlock::Image { .. } => None,
+            })),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Compaction retires the old conversation and seeds the new one exactly once; a rejected
+/// `session/set_config_option` on the replacement retires the replacement; `delete_session`
+/// reaches `discard_session`; a plain `GenericAcpAdapter` reopening a compacted journal into a
+/// fresh conversation seeds its first prompt.
+async fn test_compaction_seed_retire_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let exe = std::env::current_exe().expect("test exe path");
+    let generic = GenericAcpAdapter::new("fake-acp", "Fake ACP", exe)
+        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
+        .with_env(BTreeMap::from([(
+            "FAKE_ACP_STATE_DIR".to_owned(),
+            state_dir.to_string_lossy().into_owned(),
+        )]))
+        .with_models(fake_models());
+    let discarded = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(CompactingAdapter {
+        inner: generic.clone(),
+        discarded: Arc::clone(&discarded),
+    });
+    let factory = Arc::new(SummarizingFactory {
+        inner: AcpDriverFactory::new(Arc::clone(&adapter) as Arc<dyn AcpAdapter>),
+    });
+    let (axo, work) = build_test_host_with_factory(
+        dir.path(),
+        factory,
+        json!({ "compaction": { "keepRecentTokens": 1 } }),
+    )
+    .await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    let filler = "filler ".repeat(2000);
+    within(session.prompt(filler.as_str())).await.unwrap();
+    within(session.prompt("second")).await.unwrap();
+
+    // 1. Compaction swaps sess_1 for sess_2 and retires sess_1 through close + discard.
+    within(session.compact(None)).await.unwrap();
+    assert_eq!(discarded.lock().unwrap().as_slice(), ["sess_1"]);
+    assert!(closed_log(&state_dir).contains(&"sess_1".to_owned()));
+
+    // 2. The first prompt of sess_2 carries the compacted context, the next does not, and the
+    //    seed never becomes journaled user text.
+    within(session.prompt("after-one")).await.unwrap();
+    within(session.prompt("after-two")).await.unwrap();
+    let log = prompt_log(&state_dir);
+    let sess_2: Vec<&String> = log
+        .iter()
+        .filter(|(sid, _)| sid == "sess_2")
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(sess_2.len(), 2, "{log:?}");
+    assert!(sess_2[0].contains(SEED_MARKER) && sess_2[0].contains("after-one"));
+    assert!(!sess_2[1].contains(SEED_MARKER), "seed sent twice: {log:?}");
+    let user_text = journaled_user_text(&session.attach(None).await.missed);
+    assert!(user_text.contains("after-one"));
+    assert!(
+        !user_text.contains(SEED_MARKER),
+        "seed journaled: {user_text}"
+    );
+
+    // 3. A replacement whose `session/set_config_option` fails is retired; sess_2 stays live.
+    within(session.prompt(filler.as_str())).await.unwrap();
+    within(session.prompt("third")).await.unwrap();
+    std::fs::write(state_dir.join("reject_config"), "").unwrap();
+    let err = within(session.compact(None)).await.unwrap_err();
+    assert!(
+        err.to_string().contains("synthetic config rejection"),
+        "{err}"
+    );
+    assert_eq!(discarded.lock().unwrap().as_slice(), ["sess_1", "sess_3"]);
+    assert!(closed_log(&state_dir).contains(&"sess_3".to_owned()));
+    std::fs::remove_file(state_dir.join("reject_config")).unwrap();
+    within(session.prompt("still-here")).await.unwrap();
+    let (last_sid, _) = prompt_log(&state_dir).pop().unwrap();
+    assert_eq!(last_sid, "sess_2");
+
+    // 4. Deleting an axo session discards its external conversation by saved id.
+    let plain_factory = AcpDriverFactory::new(Arc::clone(&adapter) as Arc<dyn AcpAdapter>);
+    within(plain_factory.delete_session(json!({ "acpSessionId": "sess_gone" })))
+        .await
+        .unwrap();
+    assert_eq!(discarded.lock().unwrap().last().unwrap(), "sess_gone");
+
+    // 5. A plain GenericAcpAdapter reopening the compacted journal into a fresh conversation
+    //    (resume fails: the agent lost sess_2) seeds that conversation's first prompt once.
+    let path = session.path().to_path_buf();
+    within(session.shutdown()).await;
+    drop(session);
+    drop(axo);
+    std::fs::remove_file(state_dir.join("sess_sess_2.txt")).unwrap();
+    let (generic_axo, _) = build_test_host_with_adapter(dir.path(), Arc::new(generic)).await;
+    let reopened = within(generic_axo.open_session(&path, session_opts(&work, None)))
+        .await
+        .unwrap();
+    within(reopened.prompt("reopened-one")).await.unwrap();
+    within(reopened.prompt("reopened-two")).await.unwrap();
+    let log = prompt_log(&state_dir);
+    let tail = &log[log.len() - 2..];
+    assert_eq!(tail[0].0, tail[1].0);
+    assert_ne!(tail[0].0, "sess_2");
+    assert!(tail[0].1.contains(SEED_MARKER) && tail[0].1.contains("reopened-one"));
+    assert!(!tail[1].1.contains(SEED_MARKER), "{log:?}");
+    within(reopened.shutdown()).await;
+}
+
 // ============================================================================
 // Pure-Rust Fake ACP v1 Stdio Server (`--fake-acp-server`)
 // ============================================================================
@@ -1483,6 +1738,15 @@ async fn handle_agent_request(
                 .get("value")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing value".to_owned()))?;
+            if state
+                .lock()
+                .unwrap()
+                .state_dir
+                .join("reject_config")
+                .exists()
+            {
+                return Err((-32603, "synthetic config rejection".to_owned()));
+            }
             let (model, thought) = {
                 let mut guard = state.lock().unwrap();
                 let sess = guard
@@ -1540,6 +1804,21 @@ async fn handle_prompt(
                 .join("\n")
         })
         .unwrap_or_default();
+    {
+        use std::io::Write;
+        let path = state.lock().unwrap().state_dir.join("prompts.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(
+                file,
+                "{}",
+                json!({ "session": session_id, "text": prompt_text })
+            );
+        }
+    }
 
     let cancel = CancellationToken::new();
     let (cwd, model, thought, resumed, mut mcp) = {

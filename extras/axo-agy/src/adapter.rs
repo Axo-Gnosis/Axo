@@ -1,123 +1,33 @@
-//! [`AgyAdapter`] (implementing [`axo_acp::AcpAdapter`]) and the top-level [`Agy`] host handle.
+//! [`AgyAdapter`]: the [`axo_acp::AcpAdapter`] that launches and talks to `agy acp` for
+//! driver sessions. Account services live on [`crate::Agy`].
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::Path;
+use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
-use axo::exec::host::ExecSpec;
-use axo::{
-    DeliveryMode, DriverInitContext, DriverModel, EnvMap, HostTool, ProcessSupervisor,
-    SessionDriverFactory,
-};
+use axo::{DeliveryMode, DriverInitContext, DriverModel};
 use axo_acp::adapter::{default_parse_prompt_usage, default_unwrap_tool_call};
 use axo_acp::{
-    AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AgentVersionInfo,
-    BuiltinToolPolicy, HookBridge, ParsedToolCall, ParsedUsage,
+    AcpAdapter, AcpLaunchSpec, AcpMcpEndpoint, AgentVersionInfo, BuiltinToolPolicy, HookBridge,
+    ParsedToolCall, ParsedUsage,
 };
-use axo_ai::{AccountUsage, JsonMap, ThinkingLevel};
+use axo_ai::{JsonMap, ThinkingLevel};
 use serde_json::{Value, json};
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
-use crate::binary::{
-    ACP_REGISTRY_URL, BinaryPolicy, BinaryState, ResolvedBinary, ensure_binary, resolve_existing,
-    update_managed,
-};
+use crate::agy::{Agy, DRIVER_ID};
 use crate::bridge::AgyHookBridge;
-use crate::error::Error;
 use crate::plugin;
 use crate::prompt;
-use crate::search::{
-    SearchRequest, SearchResult, SearchTarget, SearchToolOptions, SearchWorker,
-    build_search_tool_with_target,
-};
-use crate::usage;
 
-const DRIVER_ID: &str = "agy";
 const DISPLAY_NAME: &str = "Google Antigravity";
 const GEMINI_CONTEXT_WINDOW: u64 = 1_048_576;
+const LOG_KEEP_COUNT: usize = 10;
 
-/// Configuration for [`Agy`] and [`AgyAdapter`].
-#[derive(Debug, Clone)]
-pub struct AgyOptions {
-    /// Directory owned by `axo-agy` for isolated `gemini/` plugin state and `empty-ws/`.
-    pub data_dir: PathBuf,
-    /// Binary discovery and managed-download policy.
-    pub binary: BinaryPolicy,
-    /// Explicit path to `axo-agy-hook`; when `None`, resolved next to the current executable.
-    pub hook_binary: Option<PathBuf>,
-    /// Extra environment variables overlaid onto the host environment for `agy` subprocesses.
-    pub env: EnvMap,
-    /// Policy governing `agy` built-in tools (default: [`BuiltinToolPolicy::BlockAll`]).
-    ///
-    /// In `axo-agy`, [`BuiltinToolPolicy::AllowList`] exposes those built-in tool names on the
-    /// staged `axo` agent profile and permits them in `PreToolUse`; all other variants keep
-    /// built-ins blocked so tool execution goes through `axo`'s MCP server.
-    pub builtin_policy: BuiltinToolPolicy,
-    /// ACP Registry JSON endpoint used when downloading or updating a managed `agy` binary.
-    pub registry_url: String,
-    /// Optional default model id used by [`Agy::search`] and [`Agy::search_tool`] when a
-    /// request omits `model`.
-    pub default_search_model: Option<String>,
-}
-
-impl AgyOptions {
-    /// Builds default options rooted at `data_dir`, using [`BinaryPolicy::Auto`] under
-    /// `<data_dir>/bin` and [`BuiltinToolPolicy::BlockAll`].
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        let data_dir = data_dir.into();
-        let managed_dir = data_dir.join("bin");
-        Self {
-            data_dir,
-            binary: BinaryPolicy::Auto { managed_dir },
-            hook_binary: None,
-            env: EnvMap::new(),
-            builtin_policy: BuiltinToolPolicy::BlockAll,
-            registry_url: ACP_REGISTRY_URL.to_owned(),
-            default_search_model: None,
-        }
-    }
-}
-
-/// [`axo_acp::AcpAdapter`] for Google Antigravity (`agy acp`).
-pub struct AgyAdapter {
-    opts: AgyOptions,
-    supervisor: Arc<ProcessSupervisor>,
-    cached_plan: Arc<Mutex<Option<String>>>,
-}
-
-impl AgyAdapter {
-    /// Creates a standalone [`AgyAdapter`].
-    pub fn new(supervisor: Arc<ProcessSupervisor>, opts: AgyOptions) -> Self {
-        Self {
-            opts,
-            supervisor,
-            cached_plan: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub(crate) fn with_shared_plan(
-        supervisor: Arc<ProcessSupervisor>,
-        opts: AgyOptions,
-        cached_plan: Arc<Mutex<Option<String>>>,
-    ) -> Self {
-        Self {
-            opts,
-            supervisor,
-            cached_plan,
-        }
-    }
-
-    /// Last observed Antigravity subscription tier name from `_meta.antigravity.tier.name`.
-    pub fn cached_plan(&self) -> Option<String> {
-        read_cached_plan(&self.cached_plan)
-    }
-
-    fn effective_env(&self) -> EnvMap {
-        merge_host_env(&self.opts.env)
-    }
+/// Protocol adapter for `agy acp`; reads options and binary from the [`Agy`] it serves.
+pub(crate) struct AgyAdapter {
+    pub(crate) agy: Agy,
 }
 
 pub(crate) fn agy_acp_args(gemini_dir: &Path, agent: &str) -> Vec<OsString> {
@@ -133,18 +43,6 @@ pub(crate) fn agy_acp_args(gemini_dir: &Path, agent: &str) -> Vec<OsString> {
     ]
 }
 
-fn require_binary(policy: &BinaryPolicy) -> Result<ResolvedBinary, Error> {
-    resolve_existing(policy).ok_or_else(|| {
-        Error::BinaryNotFound(
-            "no `agy` binary found; install `agy` on PATH or call Agy::ensure_binary".into(),
-        )
-    })
-}
-
-fn read_cached_plan(slot: &Mutex<Option<String>>) -> Option<String> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
 #[async_trait]
 impl AcpAdapter for AgyAdapter {
     fn id(&self) -> &str {
@@ -156,38 +54,43 @@ impl AcpAdapter for AgyAdapter {
     }
 
     fn builtin_policy(&self) -> BuiltinToolPolicy {
-        self.opts.builtin_policy.clone()
+        self.agy.inner().opts.builtin_policy.clone()
     }
 
     fn models(&self) -> Vec<DriverModel> {
         builtin_models()
     }
 
-    async fn usage(&self) -> Result<Option<AccountUsage>, axo::Error> {
-        let Some(resolved) = resolve_existing(&self.opts.binary) else {
-            return Ok(None);
-        };
-        let env = self.effective_env();
-        let plan = self.cached_plan();
-        usage::fetch_usage(
-            &resolved.path,
-            &self.supervisor,
-            &env,
-            plan,
-            CancellationToken::new(),
-        )
-        .await
-        .map_err(Into::into)
+    async fn discard_session(&self, external_session_id: &str) -> Result<(), axo::Error> {
+        Ok(plugin::cleanup_conversation(&self.agy.inner().gemini_dir, external_session_id).await?)
     }
 
     async fn start_hook_bridge(
         &self,
         _cx: &DriverInitContext,
     ) -> Result<Option<Arc<dyn HookBridge>>, axo::Error> {
-        let bridge =
-            AgyHookBridge::start(self.mcp_server_name().to_owned(), &self.opts.builtin_policy)
-                .await?;
+        let bridge = AgyHookBridge::start(
+            self.mcp_server_name().to_owned(),
+            &self.agy.inner().opts.builtin_policy,
+        )
+        .await?;
         Ok(Some(Arc::new(bridge)))
+    }
+
+    fn deliver_tool_images_via_prompt(&self) -> bool {
+        true
+    }
+
+    fn mcp_inline_text_limit(&self) -> Option<usize> {
+        Some(8 * 1024)
+    }
+
+    fn turn_usage_is_cumulative(&self) -> bool {
+        true
+    }
+
+    fn supports_compaction(&self) -> bool {
+        true
     }
 
     async fn prepare_launch(
@@ -196,23 +99,23 @@ impl AcpAdapter for AgyAdapter {
         _mcp: &AcpMcpEndpoint,
         hook_env: &BTreeMap<String, String>,
     ) -> Result<AcpLaunchSpec, axo::Error> {
-        let resolved = require_binary(&self.opts.binary)?;
+        let opts = &self.agy.inner().opts;
+        let resolved = self.agy.binary().await?;
         let staged = plugin::stage(
-            &self.opts.data_dir,
-            self.opts.hook_binary.as_deref(),
-            &self.opts.builtin_policy,
+            &opts.data_dir,
+            opts.hook_binary.as_deref(),
+            &opts.builtin_policy,
         )?;
+        plugin::prune_logs(&staged.gemini_dir, LOG_KEEP_COUNT);
 
         let mut env = BTreeMap::new();
-        for (key, value) in &self.opts.env {
+        for (key, value) in &opts.env {
             if let (Some(k), Some(v)) = (key.to_str(), value.to_str()) {
                 env.insert(k.to_owned(), v.to_owned());
             }
         }
-        // Inject hook bridge coordinates ONLY on the child process.
-        for (key, value) in hook_env {
-            env.insert(key.clone(), value.clone());
-        }
+        // Hook bridge coordinates go to the child process only.
+        env.extend(hook_env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
         Ok(AcpLaunchSpec {
             program: resolved.path,
@@ -242,6 +145,10 @@ impl AcpAdapter for AgyAdapter {
         build_session_meta(cx, agent_info, self.mcp_server_name())
     }
 
+    fn seeds_context_in_session_meta(&self) -> bool {
+        true
+    }
+
     fn unwrap_tool_call(&self, title: &str, raw_input: Option<&Value>) -> Option<ParsedToolCall> {
         unwrap_agy_tool_call(self.mcp_server_name(), title, raw_input)
     }
@@ -260,6 +167,8 @@ impl AcpAdapter for AgyAdapter {
             .filter(|name| !name.is_empty())
         {
             *self
+                .agy
+                .inner()
                 .cached_plan
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(plan.to_owned());
@@ -267,222 +176,8 @@ impl AcpAdapter for AgyAdapter {
     }
 }
 
-/// Top-level host handle bundling the `agy` driver factory, binary management, login,
-/// quota usage, and warm web-search worker/tool.
-#[derive(Clone)]
-pub struct Agy {
-    inner: Arc<AgyInner>,
-}
-
-struct AgyInner {
-    opts: AgyOptions,
-    supervisor: Arc<ProcessSupervisor>,
-    http: reqwest::Client,
-    gemini_dir: PathBuf,
-    empty_ws: PathBuf,
-    cached_plan: Arc<Mutex<Option<String>>>,
-    search_worker: Mutex<Option<(PathBuf, Arc<SearchWorker>)>>,
-}
-
-impl Agy {
-    /// Creates an [`Agy`] handle and stages the base isolated `gemini/` and `empty-ws/`
-    /// directories under `opts.data_dir`.
-    pub fn new(
-        supervisor: Arc<ProcessSupervisor>,
-        http: reqwest::Client,
-        opts: AgyOptions,
-    ) -> Result<Self, Error> {
-        let base = plugin::stage_base(&opts.data_dir, &opts.builtin_policy)?;
-        Ok(Self {
-            inner: Arc::new(AgyInner {
-                opts,
-                supervisor,
-                http,
-                gemini_dir: base.gemini_dir,
-                empty_ws: base.empty_ws,
-                cached_plan: Arc::new(Mutex::new(None)),
-                search_worker: Mutex::new(None),
-            }),
-        })
-    }
-
-    /// Returns a [`SessionDriverFactory`] ready to register on [`axo::AxoBuilder::driver`].
-    pub fn driver_factory(&self) -> Arc<dyn SessionDriverFactory> {
-        let adapter = AgyAdapter::with_shared_plan(
-            Arc::clone(&self.inner.supervisor),
-            self.inner.opts.clone(),
-            Arc::clone(&self.inner.cached_plan),
-        );
-        Arc::new(AcpDriverFactory::new(Arc::new(adapter)))
-    }
-
-    /// Resolves an already-installed `agy` binary without touching the network.
-    pub fn binary_status(&self) -> Option<ResolvedBinary> {
-        resolve_existing(&self.inner.opts.binary)
-    }
-
-    /// Ensures an `agy` binary is available per [`AgyOptions::binary`], downloading a verified
-    /// managed build from the ACP Registry when permitted.
-    pub async fn ensure_binary(
-        &self,
-        progress: Option<&watch::Sender<BinaryState>>,
-    ) -> Result<ResolvedBinary, Error> {
-        ensure_binary(
-            &self.inner.opts.binary,
-            &self.inner.http,
-            &self.inner.opts.registry_url,
-            progress,
-        )
-        .await
-    }
-
-    /// Installs or updates the managed `agy` binary when using `BinaryPolicy::Auto` or
-    /// `BinaryPolicy::Managed`.
-    pub async fn update_managed(
-        &self,
-        progress: Option<&watch::Sender<BinaryState>>,
-    ) -> Result<ResolvedBinary, Error> {
-        let managed_dir = match &self.inner.opts.binary {
-            BinaryPolicy::Auto { managed_dir } | BinaryPolicy::Managed(managed_dir) => managed_dir,
-            BinaryPolicy::System(path) => {
-                return Err(Error::CommandFailed(format!(
-                    "cannot update managed binary under BinaryPolicy::System({})",
-                    path.display()
-                )));
-            }
-        };
-        update_managed(
-            managed_dir,
-            &self.inner.http,
-            &self.inner.opts.registry_url,
-            progress,
-        )
-        .await
-    }
-
-    /// Runs `agy acp --login` under the host's [`ProcessSupervisor`].
-    pub async fn login(&self) -> Result<(), Error> {
-        let resolved = self.require_binary()?;
-        let spec = ExecSpec {
-            program: resolved.path,
-            args: vec![OsString::from("acp"), OsString::from("--login")],
-            cwd: self.inner.empty_ws.clone(),
-            env: self.effective_env(),
-            sandbox: None,
-        };
-        let output = self
-            .inner
-            .supervisor
-            .output(spec, None)
-            .await
-            .map_err(|err| Error::CommandFailed(format!("agy acp --login failed: {err}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let detail = if stderr.is_empty() {
-                String::from_utf8_lossy(&output.stdout).trim().to_owned()
-            } else {
-                stderr
-            };
-            return Err(Error::CommandFailed(if detail.is_empty() {
-                format!("agy acp --login exited with {}", output.status)
-            } else {
-                format!("agy acp --login exited with {}: {detail}", output.status)
-            }));
-        }
-        Ok(())
-    }
-
-    /// Queries account quota usage via `agy usage --json` under [`ProcessSupervisor`].
-    pub async fn usage(&self, cancel: CancellationToken) -> Result<Option<AccountUsage>, Error> {
-        let resolved = self.require_binary()?;
-        let plan = read_cached_plan(&self.inner.cached_plan);
-        usage::fetch_usage(
-            &resolved.path,
-            &self.inner.supervisor,
-            &self.effective_env(),
-            plan,
-            cancel,
-        )
-        .await
-    }
-
-    /// Runs a web search via the warm `agy acp --agent axo-search` worker.
-    pub async fn search(
-        &self,
-        mut req: SearchRequest,
-        cancel: CancellationToken,
-    ) -> Result<SearchResult, Error> {
-        if req.model.is_none() {
-            req.model = self.inner.opts.default_search_model.clone();
-        }
-        let (worker, replaced) = self.get_or_create_search_worker()?;
-        if let Some(old) = replaced {
-            old.shutdown().await;
-        }
-        worker.search(req, cancel).await
-    }
-
-    /// Builds an [`axo::HostTool`] backed by this handle's warm search worker.
-    /// Always routes through [`Agy::search`] so binary updates and shutdowns stay coherent.
-    pub fn search_tool(&self, mut opts: SearchToolOptions) -> HostTool {
-        if opts.model.is_none() {
-            opts.model = self.inner.opts.default_search_model.clone();
-        }
-        build_search_tool_with_target(SearchTarget::Agy(self.clone()), opts)
-    }
-
-    /// Gracefully stops the warm `axo-search` subprocess, if running.
-    pub async fn shutdown(&self) {
-        let worker = self
-            .inner
-            .search_worker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .map(|(_, worker)| worker);
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
-    }
-
-    fn require_binary(&self) -> Result<ResolvedBinary, Error> {
-        require_binary(&self.inner.opts.binary)
-    }
-
-    fn effective_env(&self) -> EnvMap {
-        merge_host_env(&self.inner.opts.env)
-    }
-
-    fn get_or_create_search_worker(
-        &self,
-    ) -> Result<(Arc<SearchWorker>, Option<Arc<SearchWorker>>), Error> {
-        let resolved = self.require_binary()?;
-        let mut slot = self
-            .inner
-            .search_worker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some((path, worker)) = slot.as_ref()
-            && *path == resolved.path
-        {
-            return Ok((Arc::clone(worker), None));
-        }
-        let fresh = SearchWorker::new(
-            resolved.path.clone(),
-            self.inner.gemini_dir.clone(),
-            self.inner.empty_ws.clone(),
-            Arc::clone(&self.inner.supervisor),
-            self.effective_env(),
-        );
-        let replaced = slot
-            .replace((resolved.path, Arc::clone(&fresh)))
-            .map(|(_, old)| old);
-        Ok((fresh, replaced))
-    }
-}
-
 /// Built-in offline `agy` model catalog matching observed `agy models`.
-pub fn builtin_models() -> Vec<DriverModel> {
+fn builtin_models() -> Vec<DriverModel> {
     let gemini_standard_thinking = vec![
         ThinkingLevel::Off,
         ThinkingLevel::Low,
@@ -574,7 +269,13 @@ fn build_session_meta(
     let opts = prompt::guidance_options();
     let guidance = cx.guidance(opts);
     let tools = cx.tool_catalog_for(DeliveryMode::Push);
-    let append = prompt::render_append(&guidance, &tools, mcp_server_name);
+    let mut append = prompt::render_append(&guidance, &tools, mcp_server_name);
+    if let Some(compacted) = cx.compacted_context() {
+        if !append.trim().is_empty() {
+            append.push_str("\n\n");
+        }
+        append.push_str(&compacted);
+    }
     if append.trim().is_empty() {
         return None;
     }
@@ -704,10 +405,127 @@ pub(crate) fn parse_json_object(raw: Option<&Value>) -> Option<JsonMap> {
     }
 }
 
-fn merge_host_env(overrides: &EnvMap) -> EnvMap {
-    let mut env: EnvMap = std::env::vars_os().collect();
-    for (k, v) in overrides {
-        env.insert(k.clone(), v.clone());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axo_ai::Usage;
+
+    #[test]
+    fn unwrap_agy_tool_call_handles_envelopes_and_titles() {
+        // Object Arguments; server name normalized to ours.
+        assert_eq!(
+            unwrap_agy_tool_call(
+                "axo",
+                "call_mcp_tool",
+                Some(&json!({
+                    "ServerName": "AXO",
+                    "ToolName": "read",
+                    "Arguments": { "path": "Cargo.toml" }
+                })),
+            ),
+            Some(ParsedToolCall {
+                server: Some("axo".into()),
+                tool: "read".into(),
+                arguments: json!({"path": "Cargo.toml"}).as_object().unwrap().clone(),
+            })
+        );
+
+        // Stringified JSON Arguments.
+        let unwrapped = unwrap_agy_tool_call(
+            "axo",
+            "call_mcp_tool",
+            Some(&json!({
+                "ServerName": "axo",
+                "ToolName": "edit",
+                "Arguments": "{\"path\":\"a.rs\",\"old\":\"1\",\"new\":\"2\"}"
+            })),
+        )
+        .expect("unwrap call_mcp_tool string args");
+        assert_eq!(unwrapped.tool, "edit");
+        assert_eq!(unwrapped.arguments["path"], "a.rs");
+
+        // A foreign MCP server keeps its own name.
+        let foreign = unwrap_agy_tool_call(
+            "axo",
+            "call_mcp_tool",
+            Some(&json!({ "ServerName": "other", "ToolName": "read", "Arguments": {} })),
+        )
+        .expect("unwrap foreign");
+        assert_eq!(foreign.server.as_deref(), Some("other"));
+
+        // `MCP Tool <name>` title.
+        let titled =
+            unwrap_agy_tool_call("axo", "MCP Tool bash", Some(&json!({"command": "echo hi"})))
+                .expect("unwrap MCP Tool title");
+        assert_eq!(titled.server.as_deref(), Some("axo"));
+        assert_eq!(titled.tool, "bash");
+        assert_eq!(titled.arguments["command"], "echo hi");
+
+        // A non-MCP built-in is not an axo tool call.
+        assert!(
+            unwrap_agy_tool_call("axo", "run_command", Some(&json!({"CommandLine": "ls"})))
+                .is_none()
+        );
     }
-    env
+
+    #[test]
+    fn parse_agy_usage_update_reads_turn_usage() {
+        let usage = parse_agy_usage_update(
+            12_345,
+            1_048_576,
+            Some(&json!({
+                "antigravity": {
+                    "turnUsage": {
+                        "inputTokens": 1000,
+                        "outputTokens": 250,
+                        "cachedReadTokens": 400,
+                        "cachedWriteTokens": 50,
+                        "thoughtTokens": 120,
+                        "totalTokens": 1820
+                    }
+                }
+            })),
+        );
+        assert_eq!(
+            usage,
+            ParsedUsage {
+                used: Some(12_345),
+                window: Some(1_048_576),
+                turn_usage: Some(Usage {
+                    input: 1000,
+                    output: 250,
+                    cache_read: 400,
+                    cache_write: 50,
+                    cache_write_1h: None,
+                    reasoning: Some(120),
+                    total_tokens: 1820,
+                    cost: None,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn session_meta_caches_plan_on_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = axo::ProcessSupervisor::new(axo::Supervision::ProcessGroup);
+        let agy = Agy::new(
+            supervisor,
+            reqwest::Client::new(),
+            crate::AgyOptions::new(dir.path()),
+        )
+        .unwrap();
+        let adapter = AgyAdapter { agy: agy.clone() };
+        assert!(
+            adapter
+                .models()
+                .iter()
+                .any(|m| m.id == "gemini-helium" && m.context_window == Some(1_048_576))
+        );
+        assert!(adapter.models().iter().any(|m| m.id == "claude-opus-5-5"));
+        adapter.on_session_meta(Some(&json!({
+            "antigravity": { "tier": { "name": "Google AI Pro" } }
+        })));
+        assert_eq!(agy.cached_plan().as_deref(), Some("Google AI Pro"));
+    }
 }

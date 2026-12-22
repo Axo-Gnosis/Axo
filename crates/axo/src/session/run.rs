@@ -900,16 +900,8 @@ impl LoopHooks for SessionHooks {
             && child.budget.requests() == child.budget.limit
             && turn.message.tool_calls().next().is_some()
         {
-            let limit = child.budget.limit;
-            let text = if child.output.is_some() {
-                format!(
-                    "Turn budget exhausted: this run used its {limit} turns. Tool calls other than yield are no longer executed. Call yield now with your best final result."
-                )
-            } else {
-                format!(
-                    "Turn budget exhausted: this run used its {limit} turns. Tool calls are no longer executed. Reply now with your final answer: what you completed, what remains, and what your parent needs to continue."
-                )
-            };
+            let text =
+                crate::jobs::child::turn_budget_wrap_up(child.budget.limit, child.output.is_some());
             messages.push(AgentMessage::Custom(axo_agent::CustomMessage {
                 custom_type: crate::jobs::child::TURN_BUDGET.into(),
                 content: vec![UserBlock::Text { text }],

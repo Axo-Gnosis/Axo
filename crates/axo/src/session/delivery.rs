@@ -541,26 +541,35 @@ impl SessionHooks {
                     continue;
                 }
             };
+            let (choice, skipped) = self.mid_turn_fallback_choice(choice);
             let cause = ChangeCause::Keyword {
                 name,
                 submission_id: id.to_owned(),
             };
-            if let Err(error) = self.select_choice(choice, Some(cause)).await {
+            if (choice.target.is_some() || choice.thinking.is_some() || choice.tier.is_some())
+                && let Err(error) = self.select_choice(choice, Some(cause.clone())).await
+            {
                 warn!(%error, "keyword model could not be applied at delivery");
             }
+            self.announce_kept(cause, skipped);
         }
         Ok(())
     }
 
     /// The model selector of the first matched keyword that names one, resolved like
-    /// `/model`'s; resolution errors return before anything is written.
-    fn keyword_choice(&self, matched: &[Arc<KeywordSpec>]) -> Result<Option<TargetChoice>, Error> {
+    /// `/model`'s; resolution errors return before anything is written. `allow_fallback`
+    /// accepts a model on another backend, which delivery then skips.
+    fn keyword_choice(
+        &self,
+        matched: &[Arc<KeywordSpec>],
+        allow_fallback: bool,
+    ) -> Result<Option<TargetChoice>, Error> {
         let Some((_, selector)) = keyword_model(matched.iter().map(AsRef::as_ref)) else {
             return Ok(None);
         };
         let choice = self.resolve_target(selector)?;
-        if let Some(target) = &choice.target {
-            self.check_model_backend(target)?;
+        if !allow_fallback && let Some(target) = &choice.target {
+            self.check_model_backend(target, choice.thinking)?;
         }
         Ok(Some(choice))
     }
@@ -618,7 +627,7 @@ impl Session {
         }
         // Keywords match and their model resolves before any file work or write.
         let keywords = self.hooks.matched_keywords(&request.input.parts);
-        self.hooks.keyword_choice(&keywords)?;
+        self.hooks.keyword_choice(&keywords, false)?;
         self.hooks.preparing.fetch_add(1, Ordering::AcqRel);
         let preparing = Preparing(self.hooks.clone());
         let (Prepared { parts, saved }, content) =
@@ -882,8 +891,11 @@ impl Session {
             Vec::new()
         };
         // A keyword's model is applied when its message is delivered; resolve it now so a bad
-        // selector fails before anything is written.
-        self.hooks.keyword_choice(&keywords)?;
+        // selector fails before anything is written. Mid-turn steers keep the current model and
+        // emit `SelectionKept` at delivery instead of rejecting cross-backend selectors.
+        let mid_turn_steer =
+            matches!(kind, SubmissionKind::Steer) && self.hooks.activity.borrow().running;
+        self.hooks.keyword_choice(&keywords, mid_turn_steer)?;
         let (Prepared { parts, saved }, content) = self.prepare(input.parts, &keywords).await?;
         let (entry, message) = submission(kind, parts, content, None, provenance, &keywords);
         let id = message.id.clone().expect("submission id");

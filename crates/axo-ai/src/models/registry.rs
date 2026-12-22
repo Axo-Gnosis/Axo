@@ -373,11 +373,18 @@ impl View {
 
     /// Whether a policy layer of this view (the base's, then the scope's) blocks provider `id`.
     fn provider_blocked(base: &State, scope: Option<&Overlay>, id: &str) -> bool {
+        Self::policies(base, scope).any(|policy| policy.filter.blocks_provider(id))
+    }
+
+    /// The policy layers of this view: the base's, then the scope's.
+    fn policies<'a>(
+        base: &'a State,
+        scope: Option<&'a Overlay>,
+    ) -> impl Iterator<Item = &'a Policy> {
         base.overlay
             .policies
             .values()
             .chain(scope.into_iter().flat_map(|scope| scope.policies.values()))
-            .any(|policy| policy.filter.blocks_provider(id))
     }
 
     fn runtime<'a>(
@@ -796,6 +803,27 @@ impl Models {
             published
                 .blocked(provider, id)
                 .map(|blocked| blocked.by.clone())
+        })
+    }
+
+    /// The distinct origins of all policy layers in this view (base and scope) whose rules
+    /// reject `provider/model_id`. Empty when admitted. Works for models outside the registry
+    /// catalog (such as external driver models).
+    pub fn policy_blockers(&self, provider: &str, model_id: &str) -> Vec<String> {
+        self.view.with_registry(|base, scope| {
+            origins(View::policies(base, scope), |filter| {
+                !filter.admits(provider, model_id)
+            })
+        })
+    }
+
+    /// The distinct origins of all policy layers in this view (base and scope) whose rules
+    /// block the entire `provider`. Empty when not blocked.
+    pub fn provider_policy_blockers(&self, provider: &str) -> Vec<String> {
+        self.view.with_registry(|base, scope| {
+            origins(View::policies(base, scope), |filter| {
+                filter.blocks_provider(provider)
+            })
         })
     }
 

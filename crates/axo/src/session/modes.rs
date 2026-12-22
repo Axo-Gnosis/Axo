@@ -9,10 +9,12 @@ use tracing::warn;
 
 use super::delivery::Claim;
 use super::prompt::{ToolInvocationStyle, render_mode_block};
+use super::selection::{RequestedTarget, SelectionSkip};
 use super::{
     ResultResolution, Selection, Session, SessionEvent, SessionHooks, SetupSnapshot, detached,
     journal,
 };
+use crate::config::TargetChoice;
 use crate::context::modes::ModeSpec;
 use crate::error::Error;
 use crate::store::{ChangeCause, Entry, ModeRestore, present};
@@ -30,6 +32,41 @@ struct ModeTarget {
     selection: Selection,
     restore: Option<ModeRestore>,
     asked: (bool, bool),
+    skipped: Vec<SelectionSkip>,
+}
+
+impl ModeTarget {
+    /// The mode runs with `selection` as it is.
+    fn keeping(selection: Selection) -> Self {
+        Self {
+            selection,
+            restore: None,
+            asked: (false, false),
+            skipped: Vec::new(),
+        }
+    }
+}
+
+/// What a mode change does with a selector it cannot fully apply.
+#[derive(Clone)]
+pub(super) enum ModeModel {
+    /// Fail before anything is written.
+    Require,
+    /// Keep the current model and announce what was skipped.
+    Fallback,
+    /// A handoff already chose the model: a selector naming another one is ignored. Leaving
+    /// the mode restores the selection given here, recorded in the source session.
+    HandedOff(Option<ModeRestore>),
+}
+
+/// `selection` as recorded on entering a mode; `None` without a model to return to.
+fn mode_restore(selection: &Selection) -> Option<ModeRestore> {
+    selection.model.as_ref().map(|model| ModeRestore {
+        provider: model.provider().to_owned(),
+        model_id: model.id().to_owned(),
+        thinking_level: selection.thinking,
+        service_tier: selection.tier.unwrap_or_default(),
+    })
 }
 
 impl SessionHooks {
@@ -40,7 +77,7 @@ impl SessionHooks {
         }
     }
 
-    fn catalog_mode(&self, name: &str) -> Option<Arc<ModeSpec>> {
+    pub(super) fn catalog_mode(&self, name: &str) -> Option<Arc<ModeSpec>> {
         self.definitions
             .get()
             .modes
@@ -75,19 +112,16 @@ impl SessionHooks {
         let switched = if crossed {
             let _order = self.selection_order.lock().await;
             let current = self.selection();
-            let base = self.restore_base(origin.restore.filter(|_| left.is_some()), &current);
+            // A restore on another backend cannot be reached by navigating either.
+            let (base, _) = self.restore_base(origin.restore.filter(|_| left.is_some()), &current);
             let ModeTarget {
                 selection, restore, ..
             } = self
-                .mode_target(target.as_deref(), &base)
+                .mode_target(target.as_deref(), &base, &ModeModel::Require)
                 .unwrap_or_else(|error| {
                     // The leaf is already written; navigation must not fail half-moved.
                     warn!(%error, "mode model unavailable after navigation");
-                    ModeTarget {
-                        selection: base,
-                        restore: None,
-                        asked: (false, false),
-                    }
+                    ModeTarget::keeping(base)
                 });
             self.select(|setup| setup.selection = selection.clone());
             Some((selection, restore))
@@ -122,9 +156,24 @@ impl SessionHooks {
         &self,
         spec: Option<Arc<ModeSpec>>,
         cause: Option<ChangeCause>,
+        model: ModeModel,
     ) -> Result<(), Error> {
         let _order = self.selection_order.lock().await;
-        self.select_mode_locked(spec, cause, None).await
+        self.select_mode_locked(spec, cause, None, model)
+            .await
+            .map(drop)
+    }
+
+    /// The selection to restore when this session's mode `name` ends after a handoff: the
+    /// one recorded on entering its current mode, else the live one when the handoff is what
+    /// enters `name`.
+    pub(super) fn handoff_restore(&self, name: &str) -> Option<ModeRestore> {
+        let view = self.journal.view();
+        let restore = view.projection.mode_restore.clone();
+        if restore.is_some() || view.projection.mode.as_deref() == Some(name) {
+            return restore;
+        }
+        mode_restore(&self.selection())
     }
 
     async fn leave_mode(
@@ -141,24 +190,27 @@ impl SessionHooks {
                 "yield is unavailable: its mode is no longer active".into(),
             ));
         }
-        self.select_mode_locked(None, cause, None)
+        self.select_mode_locked(None, cause, None, ModeModel::Require)
             .await
+            .map(drop)
             .map_err(|error| ToolError(error.to_string()))
     }
 
     // Caller holds selection_order through the journal write and the selection. `result` is
-    // the accepted value recorded on the `mode_change`.
+    // the accepted value recorded on the `mode_change`. Returns the restore of the left mode
+    // that another backend kept from applying.
     async fn select_mode_locked(
         &self,
         spec: Option<Arc<ModeSpec>>,
         cause: Option<ChangeCause>,
         result: Option<Value>,
-    ) -> Result<(), Error> {
+        model: ModeModel,
+    ) -> Result<Option<RequestedTarget>, Error> {
         let name = spec.as_ref().map(|spec| spec.name.clone());
         let (restore, left) = {
             let view = self.journal.view();
             if view.projection.mode == name {
-                return Ok(());
+                return Ok(None);
             }
             (
                 view.projection.mode_restore.clone(),
@@ -166,12 +218,16 @@ impl SessionHooks {
             )
         };
         let current = self.selection();
-        let base = self.restore_base(restore, &current);
+        let (base, restore_skip) = match model {
+            ModeModel::HandedOff(_) => (current.clone(), None),
+            ModeModel::Require | ModeModel::Fallback => self.restore_base(restore, &current),
+        };
         let ModeTarget {
             selection: desired,
             restore,
             asked,
-        } = self.mode_target(spec.as_deref(), &base)?;
+            skipped,
+        } = self.mode_target(spec.as_deref(), &base, &model)?;
         let target = self
             .apply_driver_selection(&current, desired, false, asked.0)
             .await?;
@@ -194,7 +250,16 @@ impl SessionHooks {
             setup.selection = target;
             setup.mode = spec;
         });
-        self.latch_or_publish(changed).await
+        self.latch_or_publish(changed).await?;
+        let restore_skipped = match &restore_skip {
+            Some(SelectionSkip::Model { requested, .. }) => Some(requested.clone()),
+            _ => None,
+        };
+        self.announce_kept(
+            selection_cause,
+            restore_skip.into_iter().chain(skipped).collect(),
+        );
+        Ok(restore_skipped)
     }
 
     /// The reviewed result waiting at `view`'s position: the latest `yield` submitted since
@@ -308,53 +373,95 @@ impl SessionHooks {
 
     /// The selection a mode change starts from: the one recorded on entering the left mode,
     /// else the live one. Restoring the selected model keeps its current copy, which a host
-    /// may have supplied.
-    fn restore_base(&self, restore: Option<ModeRestore>, current: &Selection) -> Selection {
-        restore
-            .and_then(|restore| {
-                let model =
-                    if current.model.as_ref().is_some_and(|m| {
-                        m.provider() == restore.provider && m.id() == restore.model_id
-                    }) {
-                        current.model.clone()?
-                    } else {
-                        let selector = format!("{}/{}", restore.provider, restore.model_id);
-                        let target = self.resolve_target(&selector).ok()?.target?;
-                        if self.check_model_backend(&target).is_err() {
-                            return None;
-                        }
-                        target
-                    };
-                let tier = match &model {
-                    super::driver::ActiveModel::Registry(_) => Some(restore.service_tier),
-                    super::driver::ActiveModel::Driver(_) => None,
+    /// may have supplied. A recorded model this backend cannot switch to is returned as a
+    /// skip; one that no longer resolves is dropped.
+    fn restore_base(
+        &self,
+        restore: Option<ModeRestore>,
+        current: &Selection,
+    ) -> (Selection, Option<SelectionSkip>) {
+        let unchanged = || (current.clone(), None);
+        let Some(restore) = restore else {
+            return unchanged();
+        };
+        let live = current
+            .model
+            .as_ref()
+            .filter(|m| m.provider() == restore.provider && m.id() == restore.model_id);
+        let model = match live {
+            Some(model) => model.clone(),
+            None => {
+                let selector = format!("{}/{}", restore.provider, restore.model_id);
+                let Some(target) = self
+                    .resolve_target(&selector)
+                    .ok()
+                    .and_then(|choice| choice.target)
+                else {
+                    return unchanged();
                 };
-                Some(Selection {
-                    model: Some(model),
-                    thinking: Some(restore.thinking_level),
-                    tier,
-                })
-            })
-            .unwrap_or_else(|| current.clone())
+                if let Some(skip) = self.model_skip(&target, restore.thinking_level) {
+                    return (current.clone(), Some(skip));
+                }
+                target
+            }
+        };
+        let tier = model.as_registry().map(|_| restore.service_tier);
+        let selection = Selection {
+            model: Some(model),
+            // Nothing recorded: the level cannot be unset, so the live one stays.
+            thinking: restore.thinking_level.or(current.thinking),
+            tier,
+        };
+        (selection, None)
     }
 
     /// The model, level and tier `spec` runs with from `base`, plus the selection to restore on
     /// leaving it when they differ, and `(asked_thinking, asked_tier)` from the mode selector.
-    fn mode_target(&self, spec: Option<&ModeSpec>, base: &Selection) -> Result<ModeTarget, Error> {
+    fn mode_target(
+        &self,
+        spec: Option<&ModeSpec>,
+        base: &Selection,
+        model: &ModeModel,
+    ) -> Result<ModeTarget, Error> {
         let choice = spec
             .and_then(|spec| spec.model.as_deref())
-            .map(|selector| self.resolve_target(selector))
-            .transpose()?;
-        let Some(choice) = choice else {
-            return Ok(ModeTarget {
-                selection: base.clone(),
-                restore: None,
-                asked: (false, false),
-            });
+            .map(|selector| self.resolve_target(selector));
+        let choice = match model {
+            ModeModel::HandedOff(_) => choice.and_then(Result::ok).filter(|choice| {
+                choice.target.as_ref().is_none_or(|target| {
+                    base.model
+                        .as_ref()
+                        .is_some_and(|chosen| chosen.same_id(target))
+                })
+            }),
+            ModeModel::Require | ModeModel::Fallback => choice.transpose()?,
+        };
+        let mut target = match choice {
+            Some(choice) => self.mode_choice_target(choice, spec.is_some(), base, model)?,
+            None => ModeTarget::keeping(base.clone()),
+        };
+        if let ModeModel::HandedOff(restore) = model {
+            target.restore.clone_from(restore);
+        }
+        Ok(target)
+    }
+
+    fn mode_choice_target(
+        &self,
+        choice: TargetChoice,
+        entering: bool,
+        base: &Selection,
+        model: &ModeModel,
+    ) -> Result<ModeTarget, Error> {
+        let strict = matches!(model, ModeModel::Require);
+        let (choice, skipped) = if strict {
+            (choice, Vec::new())
+        } else {
+            self.mid_turn_fallback_choice(choice)
         };
         let asked = (choice.thinking.is_some(), choice.tier.is_some());
         if let Some(target) = &choice.target {
-            self.check_model_backend(target)?;
+            self.check_model_backend(target, choice.thinking)?;
         }
         if choice.tier.is_some() && !self.capabilities().can_switch_tier {
             return Err(Error::UnsupportedByBackend {
@@ -371,30 +478,26 @@ impl SessionHooks {
             })
             .or_else(|| base.model.clone())
         else {
+            if !strict {
+                return Ok(ModeTarget {
+                    skipped,
+                    ..ModeTarget::keeping(base.clone())
+                });
+            }
             return Err(Error::UnsupportedByBackend {
                 capability: "set_model".into(),
                 backend: self.backend.label(),
             });
         };
-        let target = self.target_selection(base, model, choice.thinking, choice.tier);
-        let restore = if let Some(base_model) = &base.model {
-            (spec.is_some()
-                && (!base.same_model(&target)
-                    || base.thinking != target.thinking
-                    || base.tier != target.tier))
-                .then(|| ModeRestore {
-                    provider: base_model.provider().to_owned(),
-                    model_id: base_model.id().to_owned(),
-                    thinking_level: base.thinking.unwrap_or_default(),
-                    service_tier: base.tier.unwrap_or_default(),
-                })
-        } else {
-            None
-        };
+        let selection = self.target_selection(base, model, choice.thinking, choice.tier);
+        let changed = !base.same_model(&selection)
+            || base.thinking != selection.thinking
+            || base.tier != selection.tier;
         Ok(ModeTarget {
-            selection: target,
-            restore,
+            restore: (entering && changed).then(|| mode_restore(base)).flatten(),
+            selection,
             asked,
+            skipped,
         })
     }
 
@@ -482,7 +585,7 @@ impl Session {
             })
             .transpose()?;
         let hooks = self.hooks.clone();
-        detached(async move { hooks.select_mode(spec, None).await }).await
+        detached(async move { hooks.select_mode(spec, None, ModeModel::Require).await }).await
     }
 
     /// The selected mode, including a selection waiting for the next request boundary.
@@ -508,7 +611,7 @@ impl Session {
         &self,
         call_id: &str,
         options: AcceptResultOptions,
-    ) -> Result<(), Error> {
+    ) -> Result<ResultAccepted, Error> {
         self.reject_child()?;
         let hooks = self.hooks.clone();
         let call_id = call_id.to_owned();
@@ -516,7 +619,7 @@ impl Session {
             replacement,
             message,
         } = options;
-        let then = detached(async move {
+        let (then, restore_skipped) = detached(async move {
             // Owns the session like a run, so no prompt starts while the mode ends.
             hooks.claim_idle_live()?;
             let _claim = Claim(&hooks);
@@ -536,10 +639,15 @@ impl Session {
             let then = hooks
                 .mode_named(&pending.mode)
                 .and_then(|spec| spec.result.as_ref().and_then(|result| result.then.clone()));
-            hooks
-                .select_mode_locked(None, Some(ChangeCause::Tool { call_id }), Some(accepted))
+            let restore_skipped = hooks
+                .select_mode_locked(
+                    None,
+                    Some(ChangeCause::Tool { call_id }),
+                    Some(accepted),
+                    ModeModel::Require,
+                )
                 .await?;
-            Ok::<_, Error>(then)
+            Ok::<_, Error>((then, restore_skipped))
         })
         .await?;
         let explicit_message = message.is_some();
@@ -553,8 +661,17 @@ impl Session {
         {
             self.follow_up(next).await?;
         }
-        Ok(())
+        Ok(ResultAccepted { restore_skipped })
     }
+}
+
+/// What accepting a mode result left for the host to do.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultAccepted {
+    /// The selection the mode should have restored, when its model is on another backend.
+    /// The session stays on its current model; `Session::handoff` continues on this one.
+    pub restore_skipped: Option<RequestedTarget>,
 }
 
 /// Host review edits. `replacement: None` keeps the model's value; `message: None` falls back
@@ -797,9 +914,13 @@ impl Tool for EnterModeTool {
         let cause = Some(ChangeCause::Tool {
             call_id: cx.call.id.clone(),
         });
-        detached(async move { hooks.select_mode(Some(spec), cause).await })
-            .await
-            .map_err(|error| ToolError(error.to_string()))?;
+        detached(async move {
+            hooks
+                .select_mode(Some(spec), cause, ModeModel::Fallback)
+                .await
+        })
+        .await
+        .map_err(|error| ToolError(error.to_string()))?;
         Ok(ToolOutput {
             content: vec![UserBlock::Text {
                 text: format!(

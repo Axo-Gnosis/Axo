@@ -582,8 +582,6 @@ fn convert_messages(
     compat: &ResolvedCompat,
     folded_system_messages: usize,
 ) -> Vec<Value> {
-    // The calls of the latest assistant message; its results follow it directly.
-    let mut call_names: Vec<(&str, &str)> = Vec::new();
     let instruction_role = if model.reasoning && compat.supports_developer_role {
         "developer"
     } else {
@@ -641,14 +639,6 @@ fn convert_messages(
                 params.push(json!({ "role": "user", "content": content }));
             }
             Message::Assistant(assistant) => {
-                if compat.requires_tool_result_name {
-                    call_names.clear();
-                    call_names.extend(
-                        assistant
-                            .tool_calls()
-                            .map(|call| (call.id.as_str(), call.name.as_str())),
-                    );
-                }
                 let Some(converted) = convert_assistant(model, assistant, compat) else {
                     i += 1;
                     continue;
@@ -680,15 +670,8 @@ fn convert_messages(
                         "content": text,
                         "tool_call_id": result.tool_call_id,
                     });
-                    if compat.requires_tool_result_name {
-                        // Routed results name the inner tool; the wire must name the model's call.
-                        let name = call_names
-                            .iter()
-                            .find(|(id, _)| *id == result.tool_call_id)
-                            .map_or(result.tool_name.as_str(), |(_, name)| name);
-                        if !name.is_empty() {
-                            tool_message["name"] = name.into();
-                        }
+                    if compat.requires_tool_result_name && !result.tool_name.is_empty() {
+                        tool_message["name"] = result.tool_name.clone().into();
                     }
                     params.push(tool_message);
                     if has_images && model.input.contains(&InputKind::Image) {
@@ -1620,7 +1603,7 @@ mod tests {
     use crate::types::ToolResultMessage;
 
     #[test]
-    fn routed_result_uses_the_assistant_call_name() {
+    fn a_required_tool_result_name_is_the_result_tool_name() {
         let model = Model {
             prompt_cache: None,
             tool_changes: None,
@@ -1645,33 +1628,21 @@ mod tests {
             },
         };
         let compat = resolve_compat(&model, &model.base_url);
-        let mut assistant = AssistantMessage::empty(&model);
-        assistant.content.push(AssistantBlock::ToolCall(ToolCall {
-            id: "c1".into(),
-            name: "call".into(),
-            arguments: json!({"tool": "probe", "args": {}})
-                .as_object()
-                .unwrap()
-                .clone(),
-            arguments_error: None,
-            thought_signature: None,
-        }));
-        let result = Message::ToolResult(ToolResultMessage {
-            tool_call_id: "c1".into(),
-            tool_name: "probe".into(),
-            content: vec![UserBlock::Text { text: "ok".into() }],
-            details: None,
-            is_error: false,
-            timestamp: 0,
-            duration_ms: None,
-        });
-        let messages = [Message::Assistant(assistant), result];
-        let converted = convert_messages(&model, &messages, &compat, 0);
-        assert_eq!(converted[0]["tool_calls"][0]["function"]["name"], "call");
-        assert_eq!(converted[1]["tool_call_id"], "c1");
-        assert_eq!(converted[1]["name"], "call");
-
-        let orphaned = convert_messages(&model, &messages[1..], &compat, 0);
-        assert_eq!(orphaned[0]["name"], "probe");
+        let result = |tool_name: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c1".into(),
+                tool_name: tool_name.into(),
+                content: vec![UserBlock::Text { text: "ok".into() }],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+                duration_ms: None,
+            })
+        };
+        let named = convert_messages(&model, &[result("probe")], &compat, 0);
+        assert_eq!(named[0]["tool_call_id"], "c1");
+        assert_eq!(named[0]["name"], "probe");
+        let unnamed = convert_messages(&model, &[result("")], &compat, 0);
+        assert!(unnamed[0].get("name").is_none());
     }
 }

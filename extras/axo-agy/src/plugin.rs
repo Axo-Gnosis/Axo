@@ -3,9 +3,12 @@
 //! Keeps all `axo`-managed `agy` agents, hooks, and empty workspace directories strictly
 //! inside the caller-supplied `data_dir`, never touching `~/.gemini/`.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use axo_acp::BuiltinToolPolicy;
 use serde_json::json;
@@ -46,7 +49,8 @@ pub(crate) struct BaseStage {
 }
 
 /// Stages the isolated `--gemini-dir` layout (`plugin.json`, `agents/axo.md`,
-/// `agents/axo-search.md`, and `empty-ws/`) without staging `axo-agy-hook` or `hooks.json`.
+/// `agents/axo-search.md`, `agents/axo-complete.md`, and `empty-ws/`) without staging
+/// `axo-agy-hook` or `hooks.json`.
 pub(crate) fn stage_base(
     data_dir: &Path,
     builtin_policy: &BuiltinToolPolicy,
@@ -78,6 +82,12 @@ pub(crate) fn stage_base(
     write_if_changed(
         &agents_dir.join("axo-search.md"),
         search_agent_md.as_bytes(),
+    )?;
+
+    let complete_agent_md = render_complete_agent_md();
+    write_if_changed(
+        &agents_dir.join("axo-complete.md"),
+        complete_agent_md.as_bytes(),
     )?;
 
     Ok(BaseStage {
@@ -211,7 +221,7 @@ fn render_hooks_json() -> Result<String, Error> {
     Ok(serde_json::to_string_pretty(&value)? + "\n")
 }
 
-fn resolve_hook_binary(explicit: Option<&Path>) -> Result<PathBuf, Error> {
+pub(crate) fn resolve_hook_binary(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     if let Some(path) = explicit {
         if path.is_file() {
             return Ok(path.to_path_buf());
@@ -332,8 +342,390 @@ fn write_atomic(dest: &Path, content: &[u8], executable: bool) -> Result<(), Err
     Ok(())
 }
 
+fn render_complete_agent_md() -> &'static str {
+    "---\n\
+     name: axo-complete\n\
+     description: axo managed toolless Antigravity completion agent\n\
+     mainAgent: true\n\
+     subagent: false\n\
+     excludeDefaultComponents: true\n\
+     inheritMcp: false\n\
+     tools: []\n\
+     ---\n\
+     Follow the instructions directly and answer without calling any tools.\n"
+}
+
+/// Prunes oldest `cli-*.log` files under `<gemini_dir>/antigravity-cli/log/`, keeping the
+/// newest `keep` files by modification time. Ignores missing directories and I/O errors and
+/// never follows symlinks outside `log/`.
+pub fn prune_logs(gemini_dir: &Path, keep: usize) {
+    let Ok(canonical_root) = fs::canonicalize(gemini_dir) else {
+        return;
+    };
+    let Ok(Some(cli_dir)) = real_subdir(&canonical_root, "antigravity-cli", &canonical_root) else {
+        return;
+    };
+    let Ok(Some(log_dir)) = real_subdir(&cli_dir, "log", &canonical_root) else {
+        return;
+    };
+    let Ok(read_dir) = fs::read_dir(&log_dir) else {
+        return;
+    };
+
+    let mut logs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("cli-") || !name_str.ends_with(".log") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // `symlink_metadata` reports `is_file() == false` for symlinks and directories.
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        logs.push((modified, name_str.to_owned(), path));
+    }
+
+    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in logs.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Deletes stored artifacts for one `agy` conversation strictly inside `gemini_dir`:
+/// - `antigravity-cli/conversations/<id>.pb`, `<id>.pb.*`, `<id>.db`, `<id>.db-*`, `<id>.db.*`
+/// - `antigravity-cli/brain/<id>`
+/// - `antigravity-cli/annotations/<id>` and `<id>.*`
+///
+/// Rejects invalid `conversation_id` segments and refuses to traverse symlinks.
+pub async fn cleanup_conversation(gemini_dir: &Path, conversation_id: &str) -> Result<(), Error> {
+    validate_conversation_id(conversation_id)?;
+    let gemini_dir = gemini_dir.to_path_buf();
+    let conversation_id = conversation_id.to_owned();
+    tokio::task::spawn_blocking(move || cleanup_conversation_sync(&gemini_dir, &conversation_id))
+        .await
+        .map_err(|err| Error::Io(io::Error::other(format!("cleanup task failed: {err}"))))?
+}
+
+fn cleanup_conversation_sync(gemini_dir: &Path, conversation_id: &str) -> Result<(), Error> {
+    let canonical_root = match fs::canonicalize(gemini_dir) {
+        Ok(root) => root,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(cli_dir) = real_subdir(&canonical_root, "antigravity-cli", &canonical_root)? else {
+        return Ok(());
+    };
+
+    if let Some(conv_dir) = real_subdir(&cli_dir, "conversations", &canonical_root)? {
+        let pb_exact = format!("{conversation_id}.pb");
+        let pb_prefix = format!("{conversation_id}.pb.");
+        let db_exact = format!("{conversation_id}.db");
+        let db_dash_prefix = format!("{conversation_id}.db-");
+        let db_dot_prefix = format!("{conversation_id}.db.");
+        remove_matching_files(&conv_dir, |name| {
+            name == pb_exact
+                || name.starts_with(&pb_prefix)
+                || name == db_exact
+                || name.starts_with(&db_dash_prefix)
+                || name.starts_with(&db_dot_prefix)
+        })?;
+    }
+
+    if let Some(brain_dir) = real_subdir(&cli_dir, "brain", &canonical_root)? {
+        let target = brain_dir.join(conversation_id);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(invalid_input(format!(
+                    "refusing to remove symlink {}",
+                    target.display()
+                )));
+            }
+            Ok(meta) if meta.is_dir() => remove_dir_if_exists(&target)?,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    if let Some(ann_dir) = real_subdir(&cli_dir, "annotations", &canonical_root)? {
+        let prefix = format!("{conversation_id}.");
+        for entry in fs::read_dir(&ann_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let is_exact = name_str == conversation_id;
+            let is_ext = name_str.starts_with(&prefix);
+            if !is_exact && !is_ext {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(invalid_input(format!(
+                    "refusing to remove symlink {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() && is_exact {
+                remove_dir_if_exists(&path)?;
+            } else if meta.file_type().is_file() {
+                remove_file_if_exists(&path)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_conversation_id(conversation_id: &str) -> Result<(), Error> {
+    if conversation_id.is_empty()
+        || conversation_id == "."
+        || conversation_id == ".."
+        || conversation_id.contains(['/', '\\', '\0'])
+    {
+        return Err(invalid_input(format!(
+            "invalid conversation id: {conversation_id:?}"
+        )));
+    }
+    let mut components = Path::new(conversation_id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(seg)), None) if seg == OsStr::new(conversation_id) => Ok(()),
+        _ => Err(invalid_input(format!(
+            "invalid conversation id: {conversation_id:?}"
+        ))),
+    }
+}
+
+fn real_subdir(parent: &Path, name: &str, canonical_root: &Path) -> Result<Option<PathBuf>, Error> {
+    let candidate = parent.join(name);
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(invalid_input(format!(
+            "refusing to traverse symlink {}",
+            candidate.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let canonical = fs::canonicalize(&candidate)?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(invalid_input(format!(
+            "path escapes gemini_dir: {}",
+            candidate.display()
+        )));
+    }
+    Ok(Some(canonical))
+}
+
+fn remove_matching_files(dir: &Path, matches: impl Fn(&str) -> bool) -> Result<(), Error> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !matches(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(invalid_input(format!(
+                "refusing to remove symlink {}",
+                path.display()
+            )));
+        }
+        if meta.file_type().is_file() {
+            remove_file_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<(), Error> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn invalid_input(msg: String) -> Error {
+    Error::Io(io::Error::new(ErrorKind::InvalidInput, msg))
+}
+
 fn is_plain_yaml_token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stage_base_writes_axo_complete_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = stage_base(dir.path(), &BuiltinToolPolicy::BlockAll).unwrap();
+        let md = fs::read_to_string(base.plugin_dir.join("agents/axo-complete.md")).unwrap();
+        assert!(md.contains("name: axo-complete\n"));
+        assert!(md.contains("description: axo managed toolless Antigravity completion agent\n"));
+        assert!(md.contains("mainAgent: true\n"));
+        assert!(md.contains("subagent: false\n"));
+        assert!(md.contains("excludeDefaultComponents: true\n"));
+        assert!(md.contains("inheritMcp: false\n"));
+        assert!(md.contains("tools: []\n"));
+    }
+
+    #[test]
+    fn prune_logs_keeps_newest_and_ignores_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let gemini_dir = dir.path().join("gemini");
+        let log_dir = gemini_dir.join("antigravity-cli/log");
+        fs::create_dir_all(&log_dir).unwrap();
+
+        let outside_log = outside.path().join("cli-outside.log");
+        fs::write(&outside_log, "keep me").unwrap();
+
+        let now = SystemTime::now();
+        for i in 0..4 {
+            let p = log_dir.join(format!("cli-{i}.log"));
+            fs::write(&p, format!("log {i}")).unwrap();
+            let ts = now - Duration::from_secs((10 - i) * 60);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        }
+        let non_matching = log_dir.join("other.log");
+        fs::write(&non_matching, "keep").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = log_dir.join("cli-link.log");
+            std::os::unix::fs::symlink(&outside_log, &link).unwrap();
+        }
+
+        // Missing dir is ignored.
+        prune_logs(&dir.path().join("does-not-exist"), 1);
+
+        prune_logs(&gemini_dir, 2);
+
+        assert!(!log_dir.join("cli-0.log").exists());
+        assert!(!log_dir.join("cli-1.log").exists());
+        assert!(log_dir.join("cli-2.log").exists());
+        assert!(log_dir.join("cli-3.log").exists());
+        assert!(non_matching.exists());
+        assert!(outside_log.exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(log_dir.join("cli-link.log")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cleanup_conversation_rejects_traversal_and_cleans_only_target() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let outside = tempfile::tempdir().unwrap();
+        let gemini_dir = dir.path().join("gemini");
+        let cli_dir = gemini_dir.join("antigravity-cli");
+        let conv_dir = cli_dir.join("conversations");
+        let brain_dir = cli_dir.join("brain");
+        let ann_dir = cli_dir.join("annotations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&brain_dir).unwrap();
+        fs::create_dir_all(&ann_dir).unwrap();
+
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
+            let err = cleanup_conversation(&gemini_dir, bad)
+                .await
+                .expect_err(&format!("expected rejection for {bad:?}"));
+            assert!(
+                err.to_string().contains("invalid conversation id"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        // Target artifacts
+        fs::write(conv_dir.join("abc.pb"), "pb").unwrap();
+        fs::write(conv_dir.join("abc.pb.tmp"), "tmp").unwrap();
+        fs::write(conv_dir.join("abc.db"), "db").unwrap();
+        fs::write(conv_dir.join("abc.db-wal"), "wal").unwrap();
+        fs::write(conv_dir.join("abc.db-shm"), "shm").unwrap();
+        fs::create_dir_all(brain_dir.join("abc/sub")).unwrap();
+        fs::write(brain_dir.join("abc/sub/file.txt"), "note").unwrap();
+        fs::write(ann_dir.join("abc"), "ann").unwrap();
+        fs::write(ann_dir.join("abc.pbtxt"), "ann2").unwrap();
+
+        // Similar prefix sibling artifacts that must survive
+        fs::write(conv_dir.join("abc2.pb"), "keep").unwrap();
+        fs::write(conv_dir.join("abc2.db"), "keep").unwrap();
+        fs::create_dir_all(brain_dir.join("abc2")).unwrap();
+        fs::write(ann_dir.join("abc2.pbtxt"), "keep").unwrap();
+
+        // Symlink target must be rejected rather than traversed
+        #[cfg(unix)]
+        {
+            let outside_dir = outside.path().join("victim");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("keep.txt"), "safe").unwrap();
+            std::os::unix::fs::symlink(&outside_dir, brain_dir.join("sym")).unwrap();
+
+            cleanup_conversation(&gemini_dir, "sym")
+                .await
+                .expect_err("symlink brain target must be rejected");
+            assert!(outside_dir.join("keep.txt").exists());
+        }
+
+        cleanup_conversation(&gemini_dir, "abc").await.unwrap();
+
+        assert!(!conv_dir.join("abc.pb").exists());
+        assert!(!conv_dir.join("abc.pb.tmp").exists());
+        assert!(!conv_dir.join("abc.db").exists());
+        assert!(!conv_dir.join("abc.db-wal").exists());
+        assert!(!conv_dir.join("abc.db-shm").exists());
+        assert!(!brain_dir.join("abc").exists());
+        assert!(!ann_dir.join("abc").exists());
+        assert!(!ann_dir.join("abc.pbtxt").exists());
+
+        assert!(conv_dir.join("abc2.pb").exists());
+        assert!(conv_dir.join("abc2.db").exists());
+        assert!(brain_dir.join("abc2").exists());
+        assert!(ann_dir.join("abc2.pbtxt").exists());
+    }
 }

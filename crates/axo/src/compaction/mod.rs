@@ -8,10 +8,10 @@ use std::path::Path;
 use axo_agent::AgentMessage;
 use axo_ai::estimate::estimate_blocks_tokens;
 use axo_ai::transcript::replay_system_message;
-use axo_ai::{Message, Model, StopReason};
+use axo_ai::{Message, Model, StopReason, SystemMessage, Usage};
 
 use crate::session::{MODE_NOTICE, TOOL_CATALOG};
-use crate::store::{Entry, EntryId, Projection, SeqEntry};
+use crate::store::{CompactionReason, Entry, EntryBase, EntryId, Projection, SeqEntry};
 use crate::tools::{FileAccess, message_file_records};
 use crate::{CompactionSettings, Error};
 
@@ -64,10 +64,18 @@ impl Limits {
     }
 
     pub(crate) fn resolve(model: &Model, settings: &CompactionSettings) -> Result<Self, Error> {
+        Self::resolve_for_window(model.context_window, model.max_tokens, settings)
+    }
+
+    pub(crate) fn resolve_for_window(
+        context_window: u64,
+        max_tokens: u64,
+        settings: &CompactionSettings,
+    ) -> Result<Self, Error> {
         let window = settings
             .max_context
-            .map_or(model.context_window, |cap| cap.min(model.context_window));
-        let reply = model.max_tokens.min(32768);
+            .map_or(context_window, |cap| cap.min(context_window));
+        let reply = max_tokens.min(32768);
         if window == 0 || reply == 0 {
             return Err(Error::Compaction(
                 "Context window, output limit and context cap must be positive".into(),
@@ -373,12 +381,57 @@ pub(crate) struct PreparedCompaction {
     pub tokens_before: u64,
 }
 
+impl PreparedCompaction {
+    /// The checkpoint entry holding `text` as its summary. `session` is the file that keeps
+    /// the full history.
+    pub(crate) fn into_entry(self, session: &Path, checkpoint: Checkpoint) -> Entry {
+        Entry::Compaction {
+            base: checkpoint.base,
+            summary: history_summary(&checkpoint.text, session, &self.files),
+            first_kept_entry_id: self.first_kept_entry_id,
+            preserved_user_ids: self.preserved_user_ids,
+            tokens_before: self.tokens_before,
+            details: Some(self.files.details()),
+            usage: checkpoint.usage,
+            from_hook: None,
+            reason: Some(checkpoint.reason),
+            focus: checkpoint.focus,
+            system_message: checkpoint.system,
+        }
+    }
+}
+
+/// What a [`PreparedCompaction`] still needs to become an entry.
+pub(crate) struct Checkpoint {
+    pub base: EntryBase,
+    pub text: String,
+    pub usage: Option<Usage>,
+    pub reason: CompactionReason,
+    pub focus: Option<String>,
+    pub system: Option<SystemMessage>,
+}
+
+/// Prepares a checkpoint that replaces some history, or fails with nothing to compact.
 pub(crate) fn prepare_compaction(
     projection: &Projection,
     entries: &[SeqEntry],
     limits: &Limits,
     checkpoint_id: EntryId,
 ) -> Result<PreparedCompaction, Error> {
+    plan_compaction(projection, entries, limits, checkpoint_id)
+        .filter(|prepared| !prepared.summary.is_empty())
+        .ok_or_else(|| Error::Compaction("Nothing to compact".into()))
+}
+
+/// Splits the context into what a checkpoint summarizes and the recent tail it keeps. The
+/// summary input is empty when everything fits in the tail; `None` without a message to
+/// cut at.
+pub(crate) fn plan_compaction(
+    projection: &Projection,
+    entries: &[SeqEntry],
+    limits: &Limits,
+    checkpoint_id: EntryId,
+) -> Option<PreparedCompaction> {
     let sources = &projection.sources;
     let messages = |at: usize| &projection.messages[sources[at].messages.clone()];
     let entry = |at: usize| &*entries[sources[at].entry_index].entry;
@@ -405,9 +458,7 @@ pub(crate) fn prepare_compaction(
                 && messages(at).iter().any(cut_point)
         })
         .collect();
-    let Some(&first) = cuts.first() else {
-        return Err(Error::Compaction("Nothing to compact".into()));
-    };
+    let &first = cuts.first()?;
     let scale = TokenScale::of(projection);
     let mut cut = first;
     let mut accumulated = 0u64;
@@ -474,9 +525,6 @@ pub(crate) fn prepare_compaction(
     };
     let history = collect(start..history_end);
     let turn_prefix = turn.map_or_else(Vec::new, |at| collect(at..cut));
-    if history.is_empty() && turn_prefix.is_empty() {
-        return Err(Error::Compaction("Nothing to compact".into()));
-    }
     let mut remaining = limits.keep_recent.saturating_sub(
         (cut..sources.len())
             .flat_map(&messages)
@@ -525,7 +573,7 @@ pub(crate) fn prepare_compaction(
         .get(cut)
         .and_then(|_| entry(cut).id())
         .map_or(checkpoint_id, |id| EntryId(id.to_owned()));
-    Ok(PreparedCompaction {
+    Some(PreparedCompaction {
         summary: summary::SummaryInput {
             history,
             live_prefix,

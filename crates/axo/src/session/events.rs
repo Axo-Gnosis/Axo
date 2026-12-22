@@ -10,12 +10,13 @@ use tokio::sync::broadcast;
 
 use super::delivery::queued_inputs;
 use super::driver::{SessionBackend, SessionCapabilities};
+use super::selection::SelectionSkip;
 use super::side::{LiveSide, SideUpdate};
 use super::{
     Activity, MaintenanceKind, PendingResult, QueuedInput, Session, SetupSnapshot, entries_usage,
 };
 use crate::jobs::JobInfo;
-use crate::store::SeqEntry;
+use crate::store::{ChangeCause, SeqEntry};
 use crate::tools::AskBlock;
 
 // Boxing `Agent` would not save anything: the broadcast clones the value per receiver.
@@ -100,6 +101,12 @@ pub enum SessionEvent {
         id: String,
         update: SideUpdate,
     },
+    /// A mode or keyword change kept the current model, or part of its setup, instead of
+    /// applying what `skipped` lists.
+    SelectionKept {
+        cause: ChangeCause,
+        skipped: Vec<SelectionSkip>,
+    },
 }
 
 /// The `type` tag of a [`SessionEvent`], used to select which events to receive.
@@ -128,6 +135,7 @@ pub enum SessionEventKind {
     TreeUsage,
     TreeFilesChanged,
     Side,
+    SelectionKept,
 }
 
 #[expose]
@@ -156,6 +164,7 @@ impl SessionEvent {
             Self::TreeUsage { .. } => SessionEventKind::TreeUsage,
             Self::TreeFilesChanged { .. } => SessionEventKind::TreeFilesChanged,
             Self::Side { .. } => SessionEventKind::Side,
+            Self::SelectionKept { .. } => SessionEventKind::SelectionKept,
         }
     }
 }

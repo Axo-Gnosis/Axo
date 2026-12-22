@@ -228,7 +228,7 @@ impl SessionHooks {
         };
         drop(stream);
         if let Err(error) = self
-            .save_usage("cache_warm", &sent.model, message.usage, None)
+            .save_usage("cache_warm", &(&sent.model).into(), message.usage, None)
             .await
         {
             warn!(%error, "could not record cache warm usage");

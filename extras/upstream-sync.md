@@ -95,7 +95,7 @@ Drives Google Antigravity (`agy acp`) over ACP + HTTP MCP + isolated `agy` plugi
 
 **Wire & CLI values**
 
-- Launch command: `agy acp --stdio --disable-telemetry --include-default-customizations=false --gemini-dir <abs-dir> --agent <axo|axo-search>` (minimum supported version `MIN_AGY_VERSION = "1.5.29"`).
+- Launch command: `agy acp --stdio --disable-telemetry --include-default-customizations=false --gemini-dir <abs-dir> --agent <axo|axo-search|axo-complete>` (minimum supported version `MIN_AGY_VERSION = "1.5.29"`, checked for `PATH` binaries against `agy --version`, which prints the bare version, e.g. `1.6.1`).
 - Isolation: `<data_dir>/gemini/config/plugins/axo-bridge/` holds `plugin.json`, `agents/axo.md` (`excludeDefaultComponents: true`, `inheritMcp: true`, `tools: []`), `agents/axo-search.md` (`excludeDefaultComponents: true`, `inheritMcp: false`, `tools: [search_web]`), `hooks.json` (`PreToolUse` with `matcher: "*"`, `PreInvocation`, `Stop`, each `timeout: 3`), and a regular-file copy (not symlink) of `axo-agy-hook`. ACP `session/new.cwd` points to `<data_dir>/empty-ws/` so repo `.agents/hooks.json` never runs inside `agy`.
 - ACP `_meta.antigravity` extensions:
   - `session/new` / `session/resume`: `_meta.antigravity.systemPrompt.append` delivers `axo`'s guidance and `call_mcp_tool` catalog.

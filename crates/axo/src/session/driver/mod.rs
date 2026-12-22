@@ -325,6 +325,17 @@ impl RunCancel {
     }
 }
 
+/// Request handed to [`SessionDriverFactory::complete`] for standalone one-shot driver turns
+/// (cross-backend side requests, summaries, handoffs). It carries no output cap: a side
+/// request's `max_tokens` does not apply here.
+#[derive(Debug, Clone)]
+pub struct DriverCompleteRequest {
+    pub system: Option<String>,
+    pub prompt: String,
+    pub model_id: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+}
+
 /// Request handed to [`SessionDriver::side`].
 #[derive(Debug, Clone)]
 pub struct DriverSideRequest {
@@ -340,9 +351,9 @@ pub struct DriverSideRequest {
     pub thinking: Option<ThinkingLevel>,
 }
 
-/// Answer returned by [`SessionDriver::side`].
+/// Answer returned by [`SessionDriver::side`] and [`SessionDriverFactory::complete`].
 #[derive(Debug, Clone, Default)]
-pub struct DriverSideAnswer {
+pub struct DriverAnswer {
     pub text: String,
     pub usage: Usage,
     /// Model id that answered, when reported or different from the session's active driver model.
@@ -471,9 +482,19 @@ pub trait SessionDriver: Send + Sync {
         _request: &DriverSideRequest,
         _on_delta: Arc<dyn Fn(String) + Send + Sync>,
         _cancel: CancellationToken,
-    ) -> Result<DriverSideAnswer, Error> {
+    ) -> Result<DriverAnswer, Error> {
         Err(Error::UnsupportedByBackend {
             capability: "side".into(),
+            backend: "driver".into(),
+        })
+    }
+
+    /// Resets the external driver to a fresh conversation after `Entry::Compaction` is
+    /// committed, seeding it from `DriverInitContext::compacted_context` and cleaning up
+    /// the previous external conversation state.
+    async fn reset_compacted(&self) -> Result<(), Error> {
+        Err(Error::UnsupportedByBackend {
+            capability: "compact".into(),
             backend: "driver".into(),
         })
     }

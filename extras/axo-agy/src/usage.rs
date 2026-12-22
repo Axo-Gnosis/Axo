@@ -1,22 +1,18 @@
 //! Quota usage parsing and fetching via `agy usage --json`.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use axo::exec::host::ExecSpec;
 use axo::{EnvMap, ProcessSupervisor};
 use axo_ai::{AccountUsage, UsageLimit, now_ms};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio_util::sync::CancellationToken;
 
+use crate::command::{self, Capture};
 use crate::error::Error;
 
 const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+const USAGE_ARGS: &[&str] = &["usage", "--json"];
 const FIVE_HOURS_MS: u64 = 5 * 3600 * 1000;
 const WEEKLY_MS: u64 = 7 * 86400 * 1000;
 
@@ -69,7 +65,10 @@ struct UsageBucket {
 ///
 /// Returns `Ok(None)` when `stdout` is empty or `command.data.groups` is missing/empty
 /// (for example when authenticated with a raw Gemini API key where quota pools do not apply).
-pub fn parse_usage_json(stdout: &str, plan: Option<String>) -> Result<Option<AccountUsage>, Error> {
+pub(crate) fn parse_usage_json(
+    stdout: &str,
+    plan: Option<String>,
+) -> Result<Option<AccountUsage>, Error> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -159,94 +158,37 @@ pub fn parse_usage_json(stdout: &str, plan: Option<String>) -> Result<Option<Acc
 /// Runs `<binary> usage --json` under `supervisor` and parses the reported quota buckets.
 ///
 /// Returns `Ok(None)` when `agy` reports API-key / no-quota mode.
-pub async fn fetch_usage(
+pub(crate) async fn fetch_usage(
     binary: &Path,
-    supervisor: &Arc<ProcessSupervisor>,
+    supervisor: &ProcessSupervisor,
     env: &EnvMap,
     plan: Option<String>,
-    cancel: CancellationToken,
 ) -> Result<Option<AccountUsage>, Error> {
-    if cancel.is_cancelled() {
-        return Err(Error::CommandFailed("usage fetch cancelled".into()));
-    }
+    let output = command::run(
+        binary,
+        USAGE_ARGS,
+        supervisor,
+        env,
+        USAGE_TIMEOUT,
+        Capture::All,
+    )
+    .await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let spec = ExecSpec {
-        program: binary.to_path_buf(),
-        args: vec![OsString::from("usage"), OsString::from("--json")],
-        cwd: usage_cwd(),
-        env: env.clone(),
-        sandbox: None,
-    };
-
-    let mut process = supervisor.spawn(spec).await.map_err(Error::CommandFailed)?;
-    let stdout = process.stdout.take();
-    let stderr = process.stderr.take();
-
-    let run = async {
-        let (status, stdout_bytes, stderr_bytes) =
-            tokio::join!(process.wait(), read_capped(stdout), read_capped(stderr));
-        status.map(|status| (status, stdout_bytes, stderr_bytes))
-    };
-
-    let outcome = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::CommandFailed("usage fetch cancelled".into())),
-        res = tokio::time::timeout(USAGE_TIMEOUT, run) => match res {
-            Ok(Ok(output)) => Ok(output),
-            Ok(Err(err)) => Err(Error::Io(err)),
-            Err(_) => Err(Error::CommandFailed(format!(
-                "{} usage --json timed out after {}s",
-                binary.display(),
-                USAGE_TIMEOUT.as_secs()
-            ))),
-        },
-    };
-
-    process.container().kill();
-    process.close().await;
-
-    let (status, stdout_bytes, stderr_bytes) = outcome?;
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
-
-    if !status.success() {
-        if is_no_quota_mode(&stdout) || is_no_quota_mode(&stderr) {
+    if !output.status.success() {
+        if is_no_quota_mode(&stdout) || is_no_quota_mode(&String::from_utf8_lossy(&output.stderr)) {
             return Ok(None);
         }
-        let detail = first_non_empty(&[stderr.trim(), stdout.trim()]);
-        return Err(Error::CommandFailed(if detail.is_empty() {
-            format!("{} usage --json exited with {status}", binary.display())
-        } else {
-            format!(
-                "{} usage --json exited with {status}: {detail}",
-                binary.display()
-            )
-        }));
-    }
-
-    if stdout.trim().is_empty() {
-        return Ok(None);
+        return Err(command::failure(
+            binary,
+            USAGE_ARGS,
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        ));
     }
 
     parse_usage_json(&stdout, plan)
-}
-
-async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>) -> Vec<u8> {
-    let Some(reader) = reader else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    let _ = reader.take(MAX_OUTPUT_BYTES).read_to_end(&mut buf).await;
-    buf
-}
-
-fn usage_cwd() -> PathBuf {
-    let temp = std::env::temp_dir();
-    if temp.is_dir() {
-        temp
-    } else {
-        PathBuf::from("/")
-    }
 }
 
 fn error_detail(payload: &UsagePayload) -> String {
@@ -263,14 +205,6 @@ fn error_detail(payload: &UsagePayload) -> String {
         Some(other) if !other.is_null() => other.to_string(),
         _ => String::new(),
     }
-}
-
-fn first_non_empty<'a>(candidates: &[&'a str]) -> &'a str {
-    candidates
-        .iter()
-        .copied()
-        .find(|s| !s.is_empty())
-        .unwrap_or("")
 }
 
 fn is_no_quota_mode(text: &str) -> bool {
@@ -409,16 +343,10 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&ok_bin, perms).unwrap();
 
-        let fetched = fetch_usage(
-            &ok_bin,
-            &supervisor,
-            &env,
-            Some("AI Pro".into()),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("fetch succeeds")
-        .expect("usage present");
+        let fetched = fetch_usage(&ok_bin, &supervisor, &env, Some("AI Pro".into()))
+            .await
+            .expect("fetch succeeds")
+            .expect("usage present");
         assert_eq!(fetched.plan.as_deref(), Some("AI Pro"));
         assert_eq!(fetched.limits.len(), 4);
 
@@ -433,15 +361,9 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&apikey_bin, perms).unwrap();
 
-        let none = fetch_usage(
-            &apikey_bin,
-            &supervisor,
-            &env,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("api-key mode returns Ok(None)");
+        let none = fetch_usage(&apikey_bin, &supervisor, &env, None)
+            .await
+            .expect("api-key mode returns Ok(None)");
         assert_eq!(none, None);
     }
 }

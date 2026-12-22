@@ -14,7 +14,10 @@ use futures::FutureExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::driver::{ActiveModel, DriverSideRequest, SessionBackend, SessionDriver};
+use super::driver::{
+    ActiveModel, DriverAnswer, DriverCompleteRequest, DriverSideRequest, SessionBackend,
+    SessionDriver, SessionDriverFactory,
+};
 use super::{Session, SessionEvent, SessionHooks, detached, journal, normalize_focus};
 use crate::compaction::message_tokens;
 use crate::context::conversation::{lowered, serialize, user};
@@ -164,6 +167,12 @@ enum SideTarget {
         /// Optional thinking override to pass to `SessionDriver::side`.
         thinking: Option<ThinkingLevel>,
     },
+    StandaloneDriver {
+        factory: Arc<dyn SessionDriverFactory>,
+        provider: String,
+        model_id: String,
+        thinking: Option<ThinkingLevel>,
+    },
 }
 
 enum SchemaDecision {
@@ -217,14 +226,16 @@ impl PreparedSide {
     fn provider(&self) -> &str {
         match &self.target {
             SideTarget::Native { model, .. } => &model.provider,
-            SideTarget::External { provider, .. } => provider,
+            SideTarget::External { provider, .. }
+            | SideTarget::StandaloneDriver { provider, .. } => provider,
         }
     }
 
     fn model_id(&self) -> &str {
         match &self.target {
             SideTarget::Native { model, .. } => &model.id,
-            SideTarget::External { model_id, .. } => model_id,
+            SideTarget::External { model_id, .. }
+            | SideTarget::StandaloneDriver { model_id, .. } => model_id,
         }
     }
 }
@@ -252,6 +263,40 @@ impl Session {
             .map(|slot| slot.cancel.cancel())
             .is_some()
     }
+}
+
+/// The excerpt of the conversation another model or driver gets ahead of the prompt.
+fn conversation_preface(side: &PreparedSide) -> String {
+    let budget = side
+        .request
+        .context_tokens
+        .unwrap_or(SEPARATE_CONTEXT_TOKENS);
+    format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        excerpt_view(&side.view, budget)
+    )
+}
+
+/// One text prompt for a driver that holds no conversation: the excerpt, the thread and
+/// `prompt`, which follows the rejected exchange when it is a `repair`.
+fn standalone_prompt(
+    side: &PreparedSide,
+    repair: Option<&(String, String)>,
+    prompt: &str,
+) -> String {
+    let mut out = conversation_preface(side);
+    for (ask, answer) in &side.thread {
+        out.push_str(&format!(
+            "<previous-turn>\n[User]: {ask}\n[Assistant]: {answer}\n</previous-turn>\n\n"
+        ));
+    }
+    match repair {
+        Some((ask, answer)) => out.push_str(&format!(
+            "{ask}\n\n[Assistant]: {answer}\n\n[User]: {prompt}"
+        )),
+        None => out.push_str(prompt),
+    }
+    out
 }
 
 fn assistant(model: &Model, text: String) -> Message {
@@ -326,7 +371,7 @@ fn excerpt_view(view: &journal::View, budget: u64) -> String {
 /// The first user message plus the most recent messages that fit `budget` tokens,
 /// serialized as text; system messages are dropped.
 // ponytail: an oversized first message is kept whole; cap it if titles on pasted logs get expensive
-fn excerpt(messages: &[AgentMessage], budget: u64) -> String {
+pub(super) fn excerpt(messages: &[AgentMessage], budget: u64) -> String {
     let messages: Vec<&AgentMessage> = messages
         .iter()
         .filter(|message| !matches!(message, AgentMessage::Llm(Message::System(_))))
@@ -512,10 +557,16 @@ impl SessionHooks {
                     let thinking = choice.thinking.map(|level| dm.clamp_thinking(level));
                     self.external_side_target(driver_id, dm.id, request_model_id, thinking)
                 }
-                _ => Err(Error::UnsupportedByBackend {
-                    capability: "side".into(),
-                    backend: dm.driver,
-                }),
+                _ => {
+                    let factory = self.inherited.drivers.require(&dm.driver)?;
+                    let thinking = choice.thinking.map(|level| dm.clamp_thinking(level));
+                    Ok(SideTarget::StandaloneDriver {
+                        factory,
+                        provider: dm.driver,
+                        model_id: dm.id,
+                        thinking,
+                    })
+                }
             },
             None => match &self.backend {
                 SessionBackend::Native => {
@@ -614,6 +665,9 @@ impl SessionHooks {
         let model_label = match &target {
             SideTarget::Native { model, .. } => format!("{}/{}", model.provider, model.id),
             SideTarget::External {
+                provider, model_id, ..
+            }
+            | SideTarget::StandaloneDriver {
                 provider, model_id, ..
             } => format!("{provider}/{model_id}"),
         };
@@ -799,99 +853,149 @@ impl SessionHooks {
         usage: &mut Usage,
         actual_model_id: &mut Option<String>,
     ) -> Result<(String, Option<Value>), Error> {
-        let rules = self.side_rules.as_str();
-        let mut ask = side.request.prompt.clone();
+        let mut prompt = side.request.prompt.clone();
         if let Some(schema) = &side.request.output {
-            ask.push_str(&format!(
+            prompt.push_str(&format!(
                 "\n\nReply with only a JSON value that matches this JSON Schema. No other text and no code fence.\n{schema}"
             ));
         }
-        let streams = side.request.output.is_none();
-        let (model, thinking, tier, live) = match &side.target {
-            SideTarget::Native {
-                model,
-                thinking,
-                tier,
-                live,
-            } => (model.as_ref(), *thinking, *tier, *live),
-            SideTarget::External {
-                driver,
-                request_model_id,
-                thinking,
-                ..
-            } => {
-                let mut thread = side.thread.clone();
-                let mut prompt = ask;
-                let mut repaired = false;
-                loop {
-                    let req = DriverSideRequest {
+        let on_delta = self.side_deltas(side);
+        // A separate native request keeps one provider session across its repair.
+        let separate_session = uuid::Uuid::now_v7().to_string();
+        // The rejected `(prompt, answer)` this prompt repairs.
+        let mut rejected: Option<(String, String)> = None;
+        loop {
+            let repair = rejected.as_ref();
+            let answer = match &side.target {
+                SideTarget::Native {
+                    model,
+                    thinking,
+                    tier,
+                    live,
+                } => {
+                    let options = SimpleStreamOptions {
+                        thinking: *thinking,
+                        service_tier: *tier,
+                        max_tokens: if *live { None } else { side.request.max_tokens },
+                        session_id: Some(if *live {
+                            self.session_id.clone()
+                        } else {
+                            separate_session.clone()
+                        }),
+                        cache_retention: if *live {
+                            self.cache_policy(model).retention
+                        } else {
+                            CacheRetention::None
+                        },
+                        ..Default::default()
+                    };
+                    let transcript =
+                        self.native_side_transcript(side, model, *live, repair, &prompt);
+                    self.send_native_side(side, model, &transcript, &options, &on_delta, usage)
+                        .await?
+                }
+                SideTarget::External {
+                    driver,
+                    request_model_id,
+                    thinking,
+                    ..
+                } => {
+                    let request = DriverSideRequest {
                         prompt: prompt.clone(),
-                        system_rules: rules.to_owned(),
-                        thread: thread.clone(),
+                        system_rules: self.side_rules.clone(),
+                        thread: side.thread.iter().chain(repair).cloned().collect(),
                         output_schema: side.request.output.clone(),
                         max_tokens: side.request.max_tokens,
                         model_id: request_model_id.clone(),
                         thinking: *thinking,
                     };
-                    let hooks_weak = self.this.clone();
-                    let side_id = side.id.clone();
-                    let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
-                        if streams
-                            && !delta.is_empty()
-                            && let Some(hooks) = hooks_weak.upgrade()
-                        {
-                            hooks.update_side(&side_id, |live| {
-                                live.text.push_str(&delta);
-                                SideUpdate::Delta { text: delta }
-                            });
-                        }
-                    });
-                    let answer = driver.side(&req, on_delta, side.cancel.clone()).await?;
-                    *usage += &answer.usage;
-                    if let Some(model_id) = answer.model_id {
-                        *actual_model_id = Some(model_id);
-                    }
-                    if side.cancel.is_cancelled() {
-                        return Err(Error::SideAborted);
-                    }
-                    let text = answer.text;
-                    if text.trim().is_empty() {
-                        return Err(Error::Side("Side response is empty".into()));
-                    }
-                    match check_side_output(text.clone(), side.validator.as_ref(), repaired)? {
-                        SchemaDecision::Done(text, value) => return Ok((text, value)),
-                        SchemaDecision::Repair(repair_prompt) => {
-                            repaired = true;
-                            self.restart_side(&side.id);
-                            thread.push((prompt, text));
-                            prompt = repair_prompt;
-                        }
-                    }
+                    driver
+                        .side(&request, on_delta.clone(), side.cancel.clone())
+                        .await?
+                }
+                SideTarget::StandaloneDriver {
+                    factory,
+                    model_id,
+                    thinking,
+                    ..
+                } => {
+                    let request = DriverCompleteRequest {
+                        system: Some(self.side_rules.clone()),
+                        prompt: standalone_prompt(side, repair, &prompt),
+                        model_id: Some(model_id.clone()),
+                        thinking: *thinking,
+                    };
+                    factory
+                        .complete(request, on_delta.clone(), side.cancel.clone())
+                        .await?
+                }
+            };
+            *usage += &answer.usage;
+            if answer.model_id.is_some() {
+                *actual_model_id = answer.model_id;
+            }
+            if side.cancel.is_cancelled() {
+                return Err(Error::SideAborted);
+            }
+            if answer.text.trim().is_empty() {
+                return Err(Error::Side("Side response is empty".into()));
+            }
+            match check_side_output(
+                answer.text.clone(),
+                side.validator.as_ref(),
+                rejected.is_some(),
+            )? {
+                SchemaDecision::Done(text, value) => return Ok((text, value)),
+                SchemaDecision::Repair(repair_prompt) => {
+                    self.restart_side(&side.id);
+                    rejected = Some((std::mem::replace(&mut prompt, repair_prompt), answer.text));
                 }
             }
-        };
+        }
+    }
 
-        let context = &side.view.projection.messages;
-        let mut messages = if live {
-            lowered(context)
+    /// Streams answer text into the running request; schema answers are not streamed.
+    fn side_deltas(&self, side: &PreparedSide) -> Arc<dyn Fn(String) + Send + Sync> {
+        if side.request.output.is_some() {
+            return Arc::new(|_| {});
+        }
+        let (hooks, id) = (self.this.clone(), side.id.clone());
+        Arc::new(move |delta| {
+            if !delta.is_empty()
+                && let Some(hooks) = hooks.upgrade()
+            {
+                hooks.update_side(&id, |live| {
+                    live.text.push_str(&delta);
+                    SideUpdate::Delta { text: delta }
+                });
+            }
+        })
+    }
+
+    /// The live context plus the thread, or an excerpt of it for a separate request.
+    fn native_side_transcript(
+        &self,
+        side: &PreparedSide,
+        model: &Model,
+        live: bool,
+        repair: Option<&(String, String)>,
+        prompt: &str,
+    ) -> Transcript {
+        let rules = &self.side_rules;
+        let (mut messages, preface) = if live {
+            (
+                lowered(&side.view.projection.messages),
+                format!("<side-request>\n{rules}\n</side-request>\n\n"),
+            )
         } else {
-            vec![Message::System(SystemMessage {
-                content: vec![TextBlock {
-                    text: rules.to_owned(),
-                }],
-                ..Default::default()
-            })]
-        };
-        let preface = if live {
-            format!("<side-request>\n{rules}\n</side-request>\n\n")
-        } else {
-            let budget = side
-                .request
-                .context_tokens
-                .unwrap_or(SEPARATE_CONTEXT_TOKENS);
-            format!(
-                "<conversation>\n{}\n</conversation>\n\n",
-                excerpt_view(&side.view, budget)
+            (
+                vec![Message::System(SystemMessage {
+                    content: vec![TextBlock {
+                        text: rules.clone(),
+                    }],
+                    ..Default::default()
+                })],
+                conversation_preface(side),
             )
         };
         let mut preface = Some(preface);
@@ -901,58 +1005,44 @@ impl SessionHooks {
                 preface.take().unwrap_or_default()
             )));
         };
-        for (prompt, text) in &side.thread {
+        for (prompt, text) in side.thread.iter().chain(repair) {
             turn(&mut messages, prompt);
             messages.push(assistant(model, text.clone()));
         }
-        turn(&mut messages, &ask);
-        let mut transcript = Transcript::new(messages);
+        turn(&mut messages, prompt);
+        Transcript::new(messages)
+    }
 
-        let options = SimpleStreamOptions {
-            thinking,
-            service_tier: tier,
-            max_tokens: if live { None } else { side.request.max_tokens },
-            session_id: Some(if live {
-                self.session_id.clone()
-            } else {
-                uuid::Uuid::now_v7().to_string()
-            }),
-            cache_retention: if live {
-                self.cache_policy(model).retention
-            } else {
-                CacheRetention::None
-            },
-            ..Default::default()
-        };
+    /// Adds every attempt's usage to `usage`; the returned answer carries none.
+    async fn send_native_side(
+        &self,
+        side: &PreparedSide,
+        model: &Model,
+        transcript: &Transcript,
+        options: &SimpleStreamOptions,
+        on_delta: &Arc<dyn Fn(String) + Send + Sync>,
+        usage: &mut Usage,
+    ) -> Result<DriverAnswer, Error> {
         let oneshot = OneShot {
             streamer: self.inherited.streamer.as_ref(),
             model,
             retry: &self.inherited.config.settings.retry,
         };
-        let mut repaired = false;
-        loop {
-            let sent = oneshot
-                .send(
-                    &transcript,
-                    &options,
-                    &side.cancel,
-                    usage,
-                    &mut |event| {
-                        if let AssistantEvent::TextDelta { delta, .. } = event
-                            && streams
-                        {
-                            self.update_side(&side.id, |live| {
-                                live.text.push_str(delta);
-                                SideUpdate::Delta {
-                                    text: delta.clone(),
-                                }
-                            });
-                        }
-                    },
-                    &mut |_| self.restart_side(&side.id),
-                )
-                .await;
-            let message = sent.map_err(|failure| match failure {
+        let message = oneshot
+            .send(
+                transcript,
+                options,
+                &side.cancel,
+                usage,
+                &mut |event| {
+                    if let AssistantEvent::TextDelta { delta, .. } = event {
+                        on_delta(delta.clone());
+                    }
+                },
+                &mut |_| self.restart_side(&side.id),
+            )
+            .await
+            .map_err(|failure| match failure {
                 Failure::Aborted => Error::SideAborted,
                 Failure::Unfinished => Error::Side("Side request ended without a response".into()),
                 Failure::Overflow => Error::Side(format!(
@@ -961,32 +1051,22 @@ impl SessionHooks {
                 )),
                 Failure::Provider(message) => Error::completion(*message, "side request failed"),
             })?;
-            if message.stop_reason == StopReason::Length {
-                return Err(Error::Side(
-                    "Side response was cut off at the output limit".into(),
-                ));
-            }
-            // Tool calls never run and are never retried: a re-send would miss the cache.
-            let text = message.text();
-            if text.trim().is_empty() {
-                return Err(Error::Side(if message.tool_calls().next().is_some() {
-                    "The model tried to call a tool instead of answering; nothing ran".into()
-                } else {
-                    "Side response is empty".into()
-                }));
-            }
-            match check_side_output(text.clone(), side.validator.as_ref(), repaired)? {
-                SchemaDecision::Done(text, value) => return Ok((text, value)),
-                SchemaDecision::Repair(repair_prompt) => {
-                    repaired = true;
-                    self.restart_side(&side.id);
-                    let mut messages = transcript.into_messages();
-                    messages.push(assistant(model, text));
-                    messages.push(user(repair_prompt));
-                    transcript = Transcript::new(messages);
-                }
-            }
+        if message.stop_reason == StopReason::Length {
+            return Err(Error::Side(
+                "Side response was cut off at the output limit".into(),
+            ));
         }
+        let text = message.text();
+        // Tool calls never run and are never retried: a re-send would miss the cache.
+        if text.trim().is_empty() && message.tool_calls().next().is_some() {
+            return Err(Error::Side(
+                "The model tried to call a tool instead of answering; nothing ran".into(),
+            ));
+        }
+        Ok(DriverAnswer {
+            text,
+            ..Default::default()
+        })
     }
 
     /// Changes one running side request and announces the change under the watch lock.

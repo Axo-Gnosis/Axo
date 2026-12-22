@@ -1,10 +1,14 @@
 //! Binary discovery, verified ACP Registry downloads, and managed installs for `agy`.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axo::{EnvMap, ProcessSupervisor};
 
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -13,6 +17,7 @@ use tar::{Archive, EntryType};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
+use crate::command::{self, Capture};
 use crate::error::Error;
 
 /// Minimum `agy` version supporting `_meta.antigravity.systemPrompt.append`.
@@ -26,15 +31,20 @@ pub const ACP_REGISTRY_URL: &str =
 pub const AGY_REGISTRY_AGENT_ID: &str = "antigravity-acp";
 
 const CURRENT_MANIFEST_FILE: &str = "current.json";
+const VERSION_ARGS: &[&str] = &["--version"];
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Policy controlling how the `agy` binary is located or installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinaryPolicy {
-    /// Probe `PATH` for a system binary first, then fall back to a managed install in `managed_dir`.
+    /// Use a supported `agy` on `PATH`, else a managed install in `managed_dir`, downloading
+    /// one when neither exists.
     Auto { managed_dir: PathBuf },
-    /// Require an explicit user-supplied binary path; never download.
+    /// Use only a supported `agy` on `PATH`; never download.
+    PathOnly,
+    /// Use exactly this binary, with no version check; never download.
     System(PathBuf),
     /// Always resolve and manage the binary inside this directory.
     Managed(PathBuf),
@@ -274,56 +284,90 @@ pub(crate) fn check_linux_glibc_loader() -> Result<(), Error> {
 }
 
 /// Resolves an already-installed `agy` binary without touching the network.
-pub fn resolve_existing(policy: &BinaryPolicy) -> Option<ResolvedBinary> {
+///
+/// A binary found on `PATH` (the `PATH` in `env`) must report at least [`MIN_AGY_VERSION`]
+/// from `agy --version`; under [`BinaryPolicy::Auto`] an older one falls through to the
+/// managed install.
+pub(crate) async fn resolve_existing(
+    policy: &BinaryPolicy,
+    supervisor: &ProcessSupervisor,
+    env: &EnvMap,
+) -> Result<ResolvedBinary, Error> {
     match policy {
-        BinaryPolicy::System(path) => path.is_file().then(|| ResolvedBinary {
-            path: path.clone(),
-            source: BinarySource::System,
-            version: None,
-        }),
-        BinaryPolicy::Managed(dir) => resolve_managed(dir),
-        BinaryPolicy::Auto { managed_dir } => {
-            if let Some(path) = probe_path_binary() {
-                return Some(ResolvedBinary {
-                    path,
+        BinaryPolicy::System(path) => {
+            if path.is_file() {
+                Ok(ResolvedBinary {
+                    path: path.clone(),
                     source: BinarySource::System,
                     version: None,
-                });
+                })
+            } else {
+                Err(Error::BinaryNotFound(format!(
+                    "configured binary does not exist: {}",
+                    path.display()
+                )))
             }
-            resolve_managed(managed_dir)
         }
+        BinaryPolicy::PathOnly => resolve_path(supervisor, env).await,
+        BinaryPolicy::Managed(dir) => resolve_managed(dir).ok_or_else(|| no_managed(dir)),
+        BinaryPolicy::Auto { managed_dir } => match resolve_path(supervisor, env).await {
+            Ok(found) => Ok(found),
+            Err(path_err) => resolve_managed(managed_dir).ok_or(path_err),
+        },
     }
 }
 
-/// Ensures an `agy` binary is available according to `policy`, downloading one when permitted.
-pub async fn ensure_binary(
-    policy: &BinaryPolicy,
-    http: &reqwest::Client,
-    registry_url: &str,
-    progress: Option<&watch::Sender<BinaryState>>,
-) -> Result<ResolvedBinary, Error> {
-    if let Some(existing) = resolve_existing(policy) {
-        emit(progress, BinaryState::Ready(existing.clone()));
-        return Ok(existing);
-    }
+fn no_managed(dir: &Path) -> Error {
+    Error::BinaryNotFound(format!(
+        "no managed install in {}; call Agy::ensure_binary",
+        dir.display()
+    ))
+}
 
-    match policy {
-        BinaryPolicy::System(path) => {
-            let err = Error::BinaryNotFound(format!(
-                "configured system binary does not exist: {}",
-                path.display()
-            ));
-            emit(progress, BinaryState::Failed(err.to_string()));
-            Err(err)
-        }
-        BinaryPolicy::Auto { managed_dir } | BinaryPolicy::Managed(managed_dir) => {
-            update_managed(managed_dir, http, registry_url, progress).await
-        }
+async fn resolve_path(
+    supervisor: &ProcessSupervisor,
+    env: &EnvMap,
+) -> Result<ResolvedBinary, Error> {
+    let path = probe_path_binary(env).ok_or_else(|| {
+        Error::BinaryNotFound("no `agy` on PATH; install Google Antigravity's `agy` CLI".into())
+    })?;
+    let output = command::run(
+        &path,
+        VERSION_ARGS,
+        supervisor,
+        env,
+        VERSION_TIMEOUT,
+        Capture::All,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(command::failure(
+            &path,
+            VERSION_ARGS,
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let found = stdout
+        .split_whitespace()
+        .find(|token| parse_version_parts(token).is_some());
+    match found {
+        Some(version) if version_meets_minimum(version, MIN_AGY_VERSION) => Ok(ResolvedBinary {
+            path,
+            source: BinarySource::System,
+            version: Some(version.to_owned()),
+        }),
+        other => Err(Error::UnsupportedVersion {
+            found: other.unwrap_or_else(|| stdout.trim()).to_owned(),
+            minimum: MIN_AGY_VERSION.to_owned(),
+        }),
     }
 }
 
 /// Checks the ACP Registry and installs or updates the managed `agy` binary in `managed_dir`.
-pub async fn update_managed(
+pub(crate) async fn update_managed(
     managed_dir: &Path,
     http: &reqwest::Client,
     registry_url: &str,
@@ -848,8 +892,8 @@ fn resolve_managed(managed_dir: &Path) -> Option<ResolvedBinary> {
     })
 }
 
-fn probe_path_binary() -> Option<PathBuf> {
-    let path_env = std::env::var_os("PATH")?;
+fn probe_path_binary(env: &EnvMap) -> Option<PathBuf> {
+    let path_env = env.get(OsStr::new("PATH"))?;
     let dirs: Vec<PathBuf> = std::env::split_paths(&path_env)
         .filter(|dir| !dir.as_os_str().is_empty())
         .collect();
@@ -1320,17 +1364,14 @@ mod tests {
             assert_eq!(mode, 0o755);
         }
 
-        // `current.json` points to the new release and `resolve_existing` agrees.
+        // `current.json` points to the new release and `resolve_managed` agrees.
         let current: ManagedCurrent = serde_json::from_str(
             &std::fs::read_to_string(managed_dir.join(CURRENT_MANIFEST_FILE)).unwrap(),
         )
         .unwrap();
         assert_eq!(current.version, "1.5.32");
         assert_eq!(current.binary, "1.5.32/antigravity");
-        assert_eq!(
-            resolve_existing(&BinaryPolicy::Managed(managed_dir.clone())),
-            Some(resolved.clone())
-        );
+        assert_eq!(resolve_managed(&managed_dir), Some(resolved.clone()));
 
         // Old version directory was cleaned up and no staging/download remnants remain.
         assert!(!old_dir.exists());
@@ -1392,7 +1433,7 @@ mod tests {
         assert!(matches!(*rx.borrow(), BinaryState::Failed(_)));
 
         // Previous installation stays intact and temp files are removed.
-        let existing = resolve_existing(&BinaryPolicy::Managed(managed_dir.clone())).unwrap();
+        let existing = resolve_managed(&managed_dir).unwrap();
         assert_eq!(existing.version.as_deref(), Some("1.5.29"));
         assert!(!managed_dir.join("1.5.32").exists());
         let has_temp = std::fs::read_dir(&managed_dir)
@@ -1471,44 +1512,5 @@ mod tests {
 
         let err = extract_tar_gz_safely(&archive_path, &staging_dir).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
-    }
-
-    #[tokio::test]
-    async fn ensure_binary_handles_system_policy() {
-        let temp = tempfile::tempdir().unwrap();
-        let client = test_http_client();
-        let (tx, rx) = watch::channel(BinaryState::Missing);
-
-        let missing_path = temp.path().join("does-not-exist");
-        let err = ensure_binary(
-            &BinaryPolicy::System(missing_path.clone()),
-            &client,
-            "http://127.0.0.1:1/unused",
-            Some(&tx),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, Error::BinaryNotFound(_)));
-        assert!(matches!(*rx.borrow(), BinaryState::Failed(_)));
-
-        let existing_path = temp.path().join("agy");
-        std::fs::write(&existing_path, b"binary").unwrap();
-        let resolved = ensure_binary(
-            &BinaryPolicy::System(existing_path.clone()),
-            &client,
-            "http://127.0.0.1:1/unused",
-            Some(&tx),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            resolved,
-            ResolvedBinary {
-                path: existing_path,
-                source: BinarySource::System,
-                version: None,
-            }
-        );
-        assert_eq!(*rx.borrow(), BinaryState::Ready(resolved));
     }
 }

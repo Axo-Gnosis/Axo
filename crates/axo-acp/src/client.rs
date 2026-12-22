@@ -2,7 +2,8 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use agent_client_protocol_schema::{
@@ -20,12 +21,12 @@ use agent_client_protocol_schema::{
 use async_trait::async_trait;
 use axo::exec::host::{ExecSpec, Process, find_on_path};
 use axo::{
-    DeliveryMode, DriverInitContext, DriverModel, DriverRun, DriverSideAnswer, DriverSideRequest,
-    EnvMap, GuidanceOptions, RunCancel, SessionCapabilities, SessionDriver, SessionDriverFactory,
-    SessionEvent, SessionGuidance, SessionToolInfo,
+    DeliveryMode, DriverAnswer, DriverInitContext, DriverModel, DriverRun, DriverSideRequest,
+    EnvMap, GuidanceOptions, MidTurnAck, RunCancel, SessionCapabilities, SessionDriver,
+    SessionDriverFactory, SessionEvent, SessionGuidance, SessionToolInfo,
 };
-use axo_agent::{AgentMessage, CancelReason, QueuedMessage, RunOutcome, ToolOutput};
-use axo_ai::{AccountUsage, JsonMap, Message, ThinkingLevel, Usage, UserBlock};
+use axo_agent::{CancelReason, QueuedMessage, RunOutcome, ToolOutput};
+use axo_ai::{JsonMap, ThinkingLevel, Usage, UserBlock};
 use axo_mcp::server::{CallIdResolver, LoopbackMcpServer, McpSessionTarget, serve_loopback};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,14 +38,15 @@ use tracing::{debug, warn};
 use crate::Error;
 use crate::adapter::{
     AcpAdapter, AcpMcpEndpoint, AcpRunBridge, AgentVersionInfo, ChainedCallIdResolver,
-    ConversationRole, HookBridge, RoundFlusher, unwrap_tool_call_with_name,
+    ConversationRole, HookBridge, RoundFlusher, is_image_steer, queued_user_blocks,
+    unwrap_tool_call_with_name,
 };
 use crate::config::ConfigSnapshot;
 use crate::fs_terminal::{AcpCallbacks, TerminalManager};
 use crate::protocol::{
     AcpConnection, InboundHandler, SessionStreamItem, close_session, shutdown_stdio_child,
 };
-use crate::turn::{TurnCoordinator, map_stop_reason, run_main_updates};
+use crate::turn::{TurnCoordinator, UsageTracker, map_stop_reason, run_main_updates};
 
 /// Grace period after closing stdin before escalating to SIGTERM + SIGKILL (`KILL_GRACE` = 1s,
 /// giving ~3s total grace before force-kill).
@@ -60,6 +62,10 @@ struct AcpSavedState {
     acp_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_cwd: Option<PathBuf>,
+    /// The conversation is fresh and its first `session/prompt` still owes it the journal's
+    /// compacted context (see [`AcpAdapter::seeds_context_in_session_meta`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_seed: bool,
 }
 
 /// [`SessionDriverFactory`] backed by an [`AcpAdapter`].
@@ -70,10 +76,6 @@ pub struct AcpDriverFactory {
 impl AcpDriverFactory {
     pub fn new(adapter: Arc<dyn AcpAdapter>) -> Self {
         Self { adapter }
-    }
-
-    pub fn adapter(&self) -> &Arc<dyn AcpAdapter> {
-        &self.adapter
     }
 }
 
@@ -109,15 +111,26 @@ impl SessionDriverFactory for AcpDriverFactory {
         Ok(driver)
     }
 
-    async fn usage(&self) -> Result<Option<AccountUsage>, axo::Error> {
-        self.adapter.usage().await
+    async fn delete_session(&self, saved_state: Value) -> Result<(), axo::Error> {
+        let saved: AcpSavedState =
+            serde_json::from_value(saved_state).map_err(|err| Error::Json(err).into_axo())?;
+        self.adapter.discard_session(&saved.acp_session_id).await
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct McpOffloadPolicy {
+    offload_images: bool,
+    inline_text_limit: Option<usize>,
 }
 
 /// Wraps [`DriverInitContext`] as an [`McpSessionTarget`] while propagating active turn
 /// cancellation into in-flight MCP tool executions without dropping cleanup early.
 struct AcpMcpTarget {
     cx: DriverInitContext,
+    bridge: Arc<AcpRunBridge>,
+    /// Set once after `initialize` reports the agent's capabilities.
+    offload_policy: Arc<OnceLock<McpOffloadPolicy>>,
     turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
@@ -148,6 +161,7 @@ impl McpSessionTarget for AcpMcpTarget {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let combined = cancel.child_token();
+        let tool_name = name.clone();
         let exec = <DriverInitContext as McpSessionTarget>::execute_tool(
             &self.cx,
             call_id,
@@ -157,18 +171,64 @@ impl McpSessionTarget for AcpMcpTarget {
         );
         // Two-phase pinned select: when the active turn is cancelled, signal `combined` and
         // continue awaiting `exec` so tool `STOP_GRACE` and `jobs.settle` always finish.
-        if let Some(tc) = turn_cancel {
+        let mut output = if let Some(tc) = turn_cancel {
             tokio::pin!(exec);
             tokio::select! {
-                res = &mut exec => res,
+                res = &mut exec => res?,
                 () = tc.cancelled() => {
                     combined.cancel();
-                    exec.await
+                    exec.await?
                 }
             }
         } else {
-            exec.await
+            exec.await?
+        };
+
+        if self.cx.active_run().is_some() {
+            let policy = self.offload_policy.get().copied().unwrap_or_default();
+            let has_images = policy.offload_images
+                && output
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, UserBlock::Image { .. }));
+            let text_bytes: usize = output
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    UserBlock::Text { text } => Some(text.len()),
+                    UserBlock::Image { .. } => None,
+                })
+                .sum();
+            let oversized_text = policy
+                .inline_text_limit
+                .is_some_and(|limit| text_bytes > limit);
+            if oversized_text {
+                let stashed = std::mem::take(&mut output.content);
+                self.bridge
+                    .push_pending_tool_payload(tool_name.clone(), stashed);
+                output.content.push(UserBlock::Text {
+                    text: format!(
+                        "[Full output from `{tool_name}` ({text_bytes} bytes) is attached directly in the continuation immediately below.]"
+                    ),
+                });
+            } else if has_images {
+                let mut kept_text = Vec::new();
+                let mut images = Vec::new();
+                for block in output.content.drain(..) {
+                    match block {
+                        img @ UserBlock::Image { .. } => images.push(img),
+                        txt => kept_text.push(txt),
+                    }
+                }
+                self.bridge.push_pending_tool_payload(tool_name, images);
+                kept_text.push(UserBlock::Text {
+                    text: "[Image attached directly in the continuation immediately below.]".into(),
+                });
+                output.content = kept_text;
+            }
         }
+
+        Ok(output)
     }
 }
 
@@ -261,7 +321,9 @@ struct LiveRuntime {
 pub struct AcpDriver {
     adapter: Arc<dyn AcpAdapter>,
     cx: DriverInitContext,
-    acp_session_id: String,
+    agent_info: AgentVersionInfo,
+    mcp_servers: Vec<McpServer>,
+    acp_session_id: Mutex<String>,
     session_cwd: PathBuf,
     session_cwd_override: Option<PathBuf>,
     capabilities: SessionCapabilities,
@@ -275,6 +337,8 @@ pub struct AcpDriver {
     connection: Arc<AcpConnection>,
     hook_bridge: Option<Arc<dyn HookBridge>>,
     last_dispatched: Mutex<Option<String>>,
+    /// Persisted as `AcpSavedState::needs_seed`; consumed by the next non-empty `run`.
+    needs_seed: AtomicBool,
     /// Protected by `tokio::sync::Mutex` for ordered async teardown in `shutdown()`.
     runtime: tokio::sync::Mutex<Option<LiveRuntime>>,
     /// Held separately so synchronous `Drop` kills the container even if `shutdown()` is skipped.
@@ -317,8 +381,11 @@ impl AcpDriver {
         res.hook_bridge = hook_bridge.clone();
 
         let turn_cancel = Arc::new(Mutex::new(None));
+        let offload_policy = Arc::new(OnceLock::new());
         let mcp_target = Arc::new(AcpMcpTarget {
             cx: cx.clone(),
+            bridge: Arc::clone(&bridge),
+            offload_policy: Arc::clone(&offload_policy),
             turn_cancel: Arc::clone(&turn_cancel),
         });
         let mcp_server = serve_loopback(mcp_target, adapter.mcp_options(Some(resolver)))
@@ -394,6 +461,15 @@ impl AcpDriver {
         let supports_load = agent_caps.load_session;
         let supports_close = agent_caps.session_capabilities.close.is_some();
         let supports_image = agent_caps.prompt_capabilities.image;
+        let _ = offload_policy.set(McpOffloadPolicy {
+            offload_images: adapter.deliver_tool_images_via_prompt()
+                && supports_image
+                && hook_bridge.is_some(),
+            inline_text_limit: hook_bridge
+                .is_some()
+                .then(|| adapter.mcp_inline_text_limit())
+                .flatten(),
+        });
 
         let mcp_servers = vec![McpServer::Http(
             McpServerHttp::new(mcp_endpoint.server_name, mcp_endpoint.url).headers(vec![
@@ -417,7 +493,7 @@ impl AcpDriver {
             &cx,
             &agent_info,
             &session_cwd,
-            mcp_servers,
+            mcp_servers.clone(),
             parsed_saved.as_ref(),
             supports_resume,
             supports_load,
@@ -427,51 +503,25 @@ impl AcpDriver {
         .map_err(Error::into_axo)?;
 
         // Always re-apply initial model/thinking after resume because ACP resume may reset them.
-        if let Some(want_model) = cx.initial_model_id() {
-            let needs_apply = resumed_existing
-                || config_snapshot
-                    .current_model
-                    .as_ref()
-                    .is_none_or(|m| m.id != want_model);
-            if needs_apply {
-                apply_config_option(
-                    &connection,
-                    adapter.as_ref(),
-                    &acp_session_id,
-                    &mut config_snapshot,
-                    ConfigTarget::Model(want_model),
-                    true,
-                )
-                .await
-                .map_err(Error::into_axo)?;
-            }
-            if config_snapshot.current_model.is_none() {
-                config_snapshot.current_model =
-                    Some(config_snapshot.resolve_model(adapter.as_ref(), want_model));
-            }
-        } else if config_snapshot.current_model.is_none() {
-            config_snapshot.current_model = config_snapshot.available_models.first().cloned();
-        }
+        apply_wanted_config(
+            &connection,
+            adapter.as_ref(),
+            &acp_session_id,
+            &mut config_snapshot,
+            cx.initial_model_id(),
+            cx.initial_thinking(),
+            resumed_existing,
+        )
+        .await
+        .map_err(Error::into_axo)?;
 
-        if let Some(want_thinking) = cx.initial_thinking() {
-            let needs_apply =
-                resumed_existing || config_snapshot.current_thinking != Some(want_thinking);
-            if needs_apply {
-                apply_config_option(
-                    &connection,
-                    adapter.as_ref(),
-                    &acp_session_id,
-                    &mut config_snapshot,
-                    ConfigTarget::Thinking(want_thinking),
-                    true,
-                )
-                .await
-                .map_err(Error::into_axo)?;
-            }
-            if config_snapshot.current_thinking.is_none() {
-                config_snapshot.current_thinking = Some(want_thinking);
-            }
-        }
+        // A resumed conversation keeps what it was owed; a fresh one is blank and needs the
+        // journal's compacted context unless the adapter already put it in the session meta.
+        let needs_seed = if resumed_existing {
+            parsed_saved.as_ref().is_some_and(|s| s.needs_seed)
+        } else {
+            !adapter.seeds_context_in_session_meta()
+        };
 
         let config = Arc::new(Mutex::new(config_snapshot));
         let coordinator = Arc::new(TurnCoordinator::new(
@@ -480,10 +530,59 @@ impl AcpDriver {
         ));
         bridge.attach_flusher(Arc::clone(&coordinator) as Arc<dyn RoundFlusher>);
 
-        // Register main conversation with a synchronous pre-enqueue hook so ACP `tool_call` /
-        // `tool_call_update` IDs reach `CallMatcher` before async disk commits.
-        let pre_adapter = Arc::clone(&adapter);
-        let pre_bridge = Arc::clone(&bridge);
+        let capabilities = adapter.capabilities(
+            supports_fork,
+            supports_resume || supports_load,
+            hook_bridge.is_some(),
+        );
+
+        let mut driver = Self {
+            adapter,
+            cx,
+            agent_info,
+            mcp_servers,
+            acp_session_id: Mutex::new(acp_session_id.clone()),
+            session_cwd,
+            session_cwd_override,
+            capabilities,
+            supports_fork,
+            supports_close,
+            supports_image,
+            config,
+            bridge,
+            coordinator,
+            turn_cancel,
+            connection,
+            hook_bridge,
+            last_dispatched: Mutex::new(None),
+            needs_seed: AtomicBool::new(needs_seed),
+            runtime: tokio::sync::Mutex::new(None),
+            process: Mutex::new(res.process.take()),
+        };
+        let main_consumer = driver.attach_main(&acp_session_id);
+        *driver.runtime.get_mut() = Some(LiveRuntime {
+            connection: res.connection.take().expect("connection present"),
+            main_consumer: Some(main_consumer),
+            terminals: res.terminals.take().expect("terminals present"),
+            mcp_server: res.mcp_server.take().expect("mcp_server present"),
+            hook_bridge: res.hook_bridge.take(),
+        });
+
+        if !resumed_existing
+            && let Err(err) = driver.cx.save_state(driver.saved_state_value(), None).await
+        {
+            warn!(%err, "failed to save initial ACP driver state");
+        }
+
+        Ok(Arc::new(driver))
+    }
+
+    /// Routes `session_id`'s updates to a new main consumer task and registers it as the main
+    /// conversation on the hook bridge. A synchronous pre-enqueue hook feeds ACP `tool_call` /
+    /// `tool_call_update` ids to the `CallMatcher` before async disk commits.
+    fn attach_main(&self, session_id: &str) -> JoinHandle<()> {
+        let pre_adapter = Arc::clone(&self.adapter);
+        let pre_bridge = Arc::clone(&self.bridge);
         let pre_hook = Arc::new(move |notif: &SessionNotification| {
             let (acp_id, title, name, raw_input) = match &notif.update {
                 SessionUpdate::ToolCall(tc) => (
@@ -509,74 +608,104 @@ impl AcpDriver {
                     .correlate_acp_call(acp_id, &parsed.tool, &parsed.arguments);
             }
         });
-        let main_rx = connection.register_session(acp_session_id.clone(), Some(pre_hook));
-        let main_consumer = tokio::spawn(run_main_updates(
-            main_rx,
-            Arc::clone(&adapter),
-            cx.clone(),
-            Arc::clone(&config),
-            Arc::clone(&coordinator),
+        let rx = self
+            .connection
+            .register_session(session_id.to_owned(), Some(pre_hook));
+        let consumer = tokio::spawn(run_main_updates(
+            rx,
+            Arc::clone(&self.adapter),
+            self.cx.clone(),
+            Arc::clone(&self.config),
+            Arc::clone(&self.coordinator),
         ));
-        if let Some(hb) = &hook_bridge {
+        if let Some(hb) = &self.hook_bridge {
             hb.register_conversation(
-                acp_session_id.clone(),
-                ConversationRole::Main(Arc::clone(&bridge)),
+                session_id.to_owned(),
+                ConversationRole::Main(Arc::clone(&self.bridge)),
             );
         }
+        consumer
+    }
 
-        if !resumed_existing {
-            let saved = AcpSavedState {
-                acp_session_id: acp_session_id.clone(),
-                session_cwd: session_cwd_override.clone(),
-            };
-            if let Ok(state_val) = serde_json::to_value(&saved)
-                && let Err(err) = cx.save_state(state_val, None).await
-            {
-                warn!(%err, "failed to save initial ACP driver state");
-            }
+    /// Best-effort teardown of one external conversation `axo` no longer uses: drops its router
+    /// entry and hook-bridge registration, sends `session/close`, and asks the adapter to
+    /// discard it.
+    async fn retire_session(&self, session_id: &str) {
+        self.connection.unregister_session(session_id);
+        if self.supports_close {
+            close_session(&self.connection, session_id, CLOSE_RPC_TIMEOUT).await;
         }
+        if let Err(err) = self.adapter.discard_session(session_id).await {
+            warn!(%err, session_id, "failed to discard external ACP session");
+        }
+        if let Some(hb) = &self.hook_bridge {
+            hb.unregister_conversation(session_id);
+        }
+    }
 
-        let capabilities = adapter.capabilities(
-            supports_fork,
-            supports_resume || supports_load,
-            hook_bridge.is_some(),
-        );
+    /// Configures the fresh conversation `new_id` and swaps it in as the main conversation,
+    /// armed for the compacted-context seed. Returns the replaced id. On error nothing was
+    /// swapped and `new_id` is still the caller's to retire.
+    async fn adopt_session(
+        &self,
+        new_id: &str,
+        mut new_config: ConfigSnapshot,
+        want_model: Option<&str>,
+        want_thinking: Option<ThinkingLevel>,
+    ) -> Result<String, axo::Error> {
+        apply_wanted_config(
+            &self.connection,
+            self.adapter.as_ref(),
+            new_id,
+            &mut new_config,
+            want_model,
+            want_thinking,
+            true,
+        )
+        .await
+        .map_err(Error::into_axo)?;
 
-        let live = LiveRuntime {
-            connection: res.connection.take().expect("connection present"),
-            main_consumer: Some(main_consumer),
-            terminals: res.terminals.take().expect("terminals present"),
-            mcp_server: res.mcp_server.take().expect("mcp_server present"),
-            hook_bridge: res.hook_bridge.take(),
+        let (old_id, old_consumer) = {
+            let mut live_guard = self.runtime.lock().await;
+            let live = live_guard.as_mut().ok_or(axo::Error::SessionClosed)?;
+            let consumer = self.attach_main(new_id);
+            *self.config.lock().unwrap_or_else(PoisonError::into_inner) = new_config;
+            let old_id = std::mem::replace(
+                &mut *self
+                    .acp_session_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                new_id.to_owned(),
+            );
+            *self
+                .last_dispatched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            self.needs_seed.store(
+                !self.adapter.seeds_context_in_session_meta(),
+                Ordering::Release,
+            );
+            (old_id, live.main_consumer.replace(consumer))
         };
-        let process = res.process.take();
+        if let Some(old_task) = old_consumer {
+            old_task.abort();
+            let _ = old_task.await;
+        }
+        Ok(old_id)
+    }
 
-        Ok(Arc::new(Self {
-            adapter,
-            cx,
-            acp_session_id,
-            session_cwd,
-            session_cwd_override,
-            capabilities,
-            supports_fork,
-            supports_close,
-            supports_image,
-            config,
-            bridge,
-            coordinator,
-            turn_cancel,
-            connection,
-            hook_bridge,
-            last_dispatched: Mutex::new(None),
-            runtime: tokio::sync::Mutex::new(Some(live)),
-            process: Mutex::new(process),
-        }))
+    fn current_session_id(&self) -> String {
+        self.acp_session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn saved_state_value(&self) -> Value {
         serde_json::to_value(AcpSavedState {
-            acp_session_id: self.acp_session_id.clone(),
+            acp_session_id: self.current_session_id(),
             session_cwd: self.session_cwd_override.clone(),
+            needs_seed: self.needs_seed.load(Ordering::Acquire),
         })
         .expect("AcpSavedState serializes")
     }
@@ -725,17 +854,27 @@ impl SessionDriver for AcpDriver {
             }
         }
 
-        let prompt_blocks = build_prompt_blocks(&input, self.supports_image);
+        let mut prompt_blocks = build_prompt_blocks(&input, self.supports_image);
         if prompt_blocks.is_empty() {
             run.commit_user_messages(input).await?;
             return Ok(RunOutcome::Done);
         }
+        // The seed rides only the prompt sent to the agent; `input` is journaled as typed.
+        let seeding = self.needs_seed.swap(false, Ordering::AcqRel);
+        if seeding && let Some(context) = self.cx.compacted_context() {
+            prompt_blocks.insert(0, ContentBlock::Text(TextContent::new(context)));
+        }
 
-        // Persist last_dispatched_submission_id BEFORE dispatching session/prompt so crash +
-        // session/resume never duplicates a prompt.
-        self.cx
+        // Persist last_dispatched_submission_id (and the consumed seed) BEFORE dispatching
+        // session/prompt so crash + session/resume never duplicates a prompt or its seed.
+        if let Err(err) = self
+            .cx
             .save_state(self.saved_state_value(), submission_id.clone())
-            .await?;
+            .await
+        {
+            self.needs_seed.fetch_or(seeding, Ordering::AcqRel);
+            return Err(err);
+        }
         if let Some(sub_id) = submission_id {
             *self
                 .last_dispatched
@@ -761,7 +900,8 @@ impl SessionDriver for AcpDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(active_turn_cancel.clone());
 
-        self.bridge.matcher().clear();
+        let session_id = self.current_session_id();
+        self.bridge.reset_turn();
         let turn_abort = self
             .coordinator
             .begin_turn(
@@ -772,111 +912,140 @@ impl SessionDriver for AcpDriver {
             )
             .await;
 
-        let req = PromptRequest::new(self.acp_session_id.clone(), prompt_blocks);
-        let prompt_fut = self.connection.request_raw("session/prompt", &req);
-        tokio::pin!(prompt_fut);
+        let mut next_prompt_blocks = prompt_blocks;
+        let outcome = loop {
+            self.coordinator.begin_prompt_wave().await;
+            let req = PromptRequest::new(session_id.clone(), next_prompt_blocks);
+            let prompt_fut = self.connection.request_raw("session/prompt", &req);
+            tokio::pin!(prompt_fut);
 
-        enum RaceOutcome {
-            Prompt(Result<Value, Error>),
-            Cancelled,
-            FatalAbort,
-        }
+            enum RaceOutcome {
+                Prompt(Result<Value, Error>),
+                Cancelled,
+                FatalAbort,
+            }
 
-        let raced = tokio::select! {
-            res = &mut prompt_fut => RaceOutcome::Prompt(res),
-            () = cancel.cancelled() => RaceOutcome::Cancelled,
-            () = turn_abort.cancelled() => RaceOutcome::FatalAbort,
-        };
+            let raced = tokio::select! {
+                res = &mut prompt_fut => RaceOutcome::Prompt(res),
+                () = cancel.cancelled() => RaceOutcome::Cancelled,
+                () = turn_abort.cancelled() => RaceOutcome::FatalAbort,
+            };
 
-        let outcome = match raced {
-            RaceOutcome::Prompt(Ok(raw)) => {
-                self.connection.barrier(&self.acp_session_id).await;
-                if let Some(fatal_err) = self.coordinator.take_fatal_error().await {
-                    let partial = self.coordinator.take_partial_for_abort().await;
-                    if partial.is_some() {
-                        let _ = run.flush_uncommitted_as_aborted(partial).await;
+            match raced {
+                RaceOutcome::Prompt(Ok(raw)) => {
+                    self.connection.barrier(&session_id).await;
+                    if let Some(fatal_err) = self.coordinator.take_fatal_error().await {
+                        let partial = self.coordinator.take_partial_for_abort().await;
+                        if partial.is_some() {
+                            let _ = run.flush_uncommitted_as_aborted(partial).await;
+                        }
+                        break Err(fatal_err);
                     }
-                    Err(fatal_err)
-                } else {
                     let prompt_usage = self.adapter.parse_prompt_usage(raw.get("usage"));
                     let stop_reason = serde_json::from_value::<PromptResponse>(raw)
                         .map(|res| res.stop_reason)
                         .unwrap_or(AcpStopReason::EndTurn);
 
                     if stop_reason == AcpStopReason::Cancelled || cancel.is_cancelled() {
-                        self.abort_run(&run, cancel.reason().unwrap_or(CancelReason::User))
-                            .await
-                    } else {
-                        self.coordinator
-                            .finish_turn(map_stop_reason(stop_reason), prompt_usage)
-                            .await?;
-                        Ok(RunOutcome::Done)
+                        break self
+                            .abort_run(&run, cancel.reason().unwrap_or(CancelReason::User))
+                            .await;
                     }
-                }
-            }
-            RaceOutcome::Prompt(Err(err)) => {
-                self.connection.barrier(&self.acp_session_id).await;
-                if let Some(fatal_err) = self.coordinator.take_fatal_error().await {
-                    let partial = self.coordinator.take_partial_for_abort().await;
-                    if partial.is_some() {
-                        let _ = run.flush_uncommitted_as_aborted(partial).await;
-                    }
-                    Err(fatal_err)
-                } else if cancel.is_cancelled() {
-                    self.abort_run(&run, cancel.reason().unwrap_or(CancelReason::User))
+
+                    if self.bridge.take_continuation_requested() && !run.end_run_requested() {
+                        if let Err(err) = self.coordinator.flush_open_round().await {
+                            break Err(err);
+                        }
+                        let continuation_blocks = match build_continuation_blocks(
+                            &self.bridge,
+                            &run,
+                            self.supports_image,
+                        )
                         .await
-                } else {
+                        {
+                            Ok(blocks) => blocks,
+                            Err(err) => break Err(err),
+                        };
+                        if !continuation_blocks.is_empty() {
+                            next_prompt_blocks = continuation_blocks;
+                            continue;
+                        }
+                    }
+
+                    break match self
+                        .coordinator
+                        .finish_turn(map_stop_reason(stop_reason), prompt_usage)
+                        .await
+                    {
+                        Ok(()) => Ok(RunOutcome::Done),
+                        Err(err) => Err(err),
+                    };
+                }
+                RaceOutcome::Prompt(Err(err)) => {
+                    self.connection.barrier(&session_id).await;
+                    if let Some(fatal_err) = self.coordinator.take_fatal_error().await {
+                        let partial = self.coordinator.take_partial_for_abort().await;
+                        if partial.is_some() {
+                            let _ = run.flush_uncommitted_as_aborted(partial).await;
+                        }
+                        break Err(fatal_err);
+                    } else if cancel.is_cancelled() {
+                        break self
+                            .abort_run(&run, cancel.reason().unwrap_or(CancelReason::User))
+                            .await;
+                    } else {
+                        let partial = self.coordinator.take_partial_for_abort().await;
+                        if partial.is_some() {
+                            let _ = run.flush_uncommitted_as_aborted(partial).await;
+                        }
+                        break Err(axo::Error::Completion {
+                            message: err.to_string(),
+                            details: None,
+                        });
+                    }
+                }
+                RaceOutcome::Cancelled => {
+                    let reason = cancel.reason().unwrap_or(CancelReason::User);
+                    active_turn_cancel.cancel();
+                    let _ = self.connection.notify(
+                        "session/cancel",
+                        &CancelNotification::new(session_id.clone()),
+                    );
+                    let grace = match reason {
+                        CancelReason::User => CANCEL_WAIT_USER,
+                        CancelReason::Shutdown => CANCEL_WAIT_SHUTDOWN,
+                    };
+                    let _ = tokio::time::timeout(grace, &mut prompt_fut).await;
+                    self.connection.barrier(&session_id).await;
+                    break self.abort_run(&run, reason).await;
+                }
+                RaceOutcome::FatalAbort => {
+                    active_turn_cancel.cancel();
+                    let _ = self.connection.notify(
+                        "session/cancel",
+                        &CancelNotification::new(session_id.clone()),
+                    );
+                    let _ = tokio::time::timeout(CANCEL_WAIT_SHUTDOWN, &mut prompt_fut).await;
+                    self.connection.barrier(&session_id).await;
+                    let fatal_err =
+                        self.coordinator
+                            .take_fatal_error()
+                            .await
+                            .unwrap_or_else(|| axo::Error::Completion {
+                                message: "ACP round commit failed".into(),
+                                details: None,
+                            });
                     let partial = self.coordinator.take_partial_for_abort().await;
                     if partial.is_some() {
                         let _ = run.flush_uncommitted_as_aborted(partial).await;
                     }
-                    Err(axo::Error::Completion {
-                        message: err.to_string(),
-                        details: None,
-                    })
+                    break Err(fatal_err);
                 }
-            }
-            RaceOutcome::Cancelled => {
-                let reason = cancel.reason().unwrap_or(CancelReason::User);
-                active_turn_cancel.cancel();
-                let _ = self.connection.notify(
-                    "session/cancel",
-                    &CancelNotification::new(self.acp_session_id.clone()),
-                );
-                let grace = match reason {
-                    CancelReason::User => CANCEL_WAIT_USER,
-                    CancelReason::Shutdown => CANCEL_WAIT_SHUTDOWN,
-                };
-                let _ = tokio::time::timeout(grace, &mut prompt_fut).await;
-                self.connection.barrier(&self.acp_session_id).await;
-                self.abort_run(&run, reason).await
-            }
-            RaceOutcome::FatalAbort => {
-                active_turn_cancel.cancel();
-                let _ = self.connection.notify(
-                    "session/cancel",
-                    &CancelNotification::new(self.acp_session_id.clone()),
-                );
-                let _ = tokio::time::timeout(CANCEL_WAIT_SHUTDOWN, &mut prompt_fut).await;
-                self.connection.barrier(&self.acp_session_id).await;
-                let fatal_err = self
-                    .coordinator
-                    .take_fatal_error()
-                    .await
-                    .unwrap_or_else(|| axo::Error::Completion {
-                        message: "ACP round commit failed".into(),
-                        details: None,
-                    });
-                let partial = self.coordinator.take_partial_for_abort().await;
-                if partial.is_some() {
-                    let _ = run.flush_uncommitted_as_aborted(partial).await;
-                }
-                Err(fatal_err)
             }
         };
 
         self.coordinator.end_turn().await;
-        self.bridge.matcher().clear();
+        self.bridge.reset_turn();
         // Reset before cancelling so between-turn MCP calls never observe a stale cancelled token.
         *self
             .turn_cancel
@@ -898,7 +1067,7 @@ impl SessionDriver for AcpDriver {
             .model_config_id
             .clone();
         let req =
-            SetSessionConfigOptionRequest::new(self.acp_session_id.clone(), config_id, model_id);
+            SetSessionConfigOptionRequest::new(self.current_session_id(), config_id, model_id);
         let res: SetSessionConfigOptionResponse = self
             .connection
             .request("session/set_config_option", &req)
@@ -921,7 +1090,7 @@ impl SessionDriver for AcpDriver {
             )
         };
         let req = SetSessionConfigOptionRequest::new(
-            self.acp_session_id.clone(),
+            self.current_session_id(),
             config_id,
             value_id.as_str(),
         );
@@ -949,7 +1118,7 @@ impl SessionDriver for AcpDriver {
             .session_cwd_override
             .clone()
             .unwrap_or_else(|| target_cwd.to_path_buf());
-        let req = ForkSessionRequest::new(self.acp_session_id.clone(), cwd).mcp_servers(Vec::new());
+        let req = ForkSessionRequest::new(self.current_session_id(), cwd).mcp_servers(Vec::new());
         let res: ForkSessionResponse = self
             .connection
             .request("session/fork", &req)
@@ -958,6 +1127,7 @@ impl SessionDriver for AcpDriver {
         let saved = AcpSavedState {
             acp_session_id: res.session_id.0.to_string(),
             session_cwd: self.session_cwd_override.clone(),
+            needs_seed: false,
         };
         serde_json::to_value(saved).map_err(|err| Error::Json(err).into_axo())
     }
@@ -967,7 +1137,7 @@ impl SessionDriver for AcpDriver {
         request: &DriverSideRequest,
         on_delta: Arc<dyn Fn(String) + Send + Sync>,
         cancel: CancellationToken,
-    ) -> Result<DriverSideAnswer, axo::Error> {
+    ) -> Result<DriverAnswer, axo::Error> {
         if !self.supports_fork {
             return Err(axo::Error::UnsupportedByBackend {
                 capability: "side".into(),
@@ -978,9 +1148,8 @@ impl SessionDriver for AcpDriver {
             return Err(axo::Error::SideAborted);
         }
 
-        let fork_req =
-            ForkSessionRequest::new(self.acp_session_id.clone(), self.session_cwd.clone())
-                .mcp_servers(Vec::new());
+        let fork_req = ForkSessionRequest::new(self.current_session_id(), self.session_cwd.clone())
+            .mcp_servers(Vec::new());
         let fork_res: ForkSessionResponse = self
             .connection
             .request("session/fork", &fork_req)
@@ -998,6 +1167,7 @@ impl SessionDriver for AcpDriver {
             let mut text = String::new();
             let mut usage = Usage::default();
             let mut has_usage = false;
+            let mut tracker = UsageTracker::new(adapter.turn_usage_is_cumulative());
             while let Some(item) = side_rx.recv().await {
                 match item {
                     SessionStreamItem::Barrier(ack) => {
@@ -1019,7 +1189,7 @@ impl SessionDriver for AcpDriver {
                                 u.meta.map(Value::Object).as_ref(),
                             );
                             if let Some(turn_usage) = parsed.turn_usage {
-                                usage += &turn_usage;
+                                usage += &tracker.delta(turn_usage);
                                 has_usage = true;
                             }
                         }
@@ -1087,7 +1257,7 @@ impl SessionDriver for AcpDriver {
                         .as_ref()
                         .map(|m| m.id.clone())
                         .or_else(|| request.model_id.clone());
-                    Ok(DriverSideAnswer {
+                    Ok(DriverAnswer {
                         text,
                         usage,
                         model_id,
@@ -1111,24 +1281,64 @@ impl SessionDriver for AcpDriver {
             task.abort();
             let _ = task.await;
         }
-        if self.supports_close {
-            close_session(&self.connection, &side_id, CLOSE_RPC_TIMEOUT).await;
-        }
-        if let Some(hb) = &self.hook_bridge {
-            hb.unregister_conversation(&side_id);
-        }
+        self.retire_session(&side_id).await;
 
         result
+    }
+
+    async fn reset_compacted(&self) -> Result<(), axo::Error> {
+        if !self.capabilities.can_compact {
+            return Err(axo::Error::UnsupportedByBackend {
+                capability: "compact".into(),
+                backend: self.adapter.id().to_owned(),
+            });
+        }
+        let (want_model, want_thinking) = {
+            let cfg = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                cfg.current_model.as_ref().map(|m| m.id.clone()),
+                cfg.current_thinking,
+            )
+        };
+        let mut new_config = ConfigSnapshot::initial(self.adapter.as_ref());
+        let new_id = new_session(
+            &self.connection,
+            self.adapter.as_ref(),
+            &self.cx,
+            &self.agent_info,
+            &self.session_cwd,
+            self.mcp_servers.clone(),
+            &mut new_config,
+        )
+        .await
+        .map_err(Error::into_axo)?;
+
+        let old_id = match self
+            .adopt_session(&new_id, new_config, want_model.as_deref(), want_thinking)
+            .await
+        {
+            Ok(old_id) => old_id,
+            Err(err) => {
+                self.retire_session(&new_id).await;
+                return Err(err);
+            }
+        };
+        // The new conversation is live; retire the old one even if the journal write fails, so
+        // a reopen falls back to a fresh, seeded conversation rather than the pre-compaction one.
+        let saved = self.cx.save_state(self.saved_state_value(), None).await;
+        self.retire_session(&old_id).await;
+        saved
     }
 
     async fn shutdown(&self) {
         let Some(mut live) = self.runtime.lock().await.take() else {
             return;
         };
+        let session_id = self.current_session_id();
 
         // Step 1: Best-effort ACP `session/close`.
         if self.supports_close {
-            close_session(&live.connection, &self.acp_session_id, CLOSE_RPC_TIMEOUT).await;
+            close_session(&live.connection, &session_id, CLOSE_RPC_TIMEOUT).await;
         }
 
         // Steps 2-3: Close stdin EOF, await child exit with grace, escalate to terminate,
@@ -1154,7 +1364,7 @@ impl SessionDriver for AcpDriver {
 
         // Step 5: ONLY AFTER the ACP child process has exited, stop MCP server and HookBridge.
         if let Some(hb) = &live.hook_bridge {
-            hb.unregister_conversation(&self.acp_session_id);
+            hb.unregister_conversation(&session_id);
         }
         live.mcp_server.shutdown().await;
         if let Some(hb) = live.hook_bridge {
@@ -1166,6 +1376,85 @@ impl SessionDriver for AcpDriver {
 enum ConfigTarget<'a> {
     Model(&'a str),
     Thinking(ThinkingLevel),
+}
+
+/// Opens a fresh external conversation and returns its id.
+async fn new_session(
+    connection: &AcpConnection,
+    adapter: &dyn AcpAdapter,
+    cx: &DriverInitContext,
+    agent_info: &AgentVersionInfo,
+    session_cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+    config: &mut ConfigSnapshot,
+) -> Result<String, Error> {
+    let new_meta = adapter
+        .session_new_meta(cx, agent_info)
+        .and_then(value_to_meta);
+    let req = NewSessionRequest::new(session_cwd.to_path_buf())
+        .mcp_servers(mcp_servers)
+        .meta(new_meta);
+    let res: NewSessionResponse = connection.request("session/new", &req).await?;
+    adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
+    if let Some(opts) = &res.config_options {
+        config.apply_options(adapter, opts);
+    }
+    Ok(res.session_id.0.to_string())
+}
+
+/// Selects `want_model` / `want_thinking` on `session_id` and fills the snapshot's current
+/// values. `reapply` sends them even when the agent already reports them, because a resume or
+/// a replacement conversation may have reset them.
+async fn apply_wanted_config(
+    connection: &AcpConnection,
+    adapter: &dyn AcpAdapter,
+    session_id: &str,
+    config: &mut ConfigSnapshot,
+    want_model: Option<&str>,
+    want_thinking: Option<ThinkingLevel>,
+    reapply: bool,
+) -> Result<(), Error> {
+    if let Some(want_model) = want_model {
+        if reapply
+            || config
+                .current_model
+                .as_ref()
+                .is_none_or(|m| m.id != want_model)
+        {
+            apply_config_option(
+                connection,
+                adapter,
+                session_id,
+                config,
+                ConfigTarget::Model(want_model),
+                true,
+            )
+            .await?;
+        }
+        if config.current_model.is_none() {
+            config.current_model = Some(config.resolve_model(adapter, want_model));
+        }
+    } else if config.current_model.is_none() {
+        config.current_model = config.available_models.first().cloned();
+    }
+
+    if let Some(want_thinking) = want_thinking {
+        if reapply || config.current_thinking != Some(want_thinking) {
+            apply_config_option(
+                connection,
+                adapter,
+                session_id,
+                config,
+                ConfigTarget::Thinking(want_thinking),
+                true,
+            )
+            .await?;
+        }
+        if config.current_thinking.is_none() {
+            config.current_thinking = Some(want_thinking);
+        }
+    }
+    Ok(())
 }
 
 async fn apply_config_option(
@@ -1285,18 +1574,17 @@ async fn open_or_resume_session(
         }
     }
 
-    let new_meta = adapter
-        .session_new_meta(cx, agent_info)
-        .and_then(value_to_meta);
-    let req = NewSessionRequest::new(session_cwd.to_path_buf())
-        .mcp_servers(mcp_servers)
-        .meta(new_meta);
-    let res: NewSessionResponse = connection.request("session/new", &req).await?;
-    adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
-    if let Some(opts) = &res.config_options {
-        config_snapshot.apply_options(adapter, opts);
-    }
-    Ok((res.session_id.0.to_string(), false))
+    let id = new_session(
+        connection,
+        adapter,
+        cx,
+        agent_info,
+        session_cwd,
+        mcp_servers,
+        config_snapshot,
+    )
+    .await?;
+    Ok((id, false))
 }
 
 fn build_exec_spec(launch: &crate::adapter::AcpLaunchSpec) -> ExecSpec {
@@ -1326,36 +1614,79 @@ fn value_to_meta(value: Value) -> Option<Meta> {
     }
 }
 
+async fn build_continuation_blocks(
+    bridge: &AcpRunBridge,
+    run: &DriverRun,
+    supports_image: bool,
+) -> Result<Vec<ContentBlock>, axo::Error> {
+    let mut out = Vec::new();
+    let payloads = bridge.take_pending_tool_payloads();
+    if !payloads.is_empty() {
+        out.push(ContentBlock::Text(TextContent::new(
+            "[Output/media returned by your tool call(s) above is attached below. Continue completing the user request.]",
+        )));
+        let multiple = payloads.len() > 1;
+        for payload in payloads {
+            if multiple {
+                out.push(ContentBlock::Text(TextContent::new(format!(
+                    "[{} output]",
+                    payload.tool_name
+                ))));
+            }
+            push_user_blocks(&mut out, &payload.blocks, supports_image);
+        }
+    }
+
+    let image_steer_ids: Vec<String> = run
+        .peek_mid_turn()
+        .steers
+        .iter()
+        .filter(|msg| is_image_steer(msg))
+        .filter_map(|msg| msg.id.clone())
+        .collect();
+    if !image_steer_ids.is_empty() {
+        let acked = run
+            .ack_mid_turn(MidTurnAck {
+                steer_ids: image_steer_ids,
+                latch_setup: false,
+                take_deliveries: false,
+            })
+            .await?;
+        out.extend(build_prompt_blocks(&acked, supports_image));
+    }
+    Ok(out)
+}
+
 fn build_prompt_blocks(input: &[QueuedMessage], supports_image: bool) -> Vec<ContentBlock> {
     let mut out = Vec::new();
     for queued in input {
-        let blocks: &[UserBlock] = match &queued.message {
-            AgentMessage::Llm(Message::User(user)) => &user.content,
-            AgentMessage::Custom(custom) => &custom.content,
-            _ => continue,
-        };
-        for block in blocks {
-            match block {
-                UserBlock::Text { text } if !text.is_empty() => {
-                    out.push(ContentBlock::Text(TextContent::new(text.clone())));
-                }
-                UserBlock::Text { .. } => {}
-                UserBlock::Image { data, mime_type } => {
-                    if supports_image {
-                        out.push(ContentBlock::Image(ImageContent::new(
-                            data.as_ref(),
-                            mime_type.clone(),
-                        )));
-                    } else {
-                        out.push(ContentBlock::Text(TextContent::new(
-                            "[image omitted: ACP agent does not advertise image prompt support]",
-                        )));
-                    }
-                }
+        push_user_blocks(&mut out, queued_user_blocks(queued), supports_image);
+    }
+    out
+}
+
+/// Appends `blocks` as ACP prompt content, skipping empty text and replacing images with a
+/// notice when the agent does not accept image prompts.
+fn push_user_blocks(out: &mut Vec<ContentBlock>, blocks: &[UserBlock], supports_image: bool) {
+    for block in blocks {
+        match block {
+            UserBlock::Text { text } if !text.is_empty() => {
+                out.push(ContentBlock::Text(TextContent::new(text.clone())));
+            }
+            UserBlock::Text { .. } => {}
+            UserBlock::Image { data, mime_type } if supports_image => {
+                out.push(ContentBlock::Image(ImageContent::new(
+                    data.as_ref(),
+                    mime_type.clone(),
+                )));
+            }
+            UserBlock::Image { .. } => {
+                out.push(ContentBlock::Text(TextContent::new(
+                    "[image omitted: ACP agent does not advertise image prompt support]",
+                )));
             }
         }
     }
-    out
 }
 
 fn format_side_prompt(request: &DriverSideRequest) -> String {

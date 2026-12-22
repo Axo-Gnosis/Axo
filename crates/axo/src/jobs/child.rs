@@ -16,6 +16,19 @@ use super::{ChildProgress, JobId};
 
 pub(crate) const TURN_BUDGET: &str = "turn_budget";
 
+/// The notice a child gets once its run used `limit` turns; `has_output` when it must yield.
+pub(crate) fn turn_budget_wrap_up(limit: u32, has_output: bool) -> String {
+    if has_output {
+        format!(
+            "Turn budget exhausted: this run used its {limit} turns. Tool calls other than yield are no longer executed. Call yield now with your best final result."
+        )
+    } else {
+        format!(
+            "Turn budget exhausted: this run used its {limit} turns. Tool calls are no longer executed. Reply now with your final answer: what you completed, what remains, and what your parent needs to continue."
+        )
+    }
+}
+
 pub(crate) struct ChildRun {
     pub(crate) session_id: String,
     pub(crate) call_id: Option<String>,

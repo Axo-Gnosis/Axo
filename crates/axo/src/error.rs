@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use axo_macros::expose;
 
+use crate::session::RequestedTarget;
+
 /// Data reported by a terminal completion error, including any billed usage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -129,7 +131,13 @@ pub enum Error {
     UnsupportedByBackend { capability: String, backend: String },
     /// Switching between backends (e.g. native vs external driver, or two drivers) mid-session.
     #[error("Cannot switch backend mid-session from {from} to {to}")]
-    CrossBackendSwitch { from: String, to: String },
+    CrossBackendSwitch {
+        from: String,
+        to: String,
+        /// The model that was asked for, ready for `Session::handoff`; `None` when creating or
+        /// opening a session on a backend it does not have.
+        target: Option<RequestedTarget>,
+    },
     /// No `SessionDriverFactory` is registered under this driver id.
     #[error("Session driver not found: {0}")]
     DriverNotFound(String),

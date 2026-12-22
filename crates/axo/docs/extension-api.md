@@ -120,6 +120,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | SESSION_REGISTRATIONS::set_layer | replaces a host composition layer; extensions register through their manifest |
 | SESSION_REGISTRATIONS::remove_layer | removes a host composition layer; extensions register through their manifest |
 | SESSION_FORK::fork | lifecycle belongs to the host |
+| SESSION_HANDOFF::handoff | lifecycle belongs to the host |
 | SESSION_DELIVERY::prompt | records caller provenance; see the wire method |
 | SESSION_DELIVERY::prompt_with | records caller provenance; see the wire method |
 | SESSION_DELIVERY::steer | records caller provenance; see the wire method |

@@ -1602,7 +1602,12 @@ async fn invalid_yield_arguments_leave_the_mode_active() {
         })
         .expect("invalid yield result");
     assert!(result.is_error);
-    assert_eq!(result.tool_name, "yield");
+    // Wire transcript carries the assistant's call name; journal preserves the routed tool name.
+    assert_eq!(result.tool_name, "call");
+    assert_eq!(
+        only_result(&journal(&session), "invalid-plan")["toolName"],
+        "yield"
+    );
     let text = result
         .content
         .iter()

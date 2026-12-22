@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use axo::{
-    DeliveryMode, DriverInitContext, DriverModel, DriverRun, GuidanceOptions, SessionCapabilities,
-    SessionGuidance, SessionToolInfo,
+    DeliveryMode, DriverInitContext, DriverModel, DriverRun, GuidanceOptions, PendingMidTurn,
+    SessionCapabilities, SessionGuidance, SessionToolInfo,
 };
-use axo_ai::{AccountUsage, JsonMap, Usage};
+use axo_agent::{AgentMessage, QueuedMessage};
+use axo_ai::{JsonMap, Message, Usage, UserBlock};
 use axo_mcp::server::{CallIdResolver, McpServerOptions};
 use serde_json::Value;
 use uuid::Uuid;
@@ -291,6 +292,30 @@ fn pop_matching(
         .and_then(|pos| queue.remove(pos))
 }
 
+/// Tool output stashed for delivery via a hidden ACP `session/prompt` continuation.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingToolPayload {
+    pub(crate) tool_name: String,
+    pub(crate) blocks: Vec<UserBlock>,
+}
+
+/// User-visible content blocks of a queued user or custom message; empty for anything else.
+pub(crate) fn queued_user_blocks(msg: &QueuedMessage) -> &[UserBlock] {
+    match &msg.message {
+        AgentMessage::Llm(Message::User(user)) => &user.content,
+        AgentMessage::Custom(custom) => &custom.content,
+        _ => &[],
+    }
+}
+
+/// An acknowledgeable steer carrying an image, which only a fresh `session/prompt` can deliver.
+pub(crate) fn is_image_steer(msg: &QueuedMessage) -> bool {
+    msg.id.is_some()
+        && queued_user_blocks(msg)
+            .iter()
+            .any(|b| matches!(b, UserBlock::Image { .. }))
+}
+
 /// Live bridge owned by [`crate::client::AcpDriver`] and handed to a [`HookBridge`] for the
 /// active main conversation.
 pub struct AcpRunBridge {
@@ -298,6 +323,8 @@ pub struct AcpRunBridge {
     flusher: Mutex<Option<Arc<dyn RoundFlusher>>>,
     matcher: Arc<CallMatcher>,
     setup_dirty: AtomicBool,
+    pending_payloads: Mutex<Vec<PendingToolPayload>>,
+    continuation_requested: AtomicBool,
 }
 
 impl AcpRunBridge {
@@ -307,6 +334,8 @@ impl AcpRunBridge {
             flusher: Mutex::new(None),
             matcher: Arc::new(CallMatcher::default()),
             setup_dirty: AtomicBool::new(false),
+            pending_payloads: Mutex::new(Vec::new()),
+            continuation_requested: AtomicBool::new(false),
         }
     }
 
@@ -373,6 +402,59 @@ impl AcpRunBridge {
         self.setup_dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Stashes tool output blocks (images or oversized text) to attach on a continuation prompt.
+    pub(crate) fn push_pending_tool_payload(&self, tool_name: String, blocks: Vec<UserBlock>) {
+        if blocks.is_empty() {
+            return;
+        }
+        self.pending_payloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(PendingToolPayload { tool_name, blocks });
+    }
+
+    /// Decides, before the next model invocation, whether the active `session/prompt` must pause
+    /// so a continuation prompt can deliver stashed tool payloads or an image-bearing steer in
+    /// `pending`. When it returns `true` the request is latched: the hook bridge must then end
+    /// the current prompt, and the driver sends the continuation once it returns.
+    pub fn request_continuation(&self, pending: &PendingMidTurn) -> bool {
+        let wanted = !self
+            .pending_payloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+            || pending.steers.iter().any(is_image_steer);
+        if wanted {
+            self.continuation_requested.store(true, Ordering::Release);
+        }
+        wanted
+    }
+
+    /// Drains queued tool output payloads in call order.
+    pub(crate) fn take_pending_tool_payloads(&self) -> Vec<PendingToolPayload> {
+        std::mem::take(
+            &mut *self
+                .pending_payloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Clears per-turn state: correlated call ids, stashed payloads, and a latched continuation.
+    pub(crate) fn reset_turn(&self) {
+        self.matcher.clear();
+        self.pending_payloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.continuation_requested.store(false, Ordering::Release);
+    }
+
+    /// Atomically reads and clears the continuation-requested flag.
+    pub(crate) fn take_continuation_requested(&self) -> bool {
+        self.continuation_requested.swap(false, Ordering::AcqRel)
+    }
+
     /// Returns the built-in FIFO [`CallIdResolver`] fed by [`Self::enqueue_pre_tool_use`] and
     /// ACP `tool_call` notifications.
     pub fn call_id_resolver(&self) -> Arc<dyn CallIdResolver> {
@@ -381,6 +463,12 @@ impl AcpRunBridge {
 }
 
 /// Optional adapter-provided hook server bridging external harness lifecycle hooks into `axo`.
+///
+/// Tool-payload offload ([`AcpAdapter::deliver_tool_images_via_prompt`],
+/// [`AcpAdapter::mcp_inline_text_limit`]) is enabled only with a hook bridge, and relies on it:
+/// before each model invocation after the first, the bridge must call
+/// [`AcpRunBridge::request_continuation`] and, when it returns `true`, end the current
+/// `session/prompt`. Otherwise stashed payloads are never delivered.
 #[async_trait]
 pub trait HookBridge: Send + Sync {
     /// Environment variables injected into the ACP subprocess (e.g. `AXO_BRIDGE_URL`, token).
@@ -422,8 +510,13 @@ pub trait AcpAdapter: Send + Sync {
         Ok(self.models())
     }
 
-    async fn usage(&self) -> Result<Option<AccountUsage>, axo::Error> {
-        Ok(None)
+    /// Deletes whatever the agent keeps for one external conversation that `axo` no longer uses:
+    /// a finished side fork, the conversation retired by compaction, a new conversation abandoned
+    /// by a failed compaction, or the conversation of a deleted `axo` session. Called after
+    /// `session/close` (when supported); errors are logged, except from
+    /// [`axo::SessionDriverFactory::delete_session`], which returns them.
+    async fn discard_session(&self, _external_session_id: &str) -> Result<(), axo::Error> {
+        Ok(())
     }
 
     async fn start_hook_bridge(
@@ -446,6 +539,28 @@ pub trait AcpAdapter: Send + Sync {
         opts
     }
 
+    /// Deliver tool-returned images via a hidden ACP `session/prompt` continuation.
+    fn deliver_tool_images_via_prompt(&self) -> bool {
+        false
+    }
+
+    /// Maximum inline UTF-8 byte count sent back over MCP before routing tool output via a
+    /// hidden ACP `session/prompt` continuation.
+    fn mcp_inline_text_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether `usage_update` / `PromptResponse.usage` totals are cumulative across rounds of
+    /// one `session/prompt` wave and should be diffed per round.
+    fn turn_usage_is_cumulative(&self) -> bool {
+        false
+    }
+
+    /// Whether this adapter supports manual compaction (`SessionDriver::reset_compacted`).
+    fn supports_compaction(&self) -> bool {
+        false
+    }
+
     fn capabilities(
         &self,
         supports_fork: bool,
@@ -455,7 +570,7 @@ pub trait AcpAdapter: Send + Sync {
         SessionCapabilities {
             can_prompt: true,
             can_steer_mid_turn: has_hook_bridge,
-            can_compact: false,
+            can_compact: self.supports_compaction(),
             can_shake: false,
             can_navigate: false,
             can_fork_leaf: supports_fork,
@@ -482,6 +597,14 @@ pub trait AcpAdapter: Send + Sync {
         _agent_info: &AgentVersionInfo,
     ) -> Option<Value> {
         None
+    }
+
+    /// Whether [`Self::session_new_meta`] already carries
+    /// [`DriverInitContext::compacted_context`] into a fresh external conversation. When `false`
+    /// (the default) and that context is present, the driver prepends it as a text block to the
+    /// first `session/prompt` of each fresh conversation; it is never journaled as user text.
+    fn seeds_context_in_session_meta(&self) -> bool {
+        false
     }
 
     fn unwrap_tool_call(&self, title: &str, raw_input: Option<&Value>) -> Option<ParsedToolCall> {

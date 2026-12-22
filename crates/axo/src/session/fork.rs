@@ -140,43 +140,9 @@ impl Session {
         header.backend = self.hooks.backend.clone();
         let session_id = header.id.clone();
         let mut writer = self.inherited.store.create(header).await?;
-        let parent_dir = self.hooks.path.with_extension("");
-        let child_dir = writer.path().with_extension("");
-        // The blobs the fork's path references: its file changes and read snapshots stay reviewable.
-        let mut snapshots = HashSet::new();
-        let add_change = |snapshots: &mut HashSet<String>, change: &tools::FileChange| {
-            for blob in change.before.iter().chain(&change.after) {
-                if blob.omitted.is_none() {
-                    snapshots.insert(blob.sha256.clone());
-                }
-            }
-        };
-        let add_records = |snapshots: &mut HashSet<String>, records: &[tools::FileRecord]| {
-            for record in records {
-                if let Some(ledger) = &record.ledger {
-                    snapshots.insert(ledger.sha256.clone());
-                }
-                if let Some(change) = &record.change {
-                    add_change(snapshots, change);
-                }
-            }
-        };
-        for entry in &path {
-            let records = entry.file_records();
-            if !records.is_empty() {
-                add_records(&mut snapshots, &records);
-            }
-            if let Entry::FileRestore { changes, .. } = &**entry {
-                for change in changes {
-                    add_change(&mut snapshots, change);
-                }
-            }
-        }
-        copy_for_fork(
-            &parent_dir,
-            &child_dir,
-            self.hooks.tools.schemes.artifacts().live(),
-            snapshots,
+        self.copy_side_files(
+            &writer.path().with_extension(""),
+            path.iter().map(|entry| &**entry),
         )
         .await;
         let mut entries = Vec::with_capacity(path.len() + 2);
@@ -185,52 +151,8 @@ impl Session {
         }
         // A run open at the fork point continues nowhere: close it so opening the fork
         // does not try to recover it.
-        let fork_projection = project(&entries, None);
-        let open = match model.as_ref().and_then(ActiveModel::as_registry) {
-            Some(native_model) => {
-                match plan_recovery(&entries, &fork_projection, native_model, &|_| Replay::Never) {
-                    RecoveryPlan::None | RecoveryPlan::Requeue { .. } => None,
-                    RecoveryPlan::Finish {
-                        run_id,
-                        outcome,
-                        reason,
-                        ..
-                    } => Some((run_id, outcome, reason)),
-                    RecoveryPlan::Park { run_id, .. }
-                    | RecoveryPlan::Resume { run_id, .. }
-                    | RecoveryPlan::RecoverResponse { run_id, .. } => Some((
-                        run_id,
-                        store::RunOutcome::Interrupted,
-                        Some("fork".to_owned()),
-                    )),
-                }
-            }
-            None => open_run(&entries, &fork_projection).map(|(_, run_id)| {
-                (
-                    run_id.clone(),
-                    store::RunOutcome::Interrupted,
-                    Some("fork".to_owned()),
-                )
-            }),
-        };
-        if let Some((run_id, outcome, reason)) = open {
-            let parent = entries
-                .last()
-                .and_then(|last| last.entry.id())
-                .map(|id| EntryId(id.to_owned()));
-            let id = EntryId::generate(|id| entries.iter().any(|seq| seq.entry.id() == Some(id)));
-            entries.push(
-                writer
-                    .append(Entry::RunEnd {
-                        base: EntryBase::new(id, parent),
-                        usage: Some(store::run_usage(&entries, &run_id)),
-                        run_id,
-                        outcome,
-                        reason,
-                        queued: Vec::new(),
-                    })
-                    .await?,
-            );
+        if let Some(entry) = close_open_run(&entries, model.as_ref(), "fork") {
+            entries.push(writer.append(entry).await?);
         }
         let driver_resume = if let Some((driver, state)) = forked_driver_state {
             let parent = entries
@@ -277,6 +199,106 @@ impl Session {
         .await?;
         Ok(Fork { session, editable })
     }
+
+    /// Copies this session's side files into `child_dir`, the new session holding a copy of
+    /// `entries`: artifacts, scratch files, and the blobs those entries reference, so their
+    /// file changes and read snapshots stay reviewable.
+    pub(super) async fn copy_side_files(
+        &self,
+        child_dir: &Path,
+        entries: impl Iterator<Item = &Entry>,
+    ) {
+        copy_for_fork(
+            &self.hooks.path.with_extension(""),
+            child_dir,
+            self.hooks.tools.schemes.artifacts().live(),
+            collect_snapshot_hashes(entries),
+        )
+        .await;
+    }
+}
+
+/// Collects the snapshot blob hashes referenced by `entries`.
+fn collect_snapshot_hashes<'a>(entries: impl Iterator<Item = &'a Entry>) -> HashSet<String> {
+    let mut snapshots = HashSet::new();
+    let add_change = |snapshots: &mut HashSet<String>, change: &tools::FileChange| {
+        for blob in change.before.iter().chain(&change.after) {
+            if blob.omitted.is_none() {
+                snapshots.insert(blob.sha256.clone());
+            }
+        }
+    };
+    let add_records = |snapshots: &mut HashSet<String>, records: &[tools::FileRecord]| {
+        for record in records {
+            if let Some(ledger) = &record.ledger {
+                snapshots.insert(ledger.sha256.clone());
+            }
+            if let Some(change) = &record.change {
+                add_change(snapshots, change);
+            }
+        }
+    };
+    for entry in entries {
+        let records = entry.file_records();
+        if !records.is_empty() {
+            add_records(&mut snapshots, &records);
+        }
+        if let Entry::FileRestore { changes, .. } = entry {
+            for change in changes {
+                add_change(&mut snapshots, change);
+            }
+        }
+    }
+    snapshots
+}
+
+/// Returns a closing `Entry::RunEnd` if `entries` ends with an open run.
+pub(super) fn close_open_run(
+    entries: &[SeqEntry],
+    model: Option<&ActiveModel>,
+    interrupted_reason: &str,
+) -> Option<Entry> {
+    let projection = project(entries, None);
+    let (run_id, outcome, reason) = match model.and_then(ActiveModel::as_registry) {
+        Some(native_model) => {
+            match plan_recovery(entries, &projection, native_model, &|_| Replay::Never) {
+                RecoveryPlan::None | RecoveryPlan::Requeue { .. } => None,
+                RecoveryPlan::Finish {
+                    run_id,
+                    outcome,
+                    reason,
+                    ..
+                } => Some((run_id, outcome, reason)),
+                RecoveryPlan::Park { run_id, .. }
+                | RecoveryPlan::Resume { run_id, .. }
+                | RecoveryPlan::RecoverResponse { run_id, .. } => Some((
+                    run_id,
+                    store::RunOutcome::Interrupted,
+                    Some(interrupted_reason.to_owned()),
+                )),
+            }
+        }
+        None => open_run(entries, &projection).map(|(_, run_id)| {
+            (
+                run_id.clone(),
+                store::RunOutcome::Interrupted,
+                Some(interrupted_reason.to_owned()),
+            )
+        }),
+    }?;
+    let parent = entries
+        .last()
+        .and_then(|last| last.entry.id())
+        .map(|id| EntryId(id.to_owned()));
+    let id = EntryId::generate(|id| entries.iter().any(|seq| seq.entry.id() == Some(id)));
+    Some(Entry::RunEnd {
+        base: EntryBase::new(id, parent),
+        usage: Some(store::run_usage(entries, &run_id)),
+        run_id,
+        outcome,
+        reason,
+        queued: Vec::new(),
+    })
 }
 
 /// Copies a session's side files into its fork. Finished artifacts are made read-only and

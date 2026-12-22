@@ -1,5 +1,5 @@
 //! Offline integration tests for `axo-agy-hook`, `AgyHookBridge`, `plugin::stage`,
-//! `prompt::render_append`, and `AgyAdapter`.
+//! and `prompt::render_append`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,13 +19,12 @@ use axo::{
 };
 use axo_acp::{
     AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, BuiltinToolPolicy,
-    ConversationRole, HookBridge, ParsedToolCall, ParsedUsage,
+    ConversationRole, HookBridge,
 };
 use axo_agent::{ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
-use axo_agy::{AgyAdapter, AgyHookBridge, AgyOptions, plugin, prompt};
+use axo_agy::{AgyHookBridge, plugin, prompt};
 use axo_ai::{
-    FileCredentialStore, Models, ModelsConfig, ModelsOptions, ThinkingLevel, ToolCall, Usage,
-    UserBlock,
+    FileCredentialStore, Models, ModelsConfig, ModelsOptions, ThinkingLevel, ToolCall, UserBlock,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -307,125 +306,6 @@ fn prompt_render_append_and_adapter_parsers() {
     assert!(rendered.contains("tool://<name>"));
     assert!(rendered.contains("- deploy (disabled in active mode): Deploy a release"));
     assert!(rendered.contains("<mode_yield mode=\"review\">"));
-
-    // AgyAdapter unwrap_tool_call & parse_usage_update & on_session_meta
-    let dir = tempfile::tempdir().unwrap();
-    let supervisor = axo::ProcessSupervisor::new(axo::Supervision::ProcessGroup);
-    let adapter = AgyAdapter::new(supervisor, AgyOptions::new(dir.path()));
-
-    assert_eq!(adapter.id(), "agy");
-    assert_eq!(adapter.display_name(), "Google Antigravity");
-    assert!(
-        adapter
-            .models()
-            .iter()
-            .any(|m| m.id == "gemini-helium" && m.context_window == Some(1_048_576))
-    );
-    assert!(adapter.models().iter().any(|m| m.id == "claude-opus-5-5"));
-
-    // Object Arguments
-    let unwrapped = adapter
-        .unwrap_tool_call(
-            "call_mcp_tool",
-            Some(&json!({
-                "ServerName": "AXO",
-                "ToolName": "read",
-                "Arguments": { "path": "Cargo.toml" }
-            })),
-        )
-        .expect("unwrap call_mcp_tool object args");
-    assert_eq!(
-        unwrapped,
-        ParsedToolCall {
-            server: Some("axo".into()),
-            tool: "read".into(),
-            arguments: json!({"path": "Cargo.toml"}).as_object().unwrap().clone(),
-        }
-    );
-
-    // Stringified JSON Arguments
-    let unwrapped_str = adapter
-        .unwrap_tool_call(
-            "call_mcp_tool",
-            Some(&json!({
-                "ServerName": "axo",
-                "ToolName": "edit",
-                "Arguments": "{\"path\":\"a.rs\",\"old\":\"1\",\"new\":\"2\"}"
-            })),
-        )
-        .expect("unwrap call_mcp_tool string args");
-    assert_eq!(unwrapped_str.server.as_deref(), Some("axo"));
-    assert_eq!(unwrapped_str.tool, "edit");
-    assert_eq!(unwrapped_str.arguments["path"], "a.rs");
-
-    // Foreign MCP server keeps its own server name
-    let foreign = adapter
-        .unwrap_tool_call(
-            "call_mcp_tool",
-            Some(&json!({
-                "ServerName": "other",
-                "ToolName": "read",
-                "Arguments": {}
-            })),
-        )
-        .expect("unwrap foreign");
-    assert_eq!(foreign.server.as_deref(), Some("other"));
-
-    // `MCP Tool <name>` title
-    let mcp_title = adapter
-        .unwrap_tool_call("MCP Tool bash", Some(&json!({"command": "echo hi"})))
-        .expect("unwrap MCP Tool title");
-    assert_eq!(mcp_title.server.as_deref(), Some("axo"));
-    assert_eq!(mcp_title.tool, "bash");
-    assert_eq!(mcp_title.arguments["command"], "echo hi");
-
-    // Non-MCP built-in returns None
-    assert!(
-        adapter
-            .unwrap_tool_call("run_command", Some(&json!({"CommandLine": "ls"})))
-            .is_none()
-    );
-
-    // Usage update parsing
-    let usage = adapter.parse_usage_update(
-        12_345,
-        1_048_576,
-        Some(&json!({
-            "antigravity": {
-                "turnUsage": {
-                    "inputTokens": 1000,
-                    "outputTokens": 250,
-                    "cachedReadTokens": 400,
-                    "cachedWriteTokens": 50,
-                    "thoughtTokens": 120,
-                    "totalTokens": 1820
-                }
-            }
-        })),
-    );
-    assert_eq!(
-        usage,
-        ParsedUsage {
-            used: Some(12_345),
-            window: Some(1_048_576),
-            turn_usage: Some(Usage {
-                input: 1000,
-                output: 250,
-                cache_read: 400,
-                cache_write: 50,
-                cache_write_1h: None,
-                reasoning: Some(120),
-                total_tokens: 1820,
-                cost: None,
-            }),
-        }
-    );
-
-    // Session meta plan caching
-    adapter.on_session_meta(Some(&json!({
-        "antigravity": { "tier": { "name": "Google AI Pro" } }
-    })));
-    assert_eq!(adapter.cached_plan().as_deref(), Some("Google AI Pro"));
 }
 
 // ============================================================================
@@ -727,29 +607,7 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
     assert_eq!(deny_foreign["decision"], "deny");
     assert_eq!(deny_builtin["decision"], "deny");
 
-    // 4. Queue an image-bearing steer alongside the text steer: PreInvocation must inject
-    // ONLY the text steer, keep the image steer queued, survive idempotent retries, and ACK
-    // on invocationNum 2.
-    let tiny_png = base64::Engine::decode(
-        &base64::engine::general_purpose::STANDARD,
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-    )
-    .expect("valid 1x1 PNG");
-    session
-        .steer(PromptInput {
-            parts: vec![
-                PromptPart::Text {
-                    text: "look at this image".into(),
-                },
-                PromptPart::Content {
-                    name: "dot.png".into(),
-                    bytes: tiny_png,
-                },
-            ],
-        })
-        .await
-        .unwrap();
-
+    // 4. Text-only steer survives idempotent retries and ACKs on invocationNum 2.
     let env_clone = hook_env.clone();
     let (inv1_first, inv1_retry, inv2) = tokio::task::spawn_blocking(move || {
         let inv1_first = run_hook_binary(
@@ -777,6 +635,46 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
     );
     assert_eq!(inv1_retry, inv1_first);
     assert_eq!(inv2, json!({}));
+
+    // 4b. Queue an image-bearing steer: invocationNum 0 does NOT terminate, while
+    // invocationNum > 0 terminates to deliver it via ACP prompt continuation.
+    let tiny_png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    )
+    .expect("valid 1x1 PNG");
+    session
+        .steer(PromptInput {
+            parts: vec![
+                PromptPart::Text {
+                    text: "look at this image".into(),
+                },
+                PromptPart::Content {
+                    name: "dot.png".into(),
+                    bytes: tiny_png,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let env_clone = hook_env.clone();
+    let (inv0_image, inv3_image) = tokio::task::spawn_blocking(move || {
+        let inv0_image = run_hook_binary(
+            "PreInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":0}"#,
+        );
+        let inv3_image = run_hook_binary(
+            "PreInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":3}"#,
+        );
+        (inv0_image, inv3_image)
+    })
+    .await
+    .unwrap();
+    assert_eq!(inv0_image, json!({}));
+    assert_eq!(inv3_image, json!({ "terminationBehavior": "terminate" }));
 
     // 5. Stop returns `continue` when a late text steer arrives, but `{}` on
     // `continuationActive: true` or `TERMINAL_CUSTOM_HOOK`.

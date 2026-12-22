@@ -427,7 +427,17 @@ impl Settings {
                         thinking: None,
                         tier: None,
                     }),
-                    None => Err(Error::ModelBlocked { model, role, by }),
+                    None => match model
+                        .split_once('/')
+                        .and_then(|(driver, id)| drivers.find_model(driver, id))
+                    {
+                        Some(dm) => Ok(TargetChoice {
+                            target: Some(ActiveModel::Driver(dm)),
+                            thinking: None,
+                            tier: None,
+                        }),
+                        None => Err(Error::ModelBlocked { model, role, by }),
+                    },
                 }
             }
             result => result,
@@ -515,6 +525,14 @@ fn plain_target(
                 .flatten()
         })
     }) {
+        let by = models.policy_blockers(&model.driver, &model.id);
+        if !by.is_empty() {
+            return Err(Error::ModelBlocked {
+                model: model.selector(),
+                role: None,
+                by,
+            });
+        }
         return Ok(TargetChoice {
             target: Some(ActiveModel::Driver(model)),
             thinking: suffixes.thinking,

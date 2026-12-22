@@ -998,7 +998,9 @@ export type CompactionReason =
 /**  Context crossed the automatic compaction threshold. */
 "threshold" | 
 /**  Overflow recovery after a context-pressure response. */
-"overflow";
+"overflow" | 
+/**  `Session::handoff` seeding an external driver with the copied conversation. */
+"handoff";
 
 export type CompactionSettings = CompactionSettings_Serialize | CompactionSettings_Deserialize;
 
@@ -3277,7 +3279,8 @@ export type ModeRestore = ModeRestore_Serialize | ModeRestore_Deserialize;
 export type ModeRestore_Deserialize = {
 	provider: string,
 	modelId: string,
-	thinkingLevel: ThinkingLevel,
+	/**  Absent when the backend had no thinking level selected. */
+	thinkingLevel?: ThinkingLevel | null,
 	serviceTier?: ServiceTier,
 };
 
@@ -3285,7 +3288,8 @@ export type ModeRestore_Deserialize = {
 export type ModeRestore_Serialize = {
 	provider: string,
 	modelId: string,
-	thinkingLevel: ThinkingLevel,
+	/**  Absent when the backend had no thinking level selected. */
+	thinkingLevel?: ThinkingLevel,
 	serviceTier: ServiceTier,
 };
 
@@ -4391,6 +4395,32 @@ export type RequestSetup_Serialize = {
 	serviceTier: ServiceTier | null,
 };
 
+/**
+ *  A model selection a session could not apply. A host passes it to
+ *  [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
+ */
+export type RequestedTarget = RequestedTarget_Serialize | RequestedTarget_Deserialize;
+
+/**
+ *  A model selection a session could not apply. A host passes it to
+ *  [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
+ */
+export type RequestedTarget_Deserialize = {
+	/**  The resolved `provider/model` or `driver/model` selector, without suffixes. */
+	selector: string,
+	thinking?: ThinkingLevel | null,
+};
+
+/**
+ *  A model selection a session could not apply. A host passes it to
+ *  [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
+ */
+export type RequestedTarget_Serialize = {
+	/**  The resolved `provider/model` or `driver/model` selector, without suffixes. */
+	selector: string,
+	thinking: ThinkingLevel | null,
+};
+
 /**  A file whose disk state drifted from `expected` before restoring. */
 export type RestoreConflict = RestoreConflict_Serialize | RestoreConflict_Deserialize;
 
@@ -4483,6 +4513,27 @@ export type RestoreTarget =
 /**  Remove the file from disk (for example, reverting a file a turn created). */
 { type: "delete" };
 
+/**  What accepting a mode result left for the host to do. */
+export type ResultAccepted = ResultAccepted_Serialize | ResultAccepted_Deserialize;
+
+/**  What accepting a mode result left for the host to do. */
+export type ResultAccepted_Deserialize = {
+	/**
+	 *  The selection the mode should have restored, when its model is on another backend.
+	 *  The session stays on its current model; `Session::handoff` continues on this one.
+	 */
+	restoreSkipped?: RequestedTarget_Deserialize | null,
+};
+
+/**  What accepting a mode result left for the host to do. */
+export type ResultAccepted_Serialize = {
+	/**
+	 *  The selection the mode should have restored, when its model is on another backend.
+	 *  The session stays on its current model; `Session::handoff` continues on this one.
+	 */
+	restoreSkipped: RequestedTarget_Serialize | null,
+};
+
 /**  How a pending mode result review ended. */
 export type ResultResolution = 
 /**  `Session::accept_result`. */
@@ -4550,6 +4601,19 @@ export type ScriptExit = { type: "returned" } |
 /**  The script threw, or its result could not be recorded. */
 { type: "failed" } | { type: "timedOut"; afterSecs: number | null } | { type: "killed"; by: Killer } | { type: "aborted" } | { type: "interrupted" };
 
+/**  One part of a mode's or keyword's selector that was not applied. */
+export type SelectionSkip = SelectionSkip_Serialize | SelectionSkip_Deserialize;
+
+/**  One part of a mode's or keyword's selector that was not applied. */
+export type SelectionSkip_Deserialize = { kind: "model"; requested: RequestedTarget_Deserialize; reason: SkipReason } | 
+/**  This backend cannot switch the service tier. */
+{ kind: "tier" };
+
+/**  One part of a mode's or keyword's selector that was not applied. */
+export type SelectionSkip_Serialize = { kind: "model"; requested: RequestedTarget_Serialize; reason: SkipReason } | 
+/**  This backend cannot switch the service tier. */
+{ kind: "tier" };
+
 export type SendIdentity = { type: "submission"; id: string } | { type: "message"; id: string };
 
 export type SendKind = "note" | "steer" | "followUp" | "mail";
@@ -4608,6 +4672,12 @@ export type SessionAcceptResultArgs_Serialize = {
 	callId: string,
 	options: AcceptResultOptions_Serialize,
 };
+
+export type SessionAcceptResultResult = SessionAcceptResultResult_Serialize | SessionAcceptResultResult_Deserialize;
+
+export type SessionAcceptResultResult_Deserialize = ResultAccepted_Deserialize;
+
+export type SessionAcceptResultResult_Serialize = ResultAccepted_Serialize;
 
 export type SessionAffinityFormat = "openai" | "openai-nosession" | "openrouter";
 
@@ -4841,7 +4911,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side" | "selectionKept";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -4912,6 +4982,14 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 { type: "side"; value: {
 	id: string,
 	update: SideUpdate_Deserialize,
+} } | 
+/**
+ *  A mode or keyword change kept the current model, or part of its setup, instead of
+ *  applying what `skipped` lists.
+ */
+{ type: "selectionKept"; value: {
+	cause: ChangeCause,
+	skipped: SelectionSkip_Deserialize[],
 } };
 
 export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serialize } | 
@@ -4983,6 +5061,14 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 { type: "side"; value: {
 	id: string,
 	update: SideUpdate_Serialize,
+} } | 
+/**
+ *  A mode or keyword change kept the current model, or part of its setup, instead of
+ *  applying what `skipped` lists.
+ */
+{ type: "selectionKept"; value: {
+	cause: ChangeCause,
+	skipped: SelectionSkip_Serialize[],
 } };
 
 export type SessionFileLedgerResult = { [key in string]: string };
@@ -5944,6 +6030,13 @@ export type Skill_Serialize = {
 	/**  Who supplied it in code; `None` for a skill read from a definition root. */
 	origin: string | null,
 };
+
+/**  Why a requested model was skipped. */
+export type SkipReason = 
+/**  The model runs on another backend: `native` or a driver id. */
+{ kind: "crossBackend"; to: string } | 
+/**  This backend cannot switch models. */
+{ kind: "unsupported" };
 
 /**
  *  One side of a change, stored under `sha256` in the session's `SnapshotStore` unless
@@ -7406,6 +7499,7 @@ export interface Session {
   // withheld: setLayer — replaces a host composition layer; extensions register through their manifest
   // withheld: removeLayer — removes a host composition layer; extensions register through their manifest
   // withheld: fork — lifecycle belongs to the host
+  // withheld: handoff — lifecycle belongs to the host
   // withheld: prompt — records caller provenance; see the wire method
   // withheld: promptWith — records caller provenance; see the wire method
   // withheld: steer — records caller provenance; see the wire method
@@ -7532,7 +7626,7 @@ export interface Session {
    * error after the mode change was written (a failed setup latch or follow-up) leaves the
    * result accepted: check `LiveSnapshot::pending_result` to tell the two apart.
    */
-  acceptResult(callId: SessionAcceptResultArgs_Deserialize["callId"], options: SessionAcceptResultArgs_Deserialize["options"], signal?: AbortSignal): Promise<void>;
+  acceptResult(callId: SessionAcceptResultArgs_Deserialize["callId"], options: SessionAcceptResultArgs_Deserialize["options"], signal?: AbortSignal): Promise<SessionAcceptResultResult_Serialize>;
   /**
    * Renders a discovered skill with command arguments, including skills hidden from the model.
    */

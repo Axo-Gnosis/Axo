@@ -1,43 +1,23 @@
-//! Lazy, idle-reaped warm `agy acp --agent axo-search` web-search worker and `axo::HostTool`.
+//! The web-search request types and the [`axo::HostTool`] returned by [`crate::Agy::search_tool`].
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use axo::exec::host::{ExecSpec, Process};
-use axo::{EnvMap, Exposure, HostTool, ProcessSupervisor, ToolFactory};
-use axo_acp::adapter::{default_parse_prompt_usage, pick_permission_option};
-use axo_acp::protocol::{AcpConnection, InboundHandler, close_session, shutdown_stdio_child};
-use axo_acp::schema::{
-    ProtocolVersion,
-    v1::{
-        CancelNotification, ClientCapabilities, ContentBlock, Error as AcpRpcError, Implementation,
-        InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-        PermissionOptionKind, PromptRequest, RequestPermissionRequest, RequestPermissionResponse,
-        SessionConfigOption, SessionConfigOptionCategory, SessionNotification, SessionUpdate,
-        SetSessionConfigOptionRequest, TextContent, ToolKind,
-    },
-};
+use axo::{Exposure, HostTool, ToolFactory};
+use axo_acp::schema::v1::{RequestPermissionRequest, ToolKind};
 use axo_agent::{ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::{ThinkingLevel, ToolCall, Usage, UserBlock};
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
-use crate::adapter::{Agy, agy_acp_args};
-use crate::error::Error;
+use crate::agy::Agy;
 
-const DEFAULT_SEARCH_MODEL: &str = "gemini-helium";
-const DEFAULT_SEARCH_THINKING: ThinkingLevel = ThinkingLevel::Low;
-const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const INIT_TIMEOUT: Duration = Duration::from_secs(30);
-const CANCEL_WAIT: Duration = Duration::from_secs(1);
-const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(1);
-const STDIN_EOF_GRACE: Duration = Duration::from_secs(2);
+/// Model [`Agy::search`] uses when a request names none.
+pub(crate) const DEFAULT_SEARCH_MODEL: &str = "gemini-helium";
+/// Thinking level [`Agy::search`] uses when a request names none.
+pub(crate) const DEFAULT_SEARCH_THINKING: ThinkingLevel = ThinkingLevel::Low;
 
-/// One web-search query routed through [`SearchWorker`].
+/// One web-search query for [`Agy::search`]; `None` fields take the defaults
+/// (`gemini-helium`, low thinking).
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     pub query: String,
@@ -45,14 +25,15 @@ pub struct SearchRequest {
     pub thinking: Option<ThinkingLevel>,
 }
 
-/// Answer text and billed token usage returned by [`SearchWorker::search`].
+/// Answer text and billed token usage returned by [`Agy::search`].
 #[derive(Debug, Clone)]
 pub struct SearchResult {
     pub text: String,
     pub usage: Usage,
 }
 
-/// Registration options for the `axo::HostTool` created by [`build_search_tool`].
+/// Registration options for the tool built by [`Agy::search_tool`]; `None` model or thinking
+/// take [`Agy::search`]'s defaults.
 #[derive(Debug, Clone)]
 pub struct SearchToolOptions {
     pub name: String,
@@ -67,586 +48,16 @@ impl Default for SearchToolOptions {
         Self {
             name: "web_search".into(),
             description: "Search the web using Antigravity's web search specialist and return a concise, cited answer.".into(),
-            model: Some(DEFAULT_SEARCH_MODEL.into()),
-            thinking: Some(DEFAULT_SEARCH_THINKING),
+            model: None,
+            thinking: None,
             exposure: Exposure::Direct,
         }
     }
 }
 
-/// Manages one lazy, idle-reaped warm `agy acp --agent axo-search` subprocess.
-///
-/// Queries are serialized over an async lock; each query creates a fresh ACP session with
-/// `mcpServers: []`, configures model and thinking level, streams `agent_message_chunk` text,
-/// and closes the session afterward so sessions never accumulate.
-pub struct SearchWorker {
-    inner: Arc<SearchWorkerInner>,
-}
-
-struct SearchWorkerInner {
-    binary: PathBuf,
-    gemini_dir: PathBuf,
-    empty_ws: PathBuf,
-    supervisor: Arc<ProcessSupervisor>,
-    env: EnvMap,
-    idle_timeout: Mutex<Duration>,
-    state: tokio::sync::Mutex<WorkerState>,
-    reaper: Mutex<Option<JoinHandle<()>>>,
-}
-
-struct WorkerState {
-    child: Option<WarmChild>,
-    generation: u64,
-}
-
-impl SearchWorker {
-    /// Creates a new lazy [`SearchWorker`] backed by `supervisor`.
-    pub fn new(
-        binary: PathBuf,
-        gemini_dir: PathBuf,
-        empty_ws: PathBuf,
-        supervisor: Arc<ProcessSupervisor>,
-        env: EnvMap,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Arc::new(SearchWorkerInner {
-                binary,
-                gemini_dir,
-                empty_ws,
-                supervisor,
-                env,
-                idle_timeout: Mutex::new(DEFAULT_IDLE_TIMEOUT),
-                state: tokio::sync::Mutex::new(WorkerState {
-                    child: None,
-                    generation: 0,
-                }),
-                reaper: Mutex::new(None),
-            }),
-        })
-    }
-
-    /// Overrides the idle timeout after which an unused warm child is gracefully stopped.
-    pub fn with_idle_timeout(self: Arc<Self>, idle_timeout: Duration) -> Arc<Self> {
-        *self
-            .inner
-            .idle_timeout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = idle_timeout;
-        self
-    }
-
-    /// Executes one web search query against the warm `agy --agent axo-search` subprocess.
-    pub async fn search(
-        &self,
-        req: SearchRequest,
-        cancel: CancellationToken,
-    ) -> Result<SearchResult, Error> {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-
-        let mut state = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(cancelled_error()),
-            guard = self.inner.state.lock() => guard,
-        };
-
-        self.inner.disarm_reaper(&mut state);
-        let outcome = self.run_search_locked(&mut state, req, &cancel).await;
-        if state.child.is_some() {
-            self.inner.arm_reaper(&mut state);
-        }
-        outcome
-    }
-
-    /// Gracefully stops the warm `agy` subprocess if one is currently running.
-    pub async fn shutdown(&self) {
-        let mut state = self.inner.state.lock().await;
-        self.inner.disarm_reaper(&mut state);
-        if let Some(child) = state.child.take() {
-            child.shutdown().await;
-        }
-    }
-
-    async fn run_search_locked(
-        &self,
-        state: &mut WorkerState,
-        req: SearchRequest,
-        cancel: &CancellationToken,
-    ) -> Result<SearchResult, Error> {
-        let (session_id, config_options) = self.open_session_locked(state, cancel).await?;
-        let (outcome, tear_down) = {
-            let child = state
-                .child
-                .as_ref()
-                .expect("warm child initialized by open_session_locked");
-            execute_on_child(child, &session_id, &config_options, req, cancel).await
-        };
-        if tear_down && let Some(dead) = state.child.take() {
-            dead.shutdown().await;
-        }
-        outcome
-    }
-
-    /// Ensures a live, initialized warm child and opens a fresh ACP session (`mcpServers: []`),
-    /// auto-restarting the warm child once if a previously reused child exited.
-    async fn open_session_locked(
-        &self,
-        state: &mut WorkerState,
-        cancel: &CancellationToken,
-    ) -> Result<(String, Vec<SessionConfigOption>), Error> {
-        for attempt in 0..2 {
-            if let Some(existing) = state.child.as_ref()
-                && existing.conn.is_closed()
-                && let Some(dead) = state.child.take()
-            {
-                dead.shutdown().await;
-            }
-
-            let reused = state.child.is_some();
-            if !reused {
-                let fresh = WarmChild::spawn_and_init(&self.inner, cancel).await?;
-                state.child = Some(fresh);
-            }
-
-            match self.try_new_session(state, cancel).await {
-                Ok(session) => return Ok(session),
-                Err(OpenError::Cancelled) => {
-                    if let Some(child) = state.child.take() {
-                        child.shutdown().await;
-                    }
-                    return Err(cancelled_error());
-                }
-                Err(OpenError::Closed(_)) if reused && attempt == 0 => {
-                    debug!("warm agy search child exited before session/new; restarting once");
-                    if let Some(dead) = state.child.take() {
-                        dead.shutdown().await;
-                    }
-                    continue;
-                }
-                Err(OpenError::Closed(err)) => {
-                    if let Some(dead) = state.child.take() {
-                        dead.shutdown().await;
-                    }
-                    return Err(err);
-                }
-                Err(OpenError::Other(err)) => return Err(err),
-            }
-        }
-        unreachable!("open_session_locked exits within two attempts")
-    }
-
-    async fn try_new_session(
-        &self,
-        state: &WorkerState,
-        cancel: &CancellationToken,
-    ) -> Result<(String, Vec<SessionConfigOption>), OpenError> {
-        let child = state
-            .child
-            .as_ref()
-            .expect("warm child present in try_new_session");
-        let new_req = NewSessionRequest::new(self.inner.empty_ws.clone()).mcp_servers(Vec::new());
-        let res: NewSessionResponse = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(OpenError::Cancelled),
-            res = child.conn.request("session/new", &new_req) => res.map_err(|err| {
-                let closed = err.is_closed();
-                let mapped = map_acp_error(err);
-                if closed {
-                    OpenError::Closed(mapped)
-                } else {
-                    OpenError::Other(mapped)
-                }
-            })?,
-        };
-        Ok((
-            res.session_id.0.to_string(),
-            res.config_options.unwrap_or_default(),
-        ))
-    }
-}
-
-impl Drop for SearchWorker {
-    fn drop(&mut self) {
-        if let Some(handle) = self
-            .inner
-            .reaper
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            handle.abort();
-        }
-    }
-}
-
-impl SearchWorkerInner {
-    fn disarm_reaper(&self, state: &mut WorkerState) {
-        state.generation = state.generation.wrapping_add(1);
-        if let Some(handle) = self
-            .reaper
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            handle.abort();
-        }
-    }
-
-    fn arm_reaper(self: &Arc<Self>, state: &mut WorkerState) {
-        let idle_timeout = *self
-            .idle_timeout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.generation = state.generation.wrapping_add(1);
-        let expected_gen = state.generation;
-        let weak = Arc::downgrade(self);
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(idle_timeout).await;
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let mut state = inner.state.lock().await;
-            if state.generation != expected_gen {
-                return;
-            }
-            if let Some(child) = state.child.take() {
-                debug!("reaping idle agy search subprocess");
-                child.shutdown().await;
-            }
-        });
-        if let Some(prev) = self
-            .reaper
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(handle)
-        {
-            prev.abort();
-        }
-    }
-}
-
-enum OpenError {
-    Cancelled,
-    Closed(Error),
-    Other(Error),
-}
-
-struct SessionUnregisterGuard<'a> {
-    conn: &'a AcpConnection,
-    session_id: &'a str,
-}
-
-impl Drop for SessionUnregisterGuard<'_> {
-    fn drop(&mut self) {
-        self.conn.unregister_session(self.session_id);
-    }
-}
-
-async fn execute_on_child(
-    child: &WarmChild,
-    session_id: &str,
-    config_options: &[SessionConfigOption],
-    req: SearchRequest,
-    cancel: &CancellationToken,
-) -> (Result<SearchResult, Error>, bool) {
-    let model = req.model.as_deref().unwrap_or(DEFAULT_SEARCH_MODEL);
-    let thinking = req.thinking.unwrap_or(DEFAULT_SEARCH_THINKING);
-
-    for (config_id, value, category) in [
-        ("model", model, SessionConfigOptionCategory::Model),
-        (
-            "thought_level",
-            thinking.as_str(),
-            SessionConfigOptionCategory::ThoughtLevel,
-        ),
-    ] {
-        if let Err((err, closed)) = apply_config_option(
-            &child.conn,
-            session_id,
-            config_id,
-            value,
-            option_advertised(config_options, config_id, category),
-            cancel,
-        )
-        .await
-        {
-            if !closed && !child.conn.is_closed() {
-                close_session(&child.conn, session_id, CLOSE_RPC_TIMEOUT).await;
-            }
-            return (Err(err), closed || child.conn.is_closed());
-        }
-    }
-
-    let collected = Arc::new(Mutex::new(String::new()));
-    let hook_buf = Arc::clone(&collected);
-    let on_update = Arc::new(move |notif: &SessionNotification| {
-        if let SessionUpdate::AgentMessageChunk(chunk) = &notif.update
-            && let ContentBlock::Text(text) = &chunk.content
-            && !text.text.is_empty()
-        {
-            hook_buf
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_str(&text.text);
-        }
-    });
-    // Drop the unused FIFO receiver; `on_update` runs synchronously on the reader loop
-    // before the `session/prompt` response on the same stream.
-    let _rx = child
-        .conn
-        .register_session(session_id.to_owned(), Some(on_update));
-    let _unregister = SessionUnregisterGuard {
-        conn: &child.conn,
-        session_id,
-    };
-
-    let prompt_req = PromptRequest::new(
-        session_id.to_owned(),
-        vec![ContentBlock::Text(TextContent::new(req.query))],
-    );
-    let prompt_fut = child.conn.request_raw("session/prompt", &prompt_req);
-    tokio::pin!(prompt_fut);
-
-    let raced = tokio::select! {
-        biased;
-        () = cancel.cancelled() => None,
-        res = &mut prompt_fut => Some(res),
-    };
-
-    match raced {
-        Some(Ok(raw)) => {
-            let text = collected
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if !child.conn.is_closed() {
-                close_session(&child.conn, session_id, CLOSE_RPC_TIMEOUT).await;
-            }
-            let tear_down = child.conn.is_closed();
-
-            let stopped_cancelled = raw
-                .get("stopReason")
-                .and_then(Value::as_str)
-                .is_some_and(|reason| reason == "cancelled");
-            if cancel.is_cancelled() || stopped_cancelled {
-                return (Err(cancelled_error()), tear_down);
-            }
-
-            let usage = default_parse_prompt_usage(
-                raw.get("usage").or_else(|| raw.pointer("/_meta/usage")),
-            )
-            .unwrap_or_default();
-            (Ok(SearchResult { text, usage }), tear_down)
-        }
-        Some(Err(err)) => {
-            let closed = err.is_closed();
-            if !closed && !child.conn.is_closed() {
-                close_session(&child.conn, session_id, CLOSE_RPC_TIMEOUT).await;
-            }
-            let final_err = if cancel.is_cancelled() {
-                cancelled_error()
-            } else {
-                map_acp_error(err)
-            };
-            (Err(final_err), closed || child.conn.is_closed())
-        }
-        None => {
-            let _ = child.conn.notify(
-                "session/cancel",
-                &CancelNotification::new(session_id.to_owned()),
-            );
-            let settled = tokio::time::timeout(CANCEL_WAIT, &mut prompt_fut)
-                .await
-                .is_ok();
-            if !child.conn.is_closed() {
-                close_session(&child.conn, session_id, CLOSE_RPC_TIMEOUT).await;
-            }
-            (Err(cancelled_error()), !settled || child.conn.is_closed())
-        }
-    }
-}
-
-fn option_advertised(
-    options: &[SessionConfigOption],
-    id: &str,
-    category: SessionConfigOptionCategory,
-) -> Option<bool> {
-    if options.is_empty() {
-        return None;
-    }
-    Some(
-        options
-            .iter()
-            .any(|opt| opt.id.0.as_ref() == id || opt.category.as_ref() == Some(&category)),
-    )
-}
-
-async fn apply_config_option(
-    conn: &AcpConnection,
-    session_id: &str,
-    config_id: &str,
-    value: &str,
-    advertised: Option<bool>,
-    cancel: &CancellationToken,
-) -> Result<(), (Error, bool)> {
-    let req =
-        SetSessionConfigOptionRequest::new(session_id.to_owned(), config_id.to_owned(), value);
-    let outcome = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err((cancelled_error(), false)),
-        res = conn.request_raw("session/set_config_option", &req) => res,
-    };
-    match outcome {
-        Ok(_) => Ok(()),
-        Err(err) if err.is_closed() => Err((map_acp_error(err), true)),
-        Err(axo_acp::Error::Rpc { code, message, .. }) if advertised == Some(false) => {
-            debug!(
-                config_id,
-                value,
-                code,
-                %message,
-                "ignoring unadvertised config option error on search session"
-            );
-            Ok(())
-        }
-        Err(err) => Err((map_acp_error(err), false)),
-    }
-}
-
-fn map_acp_error(err: axo_acp::Error) -> Error {
-    match err {
-        axo_acp::Error::Json(err) => Error::Json(err),
-        axo_acp::Error::Rpc { code, message, .. } => {
-            Error::CommandFailed(format!("ACP search RPC error ({code}): {message}"))
-        }
-        axo_acp::Error::Closed { detail } => {
-            Error::CommandFailed(format!("ACP search process exited unexpectedly{detail}"))
-        }
-        other => Error::CommandFailed(other.to_string()),
-    }
-}
-
-fn cancelled_error() -> Error {
-    Error::CommandFailed("search cancelled".into())
-}
-
-// ============================================================================
-// Warm ACP Subprocess (reusing axo_acp::protocol::AcpConnection)
-// ============================================================================
-
-struct WarmChild {
-    process: Process,
-    conn: Arc<AcpConnection>,
-}
-
-impl WarmChild {
-    async fn spawn_and_init(
-        inner: &SearchWorkerInner,
-        cancel: &CancellationToken,
-    ) -> Result<Self, Error> {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        tokio::fs::create_dir_all(&inner.empty_ws).await?;
-
-        let spec = ExecSpec {
-            program: inner.binary.clone(),
-            args: agy_acp_args(&inner.gemini_dir, "axo-search"),
-            cwd: inner.empty_ws.clone(),
-            env: inner.env.clone(),
-            sandbox: None,
-        };
-
-        let mut process = inner
-            .supervisor
-            .spawn_piped(spec)
-            .await
-            .map_err(Error::CommandFailed)?;
-        let Some(stdin) = process.stdin.take() else {
-            process.container().kill();
-            process.close().await;
-            return Err(Error::CommandFailed(
-                "supervised agy search process did not expose piped stdin".into(),
-            ));
-        };
-        let Some(stdout) = process.stdout.take() else {
-            process.container().kill();
-            process.close().await;
-            return Err(Error::CommandFailed(
-                "supervised agy search process did not expose piped stdout".into(),
-            ));
-        };
-        let stderr = process.stderr.take();
-        let conn = AcpConnection::spawn(stdin, stdout, stderr, Arc::new(SearchInboundHandler));
-        let child = Self { process, conn };
-
-        let init_req = InitializeRequest::new(ProtocolVersion::V1)
-            .client_capabilities(ClientCapabilities::new())
-            .client_info(Implementation::new(
-                "axo-agy-search",
-                env!("CARGO_PKG_VERSION"),
-            ));
-
-        let init_outcome = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(cancelled_error()),
-            res = tokio::time::timeout(
-                INIT_TIMEOUT,
-                child.conn.request::<_, InitializeResponse>("initialize", &init_req),
-            ) => {
-                match res {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(err)) => Err(map_acp_error(err)),
-                    Err(_) => Err(Error::CommandFailed(format!(
-                        "agy search ACP initialize timed out after {}s",
-                        INIT_TIMEOUT.as_secs()
-                    ))),
-                }
-            }
-        };
-
-        if let Err(err) = init_outcome {
-            child.shutdown().await;
-            return Err(err);
-        }
-
-        Ok(child)
-    }
-
-    async fn shutdown(self) {
-        shutdown_stdio_child(self.process, self.conn, STDIN_EOF_GRACE).await;
-    }
-}
-
-struct SearchInboundHandler;
-
-#[async_trait]
-impl InboundHandler for SearchInboundHandler {
-    async fn handle(&self, method: &str, params: Value) -> Result<Value, AcpRpcError> {
-        if method != "session/request_permission" {
-            return Err(AcpRpcError::method_not_found());
-        }
-        let req: RequestPermissionRequest = serde_json::from_value(params)
-            .map_err(|err| AcpRpcError::invalid_params().data(Value::String(err.to_string())))?;
-        let preferred: &[PermissionOptionKind] = if is_search_tool_allowed(&req) {
-            &[
-                PermissionOptionKind::AllowOnce,
-                PermissionOptionKind::AllowAlways,
-            ]
-        } else {
-            &[
-                PermissionOptionKind::RejectOnce,
-                PermissionOptionKind::RejectAlways,
-            ]
-        };
-        let outcome = pick_permission_option(&req.options, preferred);
-        serde_json::to_value(RequestPermissionResponse::new(outcome))
-            .map_err(|err| AcpRpcError::internal_error().data(Value::String(err.to_string())))
-    }
-}
-
-fn is_search_tool_allowed(req: &RequestPermissionRequest) -> bool {
+/// Whether the `axo-search` agent may run the tool in `req`: search, fetch, and think tools
+/// only.
+pub(crate) fn is_search_tool_allowed(req: &RequestPermissionRequest) -> bool {
     if matches!(
         req.tool_call.fields.kind,
         Some(ToolKind::Search | ToolKind::Fetch | ToolKind::Think)
@@ -677,17 +88,8 @@ fn is_search_tool_allowed(req: &RequestPermissionRequest) -> bool {
             .is_some_and(matches_web_tool)
 }
 
-// ============================================================================
-// axo::HostTool Wrapper
-// ============================================================================
-
-pub(crate) enum SearchTarget {
-    Worker(Arc<SearchWorker>),
-    Agy(Agy),
-}
-
 struct WebSearchTool {
-    target: SearchTarget,
+    agy: Agy,
     name: String,
     description: String,
     model: Option<String>,
@@ -748,11 +150,11 @@ impl Tool for WebSearchTool {
             model: self.model.clone(),
             thinking: self.thinking,
         };
-        let result = match &self.target {
-            SearchTarget::Worker(worker) => worker.search(req, cx.cancel).await,
-            SearchTarget::Agy(agy) => agy.search(req, cx.cancel).await,
-        }
-        .map_err(|err| ToolError(err.to_string()))?;
+        let result = self
+            .agy
+            .search(req, cx.cancel)
+            .await
+            .map_err(|err| ToolError(err.to_string()))?;
 
         Ok(ToolOutput {
             content: vec![UserBlock::Text { text: result.text }],
@@ -762,17 +164,10 @@ impl Tool for WebSearchTool {
     }
 }
 
-/// Builds an [`axo::HostTool`] backed by `worker` with the given exposure and defaults.
-pub fn build_search_tool(worker: Arc<SearchWorker>, opts: SearchToolOptions) -> HostTool {
-    build_search_tool_with_target(SearchTarget::Worker(worker), opts)
-}
-
-pub(crate) fn build_search_tool_with_target(
-    target: SearchTarget,
-    opts: SearchToolOptions,
-) -> HostTool {
+/// Builds the search [`HostTool`] over `agy`, so binary updates and shutdowns stay coherent.
+pub(crate) fn build_search_tool(agy: Agy, opts: SearchToolOptions) -> HostTool {
     let tool: Arc<dyn Tool> = Arc::new(WebSearchTool {
-        target,
+        agy,
         name: opts.name,
         description: opts.description,
         model: opts.model,
@@ -792,9 +187,17 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
 
+    use axo::{DriverCompleteRequest, EnvMap, ProcessSupervisor};
     use axo_agent::{Calls, SteerSignal, ToolInvocationId, ToolUpdates};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::agy::AgyOptions;
+    use crate::binary::BinaryPolicy;
+    use crate::worker::{WarmAcpWorker, WarmProfile, WarmPromptRequest};
 
     fn write_fake_agy_acp_script(dir: &Path) -> PathBuf {
         let script = dir.join("fake-agy-search");
@@ -803,6 +206,14 @@ mod tests {
 set -eu
 LOG_FILE="$FAKE_ACP_LOG"
 printf 'START pid=%s args=%s\n' "$$" "$*" >> "$LOG_FILE"
+gemini_dir=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--gemini-dir" ]; then
+        gemini_dir="$arg"
+    fi
+    prev="$arg"
+done
 session_seq=0
 exit_after_close=0
 while IFS= read -r line; do
@@ -822,6 +233,10 @@ while IFS= read -r line; do
         *'"method":"session/new"'*)
             session_seq=$((session_seq + 1))
             sid="search-sess-$session_seq"
+            if [ -n "$gemini_dir" ]; then
+                mkdir -p "$gemini_dir/antigravity-cli/conversations"
+                printf 'pb' > "$gemini_dir/antigravity-cli/conversations/$sid.pb"
+            fi
             printf 'METHOD session/new line=%s\n' "$line" >> "$LOG_FILE"
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
             ;;
@@ -849,6 +264,14 @@ while IFS= read -r line; do
                     exit_after_close=1
                     printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Expiring[%s]"}}}}\n' "$sid" "$sid"
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}}\n' "$id"
+                    ;;
+                *'TRY_PERM'*)
+                    printf '{"jsonrpc":"2.0","id":999,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"tc1","title":"run_shell","kind":"execute"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}\n' "$sid"
+                    IFS= read -r perm_reply
+                    printf 'PERM_REPLY %s\n' "$perm_reply" >> "$LOG_FILE"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done["}}}}\n' "$sid"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s]"}}}}\n' "$sid" "$sid"
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10,"totalTokens":30}}}\n' "$id"
                     ;;
                 *)
                     printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Answer["}}}}\n' "$sid"
@@ -880,51 +303,74 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
     }
 
     fn test_env(log_path: &Path) -> EnvMap {
-        let mut env: EnvMap = std::env::vars_os().collect();
-        env.insert(
+        EnvMap::from([(
             OsString::from("FAKE_ACP_LOG"),
             log_path.as_os_str().to_os_string(),
-        );
-        env
+        )])
+    }
+
+    struct FakeAgy {
+        agy: Agy,
+        binary: PathBuf,
+        log: PathBuf,
+        gemini_dir: PathBuf,
+        empty_ws: PathBuf,
+    }
+
+    /// An [`Agy`] over the fake ACP script in `dir`.
+    fn fake_agy(dir: &Path) -> FakeAgy {
+        let binary = write_fake_agy_acp_script(dir);
+        let log = dir.join("acp.log");
+        let data_dir = dir.join("data");
+        let mut opts = AgyOptions::new(&data_dir);
+        opts.binary = BinaryPolicy::System(binary.clone());
+        opts.env = test_env(&log);
+        let supervisor = ProcessSupervisor::new(axo::Supervision::ProcessGroup);
+        let agy = Agy::new(supervisor, reqwest::Client::new(), opts).unwrap();
+        FakeAgy {
+            agy,
+            binary,
+            log,
+            gemini_dir: std::fs::canonicalize(data_dir.join("gemini")).unwrap(),
+            empty_ws: std::fs::canonicalize(data_dir.join("empty-ws")).unwrap(),
+        }
+    }
+
+    fn query(text: &str) -> SearchRequest {
+        SearchRequest {
+            query: text.into(),
+            model: None,
+            thinking: None,
+        }
     }
 
     #[test]
     fn search_tool_metadata_and_schema() {
         let dir = tempfile::tempdir().unwrap();
-        let supervisor = ProcessSupervisor::new(axo::Supervision::ProcessGroup);
-        let worker = SearchWorker::new(
-            dir.path().join("agy"),
-            dir.path().join("gemini"),
-            dir.path().join("empty"),
-            supervisor,
-            EnvMap::new(),
-        );
+        let fake = fake_agy(dir.path());
 
         let default_opts = SearchToolOptions::default();
         assert_eq!(default_opts.name, "web_search");
-        assert_eq!(default_opts.model.as_deref(), Some("gemini-helium"));
-        assert_eq!(default_opts.thinking, Some(ThinkingLevel::Low));
+        assert_eq!(default_opts.model, None);
+        assert_eq!(default_opts.thinking, None);
         assert_eq!(default_opts.exposure, Exposure::Direct);
 
-        let direct = build_search_tool(Arc::clone(&worker), default_opts.clone());
+        let direct = fake.agy.search_tool(default_opts.clone());
         assert_eq!(direct.exposure, Exposure::Direct);
         assert_eq!(direct.origin.as_deref(), Some("axo-agy"));
 
-        let deferred = build_search_tool(
-            Arc::clone(&worker),
-            SearchToolOptions {
-                exposure: Exposure::Deferred,
-                ..default_opts
-            },
-        );
+        let deferred = fake.agy.search_tool(SearchToolOptions {
+            exposure: Exposure::Deferred,
+            ..default_opts
+        });
         assert_eq!(deferred.exposure, Exposure::Deferred);
 
         let tool = WebSearchTool {
-            target: SearchTarget::Worker(worker),
+            agy: fake.agy.clone(),
             name: "web_search".into(),
             description: SearchToolOptions::default().description,
-            model: Some("gemini-helium".into()),
-            thinking: Some(ThinkingLevel::Low),
+            model: None,
+            thinking: None,
             parameters: search_parameters(),
         };
         let dummy_call = ToolCall {
@@ -952,31 +398,13 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
     }
 
     #[tokio::test]
-    async fn search_worker_reuses_warm_process_and_shuts_down_cleanly() {
+    async fn search_reuses_warm_process_cleans_up_and_shuts_down_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let binary = write_fake_agy_acp_script(dir.path());
-        let gemini_dir = dir.path().join("gemini-home");
-        let empty_ws = dir.path().join("empty-ws");
-        let log_path = dir.path().join("acp.log");
-        let supervisor = ProcessSupervisor::new(axo::Supervision::ProcessGroup);
+        let fake = fake_agy(dir.path());
 
-        let worker = SearchWorker::new(
-            binary,
-            gemini_dir.clone(),
-            empty_ws.clone(),
-            supervisor,
-            test_env(&log_path),
-        );
-
-        let r1 = worker
-            .search(
-                SearchRequest {
-                    query: "rust edition 2024".into(),
-                    model: None,
-                    thinking: None,
-                },
-                CancellationToken::new(),
-            )
+        let r1 = fake
+            .agy
+            .search(query("rust edition 2024"), CancellationToken::new())
             .await
             .expect("first search succeeds");
         assert_eq!(r1.text, "Answer[search-sess-1]");
@@ -987,9 +415,15 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
         assert_eq!(r1.usage.reasoning, Some(20));
         assert_eq!(r1.usage.total_tokens, 200);
 
-        // Execute second query through the Tool wrapper to verify warm reuse + ToolOutput contract.
+        let conv_dir = fake.gemini_dir.join("antigravity-cli/conversations");
+        assert!(
+            !conv_dir.join("search-sess-1.pb").exists(),
+            "ephemeral search session .pb must be cleaned up after close"
+        );
+
+        // Second query through the tool: warm reuse + ToolOutput contract.
         let tool = WebSearchTool {
-            target: SearchTarget::Worker(Arc::clone(&worker)),
+            agy: fake.agy.clone(),
             name: "web_search".into(),
             description: SearchToolOptions::default().description,
             model: Some("gemini-pro".into()),
@@ -1026,10 +460,11 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
             .and_then(|d| d.get("usage"))
             .expect("details.usage present");
         assert_eq!(usage_detail["totalTokens"], 200);
+        assert!(!conv_dir.join("search-sess-2.pb").exists());
 
-        worker.shutdown().await;
+        fake.agy.shutdown().await;
 
-        let log = std::fs::read_to_string(&log_path).expect("read log");
+        let log = std::fs::read_to_string(&fake.log).expect("read log");
         let lines: Vec<&str> = log.lines().collect();
 
         // Warm process started exactly once across both queries and exited cleanly on stdin EOF.
@@ -1037,7 +472,7 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
         assert_eq!(starts.len(), 1, "expected 1 warm process, log:\n{log}");
         let expected_args = format!(
             "acp --stdio --disable-telemetry --include-default-customizations=false --gemini-dir {} --agent axo-search",
-            gemini_dir.display()
+            fake.gemini_dir.display()
         );
         assert!(
             starts[0].contains(&expected_args),
@@ -1049,7 +484,7 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
             "expected clean EOF exit on shutdown, log:\n{log}"
         );
 
-        // Verify exact RPC order: initialize -> (new, set_config x2, prompt, close) x2.
+        // Exact RPC order: initialize -> (new, set_config x2, prompt, close) x2.
         let methods: Vec<&str> = lines
             .iter()
             .filter_map(|l| l.strip_prefix("METHOD "))
@@ -1084,11 +519,12 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
                 "session/new must pass empty mcpServers: {line}"
             );
             assert!(
-                line.contains(&empty_ws.to_string_lossy().into_owned()),
+                line.contains(&fake.empty_ws.to_string_lossy().into_owned()),
                 "session/new must use empty_ws cwd: {line}"
             );
         }
 
+        // The first search took Agy::search's defaults; the tool passed its own.
         let cfg_lines: Vec<&&str> = lines
             .iter()
             .filter(|l| l.starts_with("METHOD session/set_config_option "))
@@ -1104,20 +540,70 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
     }
 
     #[tokio::test]
-    async fn search_worker_cancel_and_idle_reap() {
+    async fn complete_streams_deltas_rejects_tools_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
-        let binary = write_fake_agy_acp_script(dir.path());
-        let log_path = dir.path().join("acp-cancel.log");
-        let supervisor = ProcessSupervisor::new(axo::Supervision::ProcessGroup);
+        let fake = fake_agy(dir.path());
 
-        let worker = SearchWorker::new(
-            binary,
-            dir.path().join("gemini"),
-            dir.path().join("empty"),
-            supervisor,
-            test_env(&log_path),
-        )
-        .with_idle_timeout(Duration::from_millis(120));
+        let deltas = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&deltas);
+        let ans = fake
+            .agy
+            .complete(
+                DriverCompleteRequest {
+                    system: Some("Be brief.".into()),
+                    prompt: "TRY_PERM".into(),
+                    model_id: Some("gemini-helium".into()),
+                    thinking: Some(ThinkingLevel::Low),
+                },
+                Arc::new(move |chunk| sink.lock().unwrap().push(chunk)),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("completion succeeds");
+
+        assert_eq!(ans.text, "Done[search-sess-1]");
+        assert_eq!(*deltas.lock().unwrap(), vec!["Done[", "search-sess-1]"]);
+        assert_eq!(ans.model_id.as_deref(), Some("gemini-helium"));
+        assert_eq!(ans.usage.total_tokens, 30);
+
+        let conv_dir = fake.gemini_dir.join("antigravity-cli/conversations");
+        assert!(
+            !conv_dir.join("search-sess-1.pb").exists(),
+            "ephemeral completion session .pb must be cleaned up after close"
+        );
+
+        fake.agy.shutdown().await;
+
+        let log = std::fs::read_to_string(&fake.log).expect("read log");
+        assert!(
+            log.contains("--agent axo-complete"),
+            "expected axo-complete agent flag:\n{log}"
+        );
+        assert!(
+            log.contains(r#"Be brief.\n\nTRY_PERM"#),
+            "expected system + prompt formatting:\n{log}"
+        );
+        assert!(
+            log.contains(r#""optionId":"reject""#),
+            "expected completion worker to reject tool permission:\n{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_worker_cancel_and_idle_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_agy(dir.path());
+        let mut env: EnvMap = std::env::vars_os().collect();
+        env.extend(test_env(&fake.log));
+        let worker = WarmAcpWorker::new(
+            &WarmProfile::SEARCH,
+            fake.binary.clone(),
+            fake.gemini_dir.clone(),
+            fake.empty_ws.clone(),
+            ProcessSupervisor::new(axo::Supervision::ProcessGroup),
+            env,
+            Duration::from_millis(120),
+        );
 
         // 1. Cancellation sends session/cancel and session/close.
         let cancel = CancellationToken::new();
@@ -1127,12 +613,13 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
             trigger.cancel();
         });
         let err = worker
-            .search(
-                SearchRequest {
-                    query: "CANCEL_ME".into(),
+            .run_prompt(
+                WarmPromptRequest {
+                    prompt: "CANCEL_ME".into(),
                     model: None,
                     thinking: None,
                 },
+                None,
                 cancel,
             )
             .await
@@ -1142,9 +629,9 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
             "unexpected cancel error: {err}"
         );
 
-        // 2. Idle reaper cleanly stops the warm child after 120ms of inactivity.
+        // 2. The idle reaper stops the warm child after 120ms of inactivity.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let log = std::fs::read_to_string(&log_path).expect("read log");
+        let log = std::fs::read_to_string(&fake.log).expect("read log");
         assert!(
             log.contains("METHOD session/cancel "),
             "expected session/cancel in log:\n{log}"
@@ -1162,50 +649,28 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
     }
 
     #[tokio::test]
-    async fn search_worker_auto_restarts_after_child_exit() {
+    async fn search_auto_restarts_after_child_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let binary = write_fake_agy_acp_script(dir.path());
-        let log_path = dir.path().join("acp-restart.log");
-        let supervisor = ProcessSupervisor::new(axo::Supervision::ProcessGroup);
+        let fake = fake_agy(dir.path());
 
-        let worker = SearchWorker::new(
-            binary,
-            dir.path().join("gemini"),
-            dir.path().join("empty"),
-            supervisor,
-            test_env(&log_path),
-        );
-
-        let first = worker
-            .search(
-                SearchRequest {
-                    query: "EXIT_AFTER_CLOSE".into(),
-                    model: None,
-                    thinking: None,
-                },
-                CancellationToken::new(),
-            )
+        let first = fake
+            .agy
+            .search(query("EXIT_AFTER_CLOSE"), CancellationToken::new())
             .await
             .expect("first search succeeds before child exits");
         assert_eq!(first.text, "Expiring[search-sess-1]");
 
-        // Second search auto-restarts once and gets a fresh session-1 on the restarted process.
-        let second = worker
-            .search(
-                SearchRequest {
-                    query: "after crash".into(),
-                    model: None,
-                    thinking: None,
-                },
-                CancellationToken::new(),
-            )
+        // The second search restarts once and gets session-1 on the new process.
+        let second = fake
+            .agy
+            .search(query("after crash"), CancellationToken::new())
             .await
             .expect("second search auto-restarts warm child");
         assert_eq!(second.text, "Answer[search-sess-1]");
 
-        worker.shutdown().await;
+        fake.agy.shutdown().await;
 
-        let log = std::fs::read_to_string(&log_path).expect("read log");
+        let log = std::fs::read_to_string(&fake.log).expect("read log");
         let starts: Vec<&str> = log.lines().filter(|l| l.starts_with("START ")).collect();
         assert_eq!(
             starts.len(),

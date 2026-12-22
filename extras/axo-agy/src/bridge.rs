@@ -350,6 +350,13 @@ async fn handle_pre_invocation(
     }
 
     let peeked = run.peek_mid_turn();
+    // Pause the current `session/prompt` before the next model call so queued tool
+    // images/oversized text or image-bearing steers ride a fresh ACP `session/prompt`.
+    if invocation_num > 0 && run_bridge.request_continuation(&peeked) {
+        pending_map.remove(conversation_id);
+        return json!({ "terminationBehavior": "terminate" });
+    }
+
     let setup_dirty = run_bridge.take_setup_dirty();
     let mut steps = drain_mid_turn_state(
         state,
@@ -360,6 +367,10 @@ async fn handle_pre_invocation(
         setup_dirty,
     )
     .await;
+
+    if let Some(wrap_up) = run.take_budget_wrap_up() {
+        steps.push(system_step(wrap_up));
+    }
 
     let mut steer_ids = Vec::new();
     append_text_steers(&peeked.steers, &mut steer_ids, &mut steps);

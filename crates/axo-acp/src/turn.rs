@@ -41,6 +41,7 @@ struct TurnState {
     committed_tool_calls: HashSet<String>,
     abort_token: CancellationToken,
     fatal_error: Option<axo::Error>,
+    usage: UsageTracker,
 }
 
 struct RoundState {
@@ -118,8 +119,26 @@ impl TurnCoordinator {
             committed_tool_calls: HashSet::new(),
             abort_token: abort_token.clone(),
             fatal_error: None,
+            usage: UsageTracker::new(self.adapter.turn_usage_is_cumulative()),
         });
         abort_token
+    }
+
+    pub(crate) async fn begin_prompt_wave(&self) {
+        if let Some(turn) = self.state.lock().await.as_mut() {
+            turn.usage.reset();
+        }
+    }
+
+    pub(crate) async fn flush_open_round(&self) -> Result<(), axo::Error> {
+        let mut guard = self.state.lock().await;
+        let Some(turn) = guard.as_mut() else {
+            return Ok(());
+        };
+        if let Some(err) = turn.fatal_error.take() {
+            return Err(err);
+        }
+        self.flush_round_locked(turn, None, None).await
     }
 
     pub(crate) async fn end_turn(&self) {
@@ -286,9 +305,10 @@ impl TurnCoordinator {
         let Some(turn) = guard.as_mut() else {
             return;
         };
+        let delta = turn.usage.delta(usage);
         match &mut turn.round.usage {
-            Some(existing) => *existing += &usage,
-            None => turn.round.usage = Some(usage),
+            Some(existing) => *existing += &delta,
+            None => turn.round.usage = Some(delta),
         }
     }
 
@@ -304,6 +324,7 @@ impl TurnCoordinator {
         if let Some(err) = turn.fatal_error.take() {
             return Err(err);
         }
+        let prompt_usage = prompt_usage.map(|pu| turn.usage.delta(pu));
         self.flush_round_locked(turn, Some(stop_reason), prompt_usage)
             .await
     }
@@ -955,5 +976,122 @@ pub(crate) fn map_stop_reason(reason: AcpStopReason) -> StopReason {
         AcpStopReason::MaxTokens | AcpStopReason::MaxTurnRequests => StopReason::Length,
         AcpStopReason::Cancelled => StopReason::Aborted,
         _ => StopReason::Stop,
+    }
+}
+
+/// Converts the usage reports of one `session/prompt` wave into per-report deltas. Adapters
+/// with [`AcpAdapter::turn_usage_is_cumulative`] report running totals, which are diffed
+/// against the previous report; others report deltas already and pass through unchanged.
+pub(crate) struct UsageTracker {
+    cumulative: bool,
+    last: Option<Usage>,
+}
+
+impl UsageTracker {
+    pub(crate) fn new(cumulative: bool) -> Self {
+        Self {
+            cumulative,
+            last: None,
+        }
+    }
+
+    /// Forgets the previous total, for a new prompt wave whose counters start over.
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+
+    pub(crate) fn delta(&mut self, usage: Usage) -> Usage {
+        if !self.cumulative {
+            return usage;
+        }
+        let delta = diff_cumulative_usage(&usage, self.last.as_ref());
+        self.last = Some(usage);
+        delta
+    }
+}
+
+/// `current - prev`, except that any decreasing counter means the agent started counting
+/// again, so `current` is already a delta.
+fn diff_cumulative_usage(current: &Usage, prev: Option<&Usage>) -> Usage {
+    let Some(prev) = prev else {
+        return current.clone();
+    };
+    if current.total_tokens < prev.total_tokens
+        || current.input < prev.input
+        || current.output < prev.output
+    {
+        return current.clone();
+    }
+    let reasoning = match (current.reasoning, prev.reasoning) {
+        (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),
+        (Some(cur), None) => Some(cur),
+        (None, _) => None,
+    };
+    let cache_write_1h = match (current.cache_write_1h, prev.cache_write_1h) {
+        (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),
+        (Some(cur), None) => Some(cur),
+        (None, _) => None,
+    };
+    Usage {
+        input: current.input.saturating_sub(prev.input),
+        output: current.output.saturating_sub(prev.output),
+        cache_read: current.cache_read.saturating_sub(prev.cache_read),
+        cache_write: current.cache_write.saturating_sub(prev.cache_write),
+        cache_write_1h,
+        reasoning,
+        total_tokens: current.total_tokens.saturating_sub(prev.total_tokens),
+        cost: current.cost,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diff_cumulative_usage;
+    use axo_ai::Usage;
+
+    #[test]
+    fn diff_cumulative_usage_handles_accumulation_reset_and_matching_total() {
+        let u1 = Usage {
+            input: 712,
+            output: 115,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: None,
+            reasoning: Some(96),
+            total_tokens: 827,
+            cost: None,
+        };
+        let u2 = Usage {
+            input: 1560,
+            output: 164,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: None,
+            reasoning: Some(112),
+            total_tokens: 1724,
+            cost: None,
+        };
+        assert_eq!(diff_cumulative_usage(&u1, None), u1);
+        let d2 = diff_cumulative_usage(&u2, Some(&u1));
+        assert_eq!(d2.input, 848);
+        assert_eq!(d2.output, 49);
+        assert_eq!(d2.reasoning, Some(16));
+        assert_eq!(d2.total_tokens, 897);
+
+        // Matching PromptResponse.usage yields zero delta.
+        let d_same = diff_cumulative_usage(&u2, Some(&u2));
+        assert_eq!(d_same.input, 0);
+        assert_eq!(d_same.output, 0);
+        assert_eq!(d_same.reasoning, Some(0));
+        assert_eq!(d_same.total_tokens, 0);
+
+        // Lower values indicate a fresh prompt wave.
+        let fresh = Usage {
+            input: 300,
+            output: 20,
+            total_tokens: 320,
+            ..Usage::default()
+        };
+        assert_eq!(diff_cumulative_usage(&fresh, Some(&u2)), fresh);
     }
 }

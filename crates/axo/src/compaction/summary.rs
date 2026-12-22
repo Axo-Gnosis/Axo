@@ -17,6 +17,7 @@ use crate::context::Diagnostic;
 use crate::context::conversation::{lowered, serialize, user};
 use crate::context::prompt::{escape_wrappers, required_prompt};
 use crate::oneshot::{Failure, OneShot};
+use crate::session::{DriverCompleteRequest, SessionDriverFactory};
 use crate::{Error, SessionEvent};
 
 const TOO_LARGE: &str = "Separate compaction cannot fit this model's context window. Rewind to an earlier point in the session and compact there.";
@@ -96,11 +97,76 @@ pub(crate) struct SummaryInput {
     pub prefix_tokens: u64,
 }
 
+impl SummaryInput {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.history.is_empty() && self.turn_prefix.is_empty()
+    }
+
+    /// Prompts for separate requests: the history, and the summarized start of a turn whose
+    /// rest is kept. Either is absent when it has nothing to cover.
+    fn prompts(
+        &self,
+        prompts: &SummaryPrompts,
+        focus: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let history = lowered(&self.history);
+        let history = (!history.is_empty()).then(|| {
+            separate_prompt(
+                &history,
+                self.previous_summary.as_deref(),
+                &self.instructions(prompts, focus),
+            )
+        });
+        let split_turn = (!self.turn_prefix.is_empty()).then(|| {
+            separate_prompt(
+                &lowered(&self.turn_prefix),
+                None,
+                // The split turn can be all the new content (pi #11058), so it gets the focus too.
+                &with_focus(&prompts.split_turn, focus),
+            )
+        });
+        (history, split_turn)
+    }
+
+    fn instructions<'a>(&self, prompts: &'a SummaryPrompts, focus: Option<&str>) -> Cow<'a, str> {
+        with_focus(
+            if self.previous_summary.is_some() {
+                &prompts.update
+            } else {
+                &prompts.initial
+            },
+            focus,
+        )
+    }
+
+    /// Joins the answers to both prompts into the checkpoint's text.
+    fn combine(&self, history: Option<String>, split_turn: Option<&str>) -> String {
+        let mut text = history
+            .or_else(|| self.previous_summary.clone())
+            .unwrap_or_else(|| "No prior history.".to_owned());
+        if let Some(split_turn) = split_turn {
+            text.push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
+            text.push_str(split_turn);
+        }
+        text
+    }
+}
+
+/// The backend that answers summary requests: the session's own.
+pub(crate) enum Summarizer<'a> {
+    Native(&'a dyn Streamer, &'a Model),
+    Driver {
+        factory: &'a dyn SessionDriverFactory,
+        model_id: Option<String>,
+    },
+}
+
 pub(crate) struct SummaryContext<'a> {
-    pub streamer: &'a dyn Streamer,
-    pub model: &'a Model,
-    pub thinking: ThinkingLevel,
+    pub summarizer: Summarizer<'a>,
+    pub thinking: Option<ThinkingLevel>,
     pub session_id: &'a str,
+    /// Whether a summary that is not smaller than what it replaces is rejected.
+    pub must_shrink: bool,
     pub reply: u64,
     pub scale: TokenScale,
     pub prompts: &'a SummaryPrompts,
@@ -147,13 +213,8 @@ impl SummaryFailure {
     }
 }
 
-/// One summarizer request: the rules as its system prompt, then the serialized messages.
-fn separate(
-    messages: &[Message],
-    previous: Option<&str>,
-    rules: &str,
-    instructions: &str,
-) -> Transcript {
+/// The user prompt of a separate summary request; the rules travel as its system prompt.
+fn separate_prompt(messages: &[Message], previous: Option<&str>, instructions: &str) -> String {
     let mut text = format!("<conversation>\n{}\n</conversation>", serialize(messages));
     if let Some(previous) = previous {
         text.push_str(&format!(
@@ -163,15 +224,7 @@ fn separate(
     }
     text.push_str("\n\n");
     text.push_str(instructions);
-    Transcript::new(vec![
-        Message::System(SystemMessage {
-            content: vec![TextBlock {
-                text: rules.to_owned(),
-            }],
-            ..Default::default()
-        }),
-        user(text),
-    ])
+    text
 }
 
 #[allow(
@@ -180,6 +233,7 @@ fn separate(
 )]
 fn ceiling(
     context: &SummaryContext<'_>,
+    model: &Model,
     transcript: &Transcript,
     live: bool,
 ) -> Result<u64, SummaryFailure> {
@@ -189,8 +243,7 @@ fn ceiling(
             .map(estimate_message_tokens)
             .fold(0u64, u64::saturating_add),
     );
-    let output = context
-        .model
+    let output = model
         .context_window
         .saturating_sub(input)
         .saturating_sub(4096)
@@ -213,16 +266,80 @@ fn ceiling(
     clippy::result_large_err,
     reason = "Failures retain billable usage inline; boxing adds an unnecessary allocation"
 )]
+async fn separate(
+    context: &SummaryContext<'_>,
+    prompt: String,
+    replaced_tokens: u64,
+    cancel: &CancellationToken,
+) -> Result<GeneratedSummary, SummaryFailure> {
+    let rules = &context.prompts.rules;
+    let (factory, model_id) = match &context.summarizer {
+        Summarizer::Native(streamer, model) => {
+            let transcript = Transcript::new(vec![
+                Message::System(SystemMessage {
+                    content: vec![TextBlock {
+                        text: rules.clone(),
+                    }],
+                    ..Default::default()
+                }),
+                user(prompt),
+            ]);
+            return request(
+                context,
+                (*streamer, model),
+                transcript,
+                false,
+                replaced_tokens,
+                cancel,
+            )
+            .await;
+        }
+        Summarizer::Driver { factory, model_id } => (factory, model_id),
+    };
+    let request = DriverCompleteRequest {
+        system: Some(rules.clone()),
+        prompt,
+        model_id: model_id.clone(),
+        thinking: context.thinking,
+    };
+    let answer = factory
+        .complete(request, Arc::new(|_| {}), cancel.clone())
+        .await;
+    if cancel.is_cancelled() {
+        let mut aborted = SummaryFailure::aborted();
+        aborted.usage = answer.map(|answer| answer.usage).unwrap_or_default();
+        return Err(aborted);
+    }
+    let answer = answer.map_err(|error| SummaryFailure::new(error.to_string(), false))?;
+    if answer.text.trim().is_empty()
+        || (context.must_shrink && estimate_text_tokens(&answer.text) >= replaced_tokens)
+    {
+        return Err(SummaryFailure {
+            usage: answer.usage,
+            ..SummaryFailure::new(NOT_SMALLER, false)
+        });
+    }
+    Ok(GeneratedSummary {
+        text: answer.text,
+        usage: answer.usage,
+    })
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "Failures retain billable usage inline; boxing adds an unnecessary allocation"
+)]
 async fn request(
     context: &SummaryContext<'_>,
+    (streamer, model): (&dyn Streamer, &Model),
     transcript: Transcript,
     live: bool,
     replaced_tokens: u64,
     cancel: &CancellationToken,
 ) -> Result<GeneratedSummary, SummaryFailure> {
-    let output = ceiling(context, &transcript, live)?;
+    let output = ceiling(context, model, &transcript, live)?;
     let options = SimpleStreamOptions {
-        thinking: context.thinking,
+        thinking: context.thinking.unwrap_or_default(),
         max_tokens: Some(output),
         tool_choice: live.then_some(ToolChoice::None),
         session_id: Some(if live {
@@ -240,8 +357,8 @@ async fn request(
     };
     let mut usage = Usage::default();
     let oneshot = OneShot {
-        streamer: context.streamer,
-        model: context.model,
+        streamer,
+        model,
         retry: &context.retry,
     };
     let sent = oneshot
@@ -289,13 +406,13 @@ async fn request(
                 return Err(SummaryFailure::new(NOT_FINISHED, false));
             }
             let text = message.text();
-            let estimate = estimate_text_tokens(&text);
+            let too_large = context.must_shrink && estimate_text_tokens(&text) >= replaced_tokens;
             let generated_tokens = if message.usage.output > 0 {
                 message.usage.output
             } else {
                 estimate_message_tokens(&Message::Assistant(message))
             };
-            if text.trim().is_empty() || generated_tokens > output || estimate >= replaced_tokens {
+            if text.trim().is_empty() || generated_tokens > output || too_large {
                 return Err(SummaryFailure::new(NOT_SMALLER, false));
             }
             Ok(text)
@@ -320,72 +437,61 @@ pub(crate) async fn generate(
     focus: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<GeneratedSummary, SummaryFailure> {
-    let history = lowered(&input.history);
-    let prompts = context.prompts;
-    let instructions = with_focus(
-        if input.previous_summary.is_some() {
-            &prompts.update
-        } else {
-            &prompts.initial
-        },
-        focus,
-    );
-    let mut combined = if history.is_empty() {
-        GeneratedSummary {
-            text: input
-                .previous_summary
-                .clone()
-                .unwrap_or_else(|| "No prior history.".to_owned()),
-            usage: Usage::default(),
-        }
-    } else {
-        let live = method == SummaryRequest::Live;
-        let transcript = if live {
+    let (history, split_turn) = input.prompts(context.prompts, focus);
+    let history = match (history, method, &context.summarizer) {
+        (None, ..) => None,
+        (Some(_), SummaryRequest::Live, Summarizer::Native(streamer, model)) => {
             let mut messages = lowered(&input.live_prefix);
             messages.extend(input.withheld_systems.iter().cloned().map(Message::System));
             // The live request keeps the agent's own system prompt for the cache, so the
             // rules travel with the instructions.
-            messages.push(user(format!("{}\n\n{instructions}", prompts.rules)));
-            Transcript::new(messages)
-        } else {
-            separate(
-                &history,
-                input.previous_summary.as_deref(),
-                &prompts.rules,
-                &instructions,
+            messages.push(user(format!(
+                "{}\n\n{}",
+                context.prompts.rules,
+                input.instructions(context.prompts, focus)
+            )));
+            let transcript = Transcript::new(messages);
+            let tokens = input.history_tokens;
+            Some(
+                request(
+                    context,
+                    (*streamer, model),
+                    transcript,
+                    true,
+                    tokens,
+                    cancel,
+                )
+                .await?,
             )
-        };
-        request(context, transcript, live, input.history_tokens, cancel).await?
+        }
+        (Some(prompt), ..) => Some(separate(context, prompt, input.history_tokens, cancel).await?),
     };
-    if !input.turn_prefix.is_empty() {
-        let prefix = separate(
-            &lowered(&input.turn_prefix),
-            None,
-            &prompts.rules,
-            // The split turn can be all the new content (pi #11058), so it gets the focus too.
-            &with_focus(&prompts.split_turn, focus),
-        );
-        let result = request(context, prefix, false, input.prefix_tokens, cancel).await;
-        match result {
-            Ok(prefix) => {
-                combined.usage += &prefix.usage;
-                combined
-                    .text
-                    .push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
-                combined.text.push_str(&prefix.text);
+    let (history, mut usage) = history.map_or((None, Usage::default()), |history| {
+        (Some(history.text), history.usage)
+    });
+    let split_turn = match split_turn {
+        Some(prompt) => match separate(context, prompt, input.prefix_tokens, cancel).await {
+            Ok(answer) => {
+                usage += &answer.usage;
+                Some(answer.text)
             }
             Err(mut error) => {
-                error.usage += &combined.usage;
+                error.usage += &usage;
                 return Err(error);
             }
-        }
-    }
+        },
+        None => None,
+    };
+    let combined = GeneratedSummary {
+        text: input.combine(history, split_turn.as_deref()),
+        usage,
+    };
     if cancel.is_cancelled() {
         let mut error = SummaryFailure::aborted();
         error.usage = combined.usage;
         return Err(error);
     }
-    if estimate_text_tokens(&combined.text) >= input.replaced_tokens {
+    if context.must_shrink && estimate_text_tokens(&combined.text) >= input.replaced_tokens {
         return Err(SummaryFailure {
             usage: combined.usage,
             ..SummaryFailure::new(
@@ -408,18 +514,10 @@ pub(crate) async fn branch(
     focus: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<GeneratedSummary, SummaryFailure> {
-    let messages = lowered(messages);
-    request(
-        context,
-        separate(
-            &messages,
-            None,
-            &context.prompts.rules,
-            &with_focus(&context.prompts.branch, focus),
-        ),
-        false,
-        replaced_tokens,
-        cancel,
-    )
-    .await
+    let prompt = separate_prompt(
+        &lowered(messages),
+        None,
+        &with_focus(&context.prompts.branch, focus),
+    );
+    separate(context, prompt, replaced_tokens, cancel).await
 }

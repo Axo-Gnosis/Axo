@@ -1,7 +1,7 @@
 [package]
 name = "axo-agy"
 version = "0.0.0"
-description = "Google Antigravity (agy acp) driver, isolated axo-bridge plugin, binary resolver, web-search tool, and quota usage for axo"
+description = "Google Antigravity (agy acp) for axo: external session driver with isolated axo-bridge plugin, sign-in, toolless completion, web search, quota usage, conversation cleanup, and binary management"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -34,6 +34,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

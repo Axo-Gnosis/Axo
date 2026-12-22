@@ -5,7 +5,7 @@ use axo_ai::{Model, ServiceTier, ThinkingLevel};
 use axo_macros::expose;
 
 use super::driver::{ActiveModel, SessionBackend};
-use super::{Session, SessionHooks, detached, journal};
+use super::{Session, SessionEvent, SessionHooks, detached, journal};
 use crate::config::TargetChoice;
 use crate::error::Error;
 use crate::store::{ChangeCause, Entry};
@@ -17,6 +17,38 @@ pub(super) struct Selection {
     pub(super) model: Option<ActiveModel>,
     pub(super) thinking: Option<ThinkingLevel>,
     pub(super) tier: Option<ServiceTier>,
+}
+
+/// A model selection a session could not apply. A host passes it to
+/// [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedTarget {
+    /// The resolved `provider/model` or `driver/model` selector, without suffixes.
+    pub selector: String,
+    pub thinking: Option<ThinkingLevel>,
+}
+
+/// Why a requested model was skipped.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SkipReason {
+    /// The model runs on another backend: `native` or a driver id.
+    CrossBackend { to: String },
+    /// This backend cannot switch models.
+    Unsupported,
+}
+
+/// One part of a mode's or keyword's selector that was not applied.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SelectionSkip {
+    Model {
+        requested: RequestedTarget,
+        reason: SkipReason,
+    },
+    /// This backend cannot switch the service tier.
+    Tier,
 }
 
 impl Selection {
@@ -135,30 +167,88 @@ impl SessionHooks {
         )
     }
 
+    /// Clamps a mid-turn `TargetChoice` from a mode or keyword so a cross-backend model or
+    /// unsupported tier keeps the current session model (and any compatible thinking level)
+    /// instead of failing the turn. Returns what was skipped.
+    pub(super) fn mid_turn_fallback_choice(
+        &self,
+        mut choice: TargetChoice,
+    ) -> (TargetChoice, Vec<SelectionSkip>) {
+        let caps = self.capabilities();
+        let mut skipped = Vec::new();
+        if let Some(target) = &choice.target
+            && let Some(skip) = self.model_skip(target, choice.thinking)
+        {
+            skipped.push(skip);
+            choice.target = None;
+            choice.tier = None;
+            if !caps.can_switch_thinking {
+                choice.thinking = None;
+            }
+        }
+        if choice.tier.is_some() && !caps.can_switch_tier {
+            skipped.push(SelectionSkip::Tier);
+            choice.tier = None;
+        }
+        (choice, skipped)
+    }
+
+    /// Why this session cannot switch to `model`, or `None` when it can.
+    pub(super) fn model_skip(
+        &self,
+        model: &ActiveModel,
+        thinking: Option<ThinkingLevel>,
+    ) -> Option<SelectionSkip> {
+        let reason = match self.check_model_backend(model, thinking).err()? {
+            Error::CrossBackendSwitch { to, .. } => SkipReason::CrossBackend { to },
+            _ => SkipReason::Unsupported,
+        };
+        Some(SelectionSkip::Model {
+            requested: RequestedTarget {
+                selector: model.selector(),
+                thinking,
+            },
+            reason,
+        })
+    }
+
+    /// Announces the parts of a mode or keyword selector that were not applied, if any.
+    pub(super) fn announce_kept(&self, cause: ChangeCause, skipped: Vec<SelectionSkip>) {
+        if !skipped.is_empty() {
+            let _ = self
+                .events
+                .send(Arc::new(SessionEvent::SelectionKept { cause, skipped }));
+        }
+    }
+
     /// Validates that switching to `model` is permitted on this session's backend.
-    pub(super) fn check_model_backend(&self, model: &ActiveModel) -> Result<(), Error> {
+    /// `thinking` is the level requested with it, carried by the error.
+    pub(super) fn check_model_backend(
+        &self,
+        model: &ActiveModel,
+        thinking: Option<ThinkingLevel>,
+    ) -> Result<(), Error> {
+        let cross = |from: &str, to: &str| Error::CrossBackendSwitch {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            target: Some(RequestedTarget {
+                selector: model.selector(),
+                thinking,
+            }),
+        };
         match (&self.backend, model) {
             (SessionBackend::Driven, _) => Err(Error::UnsupportedByBackend {
                 capability: "set_model".into(),
                 backend: self.backend.label(),
             }),
             (SessionBackend::Native, ActiveModel::Registry(_)) => Ok(()),
-            (SessionBackend::Native, ActiveModel::Driver(dm)) => Err(Error::CrossBackendSwitch {
-                from: "native".into(),
-                to: dm.driver.clone(),
-            }),
+            (SessionBackend::Native, ActiveModel::Driver(dm)) => Err(cross("native", &dm.driver)),
             (SessionBackend::Driver { driver }, ActiveModel::Registry(_)) => {
-                Err(Error::CrossBackendSwitch {
-                    from: driver.clone(),
-                    to: "native".into(),
-                })
+                Err(cross(driver, "native"))
             }
             (SessionBackend::Driver { driver }, ActiveModel::Driver(dm)) => {
                 if dm.driver != *driver {
-                    return Err(Error::CrossBackendSwitch {
-                        from: driver.clone(),
-                        to: dm.driver.clone(),
-                    });
+                    return Err(cross(driver, &dm.driver));
                 }
                 if !self.capabilities().can_switch_model {
                     return Err(Error::UnsupportedByBackend {
@@ -275,7 +365,7 @@ impl SessionHooks {
         tier: Option<ServiceTier>,
         cause: Option<ChangeCause>,
     ) -> Result<(), Error> {
-        self.check_model_backend(&model)?;
+        self.check_model_backend(&model, thinking)?;
         if tier.is_some() && !self.capabilities().can_switch_tier {
             return Err(Error::UnsupportedByBackend {
                 capability: "set_service_tier".into(),
@@ -542,7 +632,24 @@ impl Session {
                 } else {
                     live
                 };
-                models.into_iter().map(ActiveModel::Driver).collect()
+                let active_driver = self.hooks.selection().model.and_then(|m| match m {
+                    ActiveModel::Driver(dm) => Some((dm.driver, dm.id)),
+                    ActiveModel::Registry(_) => None,
+                });
+                models
+                    .into_iter()
+                    .filter(|dm| {
+                        self.hooks
+                            .inherited
+                            .models
+                            .policy_blockers(&dm.driver, &dm.id)
+                            .is_empty()
+                            || active_driver
+                                .as_ref()
+                                .is_some_and(|(d, id)| d == &dm.driver && id == &dm.id)
+                    })
+                    .map(ActiveModel::Driver)
+                    .collect()
             }
             SessionBackend::Driven => Vec::new(),
         }

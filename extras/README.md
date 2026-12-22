@@ -4,7 +4,7 @@ Optional capabilities for [axo](../README.md) hosts, kept out of axo's core in a
 
 | Crate | What it adds |
 |---|---|
-| `axo-agy` | Google Antigravity (`agy acp`) external session driver (`agy`), isolated `axo-bridge` plugin and `axo-agy-hook` binary, System + ACP Registry managed binary resolver, warm `search_web` worker/tool, and `agy usage --json` quota reporting ([README](axo-agy/README.md)) |
+| `axo-agy` | Google Antigravity (`agy acp`) through one `Agy` handle: external session driver (`agy`) with isolated `axo-bridge` plugin and `axo-agy-hook`, compaction and conversation cleanup, sign-in, toolless completion, warm web search, `agy usage --json` quota, and binary state (`PATH` with a minimum version, `PATH` only, or ACP Registry managed installs) ([README](axo-agy/README.md)) |
 | `axo-memory` | Long-term memory: linked Markdown notes in banks, hybrid keyword and vector search (bundled BGE-small embedder), a `memory://` scheme and `memory_search` tool, and capture of durable facts from sessions by a writer agent. AGPL-3.0-or-later ([README](axo-memory/README.md)) |
 | `axo-models` | `ModelSpec::download` uses the host HTTP client and reports `ModelState` over a watch channel. New files are checked against size and SHA-256; `is_complete` and reuse check size only |
 | `axo-oauth` | Login plumbing shared by the subscription providers: PKCE, `random_token` for independent 32-byte URL-safe draws, the loopback server a browser login redirects to, and its race with a pasted answer. A library for provider crates; hosts do not register it |
@@ -47,7 +47,7 @@ Usage limits are read through axo: `Models::usage(id)` returns what is known wit
 
 ## External harness drivers
 
-`axo-agy` implements `axo::SessionDriverFactory` (directly on `axo` and `axo-acp`) for Google Antigravity (`agy acp`), registered on `AxoBuilder::driver` as driver `"agy"`. It pairs an isolated `--gemini-dir` plugin (`axo-bridge` + `axo-agy-hook`) with `axo-acp`'s loopback MCP server, adds a System + Managed ACP Registry binary resolver, and exposes `Agy::search` / `Agy::search_tool` and `Agy::usage`. See the [crate README](axo-agy/README.md) and [upstream-sync.md](upstream-sync.md#axo-agy).
+`axo-agy` provides `Agy`, the single owner of everything Antigravity. `Agy::driver_factory` is an `axo::SessionDriverFactory` (built on `axo` and `axo-acp`) for driver `"agy"` (`DRIVER_ID`); register it on `AxoBuilder::driver` as soon as Antigravity is enabled, since `Agy::new` needs neither the binary nor `axo-agy-hook`. It pairs an isolated `--gemini-dir` plugin (`axo-bridge` + `axo-agy-hook`) with `axo-acp`'s loopback MCP server and answers the factory's account hooks (usage, sign-in, toolless completion) from `Agy`. Binary state is published on `Agy::subscribe_binary` and driven by `Agy::ensure_binary` / `Agy::update_managed`; `PATH` binaries must meet `MIN_AGY_VERSION`, and `BinaryPolicy::PathOnly` never downloads. `Agy::hook_status`, `Agy::search` / `Agy::search_tool`, and `Agy::usage` round it out. See the [crate README](axo-agy/README.md) and [upstream-sync.md](upstream-sync.md#axo-agy).
 
 ## Versioning
 

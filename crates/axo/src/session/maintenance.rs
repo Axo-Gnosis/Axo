@@ -10,10 +10,12 @@ use tokio_util::sync::CancellationToken;
 use super::SessionEvent;
 use super::delivery::Claim;
 use super::journal::{self, View};
-use super::{Selection, Session, SessionHooks, detached};
+use super::{Session, SessionBackend, SessionHooks, detached};
 use crate::compaction::elide::{Artifact, ElisionMode};
-use crate::compaction::{self, ClearGoal, Limits, TokenScale};
+use crate::compaction::summary::Summarizer;
+use crate::compaction::{self, ClearGoal, Limits, PreparedCompaction, TokenScale};
 use crate::config::{CompactionSettings, SummaryRequest};
+use crate::context::conversation::{lowered, serialize};
 use crate::error::Error;
 use crate::store::{CompactionReason, Entry, EntryId, SeqEntry, project};
 
@@ -63,6 +65,42 @@ pub enum MaintenanceKind {
 }
 
 const SUMMARY_ATTEMPTS: u32 = 3;
+/// Assumed when neither the driver nor its model reports a context window.
+const DRIVER_WINDOW: u64 = 200_000;
+/// Output allowance reserved for a driver's reply; drivers do not report one.
+const DRIVER_REPLY: u64 = 16_384;
+
+/// Whether axo started the compaction to make the next request fit.
+fn is_automatic(reason: CompactionReason) -> bool {
+    matches!(
+        reason,
+        CompactionReason::Threshold | CompactionReason::Overflow
+    )
+}
+
+/// The provider and model id a `usage` entry names.
+pub(super) struct ModelRef {
+    provider: String,
+    id: String,
+}
+
+impl From<&Model> for ModelRef {
+    fn from(model: &Model) -> Self {
+        Self {
+            provider: model.provider.clone(),
+            id: model.id.clone(),
+        }
+    }
+}
+
+/// A checkpoint waiting for its summary.
+struct PreparedCheckpoint {
+    id: EntryId,
+    /// The journal revision it was prepared from.
+    revision: u64,
+    scale: TokenScale,
+    compaction: PreparedCompaction,
+}
 /// Cold-cache clearing runs only on prompts at least this large, and only when it
 /// removes at least `COLD_CLEAR_MIN_REMOVED` tokens.
 const COLD_CLEAR_MIN_PROMPT: u64 = 150_000;
@@ -217,29 +255,18 @@ impl SessionHooks {
     pub(super) async fn save_usage(
         &self,
         kind: &str,
-        model: &Model,
+        model: &ModelRef,
         usage: Usage,
         note: Option<String>,
     ) -> Result<(), Error> {
         if self.shutdown.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.record_usage(kind, model, usage, note).await
-    }
-
-    /// Appends a `usage` entry for non-zero `usage`, even during shutdown.
-    pub(super) async fn record_usage(
-        &self,
-        kind: &str,
-        model: &Model,
-        usage: Usage,
-        note: Option<String>,
-    ) -> Result<(), Error> {
         self.record_usage_by(kind, &model.provider, &model.id, usage, note)
             .await
     }
 
-    /// Appends a `usage` entry for non-zero `usage` given explicit `(provider, model_id)`.
+    /// Appends a `usage` entry for non-zero `usage`, even during shutdown.
     pub(super) async fn record_usage_by(
         &self,
         kind: &str,
@@ -263,43 +290,76 @@ impl SessionHooks {
         Ok(())
     }
 
-    async fn summarize(
+    /// Runs summary requests on the session's own backend: its model, or its driver's
+    /// one-shot completion. A failure's usage is recorded here and returned with whether
+    /// retrying is pointless; a success returns the model to bill.
+    pub(super) async fn summarize(
         &self,
         limits: Limits,
         scale: TokenScale,
         kind: &str,
+        must_shrink: bool,
         generate: impl for<'a> AsyncFnOnce(
             compaction::summary::SummaryContext<'a>,
         ) -> Result<
             compaction::summary::GeneratedSummary,
             compaction::summary::SummaryFailure,
         >,
-    ) -> Result<Result<(compaction::summary::GeneratedSummary, Model), (Error, bool)>, Error> {
-        let Selection { thinking, .. } = self.effective_selection();
-        let model = self
-            .effective_registry_model()
-            .ok_or_else(|| Error::UnsupportedByBackend {
-                capability: kind.to_owned(),
-                backend: self.backend.label(),
-            })?;
-        let thinking = thinking.unwrap_or_default();
+    ) -> Result<Result<(compaction::summary::GeneratedSummary, ModelRef), (Error, bool)>, Error>
+    {
+        let (factory, model);
+        let (summarizer, thinking, reply, billed) = match &self.backend {
+            SessionBackend::Driver { driver } => {
+                let selection = self.selection();
+                factory = self.inherited.drivers.require(driver)?;
+                let model_id = selection.model.as_ref().map(|model| model.id().to_owned());
+                let billed = ModelRef {
+                    provider: driver.clone(),
+                    id: model_id.clone().unwrap_or_else(|| driver.clone()),
+                };
+                (
+                    Summarizer::Driver {
+                        factory: factory.as_ref(),
+                        model_id,
+                    },
+                    selection.thinking,
+                    limits.reply,
+                    billed,
+                )
+            }
+            SessionBackend::Native | SessionBackend::Driven => {
+                model =
+                    self.effective_registry_model()
+                        .ok_or_else(|| Error::UnsupportedByBackend {
+                            capability: kind.to_owned(),
+                            backend: self.backend.label(),
+                        })?;
+                (
+                    Summarizer::Native(self.inherited.streamer.as_ref(), &model),
+                    self.effective_selection().thinking,
+                    // The limits may be another model's, as in a handoff.
+                    limits.reply.min(model.max_tokens),
+                    ModelRef::from(&model),
+                )
+            }
+        };
         let context = compaction::summary::SummaryContext {
-            streamer: self.inherited.streamer.as_ref(),
-            model: &model,
+            summarizer,
             thinking,
             session_id: &self.session_id,
-            reply: limits.reply,
+            must_shrink,
+            reply,
             scale,
             prompts: &self.maintenance.prompts,
             retry: self.inherited.config.settings.retry.clone(),
             events: &self.events,
         };
         match generate(context).await {
-            Ok(summary) => Ok(Ok((summary, model))),
+            Ok(summary) => Ok(Ok((summary, billed))),
             Err(mut failure) => {
                 self.save_usage(
                     kind,
-                    &model,
+                    &billed,
                     std::mem::take(&mut failure.usage),
                     Some(failure.message.clone()),
                 )
@@ -308,6 +368,88 @@ impl SessionHooks {
                 Ok(Err((failure.into_error(), terminal)))
             }
         }
+    }
+
+    fn prepare_checkpoint(&self, limits: &Limits) -> Result<PreparedCheckpoint, Error> {
+        let view = self.journal.view();
+        // Named by the summary before it is written: the journal keeps this id.
+        let id = EntryId::generate(|id| view.has(id));
+        let compaction =
+            compaction::prepare_compaction(&view.projection, &view.entries, limits, id.clone())?;
+        Ok(PreparedCheckpoint {
+            id,
+            revision: view.revision,
+            scale: TokenScale::of(&view.projection),
+            compaction,
+        })
+    }
+
+    /// Journals `checkpoint` unless the context moved or it does not shrink the context,
+    /// recording the summary's usage on its own when the checkpoint is refused.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_checkpoint(
+        &self,
+        checkpoint: PreparedCheckpoint,
+        generated: compaction::summary::GeneratedSummary,
+        billed: &ModelRef,
+        reason: CompactionReason,
+        focus: Option<&str>,
+        limits: &Limits,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        let usage = generated.usage.clone();
+        let committed: Result<(), Error> = async {
+            self.check_live(cancel)?;
+            let before = checkpoint.compaction.tokens_before;
+            let entry = {
+                let view = self.journal.view();
+                if view.revision != checkpoint.revision {
+                    return Err(Error::ContextChanged);
+                }
+                // A driver keeps its own system prompt.
+                let system =
+                    self.backend
+                        .is_native()
+                        .then(|| {
+                            axo_ai::transcript::replay_system_message(
+                                view.projection.messages.iter().filter_map(
+                                    |message| match message {
+                                        AgentMessage::Llm(Message::System(system)) => Some(system),
+                                        _ => None,
+                                    },
+                                ),
+                            )
+                        })
+                        .flatten();
+                let entry = checkpoint.compaction.into_entry(
+                    &self.path,
+                    compaction::Checkpoint {
+                        base: journal::base_with_id(checkpoint.id),
+                        text: generated.text,
+                        usage: Some(generated.usage),
+                        reason,
+                        focus: focus.map(str::to_owned),
+                        system,
+                    },
+                );
+                Self::candidate(
+                    &view,
+                    std::slice::from_ref(&entry),
+                    before,
+                    limits,
+                    is_automatic(reason),
+                )?;
+                entry
+            };
+            self.append_if(checkpoint.revision, vec![entry]).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = &committed {
+            self.save_usage("compaction", billed, usage, Some(error.to_string()))
+                .await?;
+        }
+        committed
     }
 
     fn prepare_elision(
@@ -395,8 +537,7 @@ impl SessionHooks {
         focus: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<bool, Error> {
-        let automatic = reason != CompactionReason::Manual;
-        if automatic {
+        if is_automatic(reason) {
             let mode = ElisionMode::Clearing {
                 limits,
                 goal: ClearGoal::Below(limits.clearing_target()),
@@ -416,102 +557,43 @@ impl SessionHooks {
         let mut last_error = String::new();
         for _ in 0..SUMMARY_ATTEMPTS {
             self.check_live(cancel)?;
-            let (prepared, revision, scale, checkpoint, system) = {
-                let view = self.journal.view();
-                // Named by the summary before it is written: the journal keeps this id.
-                let checkpoint = EntryId::generate(|id| view.has(id));
-                let scale = TokenScale::of(&view.projection);
-                let prepared = compaction::prepare_compaction(
-                    &view.projection,
-                    &view.entries,
-                    &limits,
-                    checkpoint.clone(),
-                )?;
-                let system = axo_ai::transcript::replay_system_message(
-                    view.projection
-                        .messages
-                        .iter()
-                        .filter_map(|message| match message {
-                            AgentMessage::Llm(Message::System(system)) => Some(system),
-                            _ => None,
-                        }),
-                );
-                (prepared, view.revision, scale, checkpoint, system)
-            };
-            match self
-                .summarize(limits, scale, "compaction", async |context| {
-                    compaction::summary::generate(
-                        &context,
-                        &prepared.summary,
-                        method,
-                        focus,
-                        cancel,
-                    )
-                    .await
-                })
-                .await?
-            {
-                Err((error, terminal)) => {
-                    if terminal {
-                        return Err(error);
-                    }
-                    last_error = error.to_string();
-                    method = SummaryRequest::Separate;
-                }
-                Ok((generated, model)) => {
-                    let summary =
-                        compaction::history_summary(&generated.text, &self.path, &prepared.files);
-                    let committed: Result<(), Error> = async {
-                        self.check_live(cancel)?;
-                        let entry = Entry::Compaction {
-                            base: journal::base_with_id(checkpoint),
-                            summary,
-                            first_kept_entry_id: prepared.first_kept_entry_id,
-                            preserved_user_ids: prepared.preserved_user_ids,
-                            tokens_before: prepared.tokens_before,
-                            details: Some(prepared.files.details()),
-                            usage: Some(generated.usage.clone()),
-                            from_hook: None,
-                            reason: Some(reason),
-                            focus: focus.map(str::to_owned),
-                            system_message: system,
-                        };
-                        {
-                            let view = self.journal.view();
-                            if view.revision != revision {
-                                return Err(Error::ContextChanged);
-                            }
-                            Self::candidate(
-                                &view,
-                                std::slice::from_ref(&entry),
-                                prepared.tokens_before,
-                                &limits,
-                                automatic,
-                            )?;
-                        }
-                        self.append_if(revision, vec![entry]).await?;
-                        Ok(())
-                    }
-                    .await;
-                    match committed {
+            let checkpoint = self.prepare_checkpoint(&limits)?;
+            let generated = self
+                .summarize(
+                    limits,
+                    checkpoint.scale,
+                    "compaction",
+                    true,
+                    async |context| {
+                        compaction::summary::generate(
+                            &context,
+                            &checkpoint.compaction.summary,
+                            method,
+                            focus,
+                            cancel,
+                        )
+                        .await
+                    },
+                )
+                .await?;
+            let error = match generated {
+                Err((error, true)) => return Err(error),
+                Err((error, false)) => error,
+                Ok((generated, billed)) => {
+                    match self
+                        .commit_checkpoint(
+                            checkpoint, generated, &billed, reason, focus, &limits, cancel,
+                        )
+                        .await
+                    {
                         Ok(()) => return Ok(true),
-                        Err(error) => {
-                            self.save_usage(
-                                "compaction",
-                                &model,
-                                generated.usage,
-                                Some(error.to_string()),
-                            )
-                            .await?;
-                            if !matches!(error, Error::Compaction(_) | Error::ContextChanged) {
-                                return Err(error);
-                            }
-                            last_error = error.to_string();
-                            method = SummaryRequest::Separate;
-                        }
+                        Err(error @ (Error::Compaction(_) | Error::ContextChanged)) => error,
+                        Err(error) => return Err(error),
                     }
                 }
-            }
+            };
+            last_error = error.to_string();
+            method = SummaryRequest::Separate;
         }
         Err(Error::Compaction(last_error))
     }
@@ -629,7 +711,7 @@ impl SessionHooks {
             let mut candidate = None;
             for action in 0..SUMMARY_ATTEMPTS {
                 match self
-                    .summarize(limits, scale, "branch_summary", async |context| {
+                    .summarize(limits, scale, "branch_summary", true, async |context| {
                         compaction::summary::branch(
                             &context,
                             &messages,
@@ -693,6 +775,101 @@ impl SessionHooks {
         Ok(())
     }
 
+    /// The latest checkpoint on the active branch and every message the context keeps beside
+    /// it, as text that seeds a fresh external driver session. `None` without a checkpoint.
+    pub(super) fn compacted_context_for_driver(&self) -> Option<String> {
+        let view = self.journal.view();
+        let projection = &view.projection;
+        // The projection starts with the checkpoint's own messages.
+        let checkpoint = projection.sources.first()?;
+        let Entry::Compaction { summary, .. } = &*view.entries[checkpoint.entry_index].entry else {
+            return None;
+        };
+        let mut out = format!("<compaction-summary>\n{summary}\n</compaction-summary>");
+        let kept = serialize(&lowered(&projection.messages[checkpoint.messages.end..]));
+        if !kept.trim().is_empty() {
+            out.push_str(&format!("\n\n<recent-history-before-compaction>\n{kept}\n</recent-history-before-compaction>"));
+        }
+        Some(out)
+    }
+
+    /// Compaction limits for a driver whose model has this context window, when known.
+    pub(super) fn driver_limits(&self, window: Option<u64>) -> Result<Limits, Error> {
+        Limits::resolve_for_window(
+            window.unwrap_or(DRIVER_WINDOW),
+            DRIVER_REPLY,
+            &self.maintenance.settings,
+        )
+    }
+
+    async fn compact_driver(
+        &self,
+        focus: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        self.check_live(cancel)?;
+        let driver = self
+            .external_driver()
+            .ok_or_else(|| Error::UnsupportedByBackend {
+                capability: "compact".into(),
+                backend: self.backend.label(),
+            })?;
+        let reported = self
+            .driver_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|context| context.window);
+        let advertised = self
+            .selection()
+            .model
+            .and_then(|model| model.context_window());
+        let context_window = [reported, advertised]
+            .into_iter()
+            .flatten()
+            .find(|&window| window > 0);
+        let limits = self.driver_limits(context_window)?;
+        let checkpoint = self.prepare_checkpoint(&limits)?;
+        // The checkpoint itself is checked to shrink the context; its parts need not.
+        let (generated, billed) = self
+            .summarize(
+                limits,
+                checkpoint.scale,
+                "compaction",
+                false,
+                async |context| {
+                    compaction::summary::generate(
+                        &context,
+                        &checkpoint.compaction.summary,
+                        SummaryRequest::Separate,
+                        focus,
+                        cancel,
+                    )
+                    .await
+                },
+            )
+            .await?
+            .map_err(|(error, _)| error)?;
+        let reason = CompactionReason::Manual;
+        self.commit_checkpoint(
+            checkpoint, generated, &billed, reason, focus, &limits, cancel,
+        )
+        .await?;
+        driver.reset_compacted().await?;
+        let tokens = compaction::estimate(&self.journal.view().projection);
+        let usage = super::events::ContextUsage {
+            tokens,
+            window: context_window.unwrap_or(DRIVER_WINDOW),
+            trigger: None,
+            reserve: None,
+        };
+        *self
+            .driver_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(usage);
+        let _ = self.events.send(Arc::new(SessionEvent::Context(usage)));
+        Ok(())
+    }
+
     async fn standalone(
         self: Arc<Self>,
         agent: Option<Arc<Agent>>,
@@ -703,22 +880,27 @@ impl SessionHooks {
             true,
             async {
                 match operation {
-                    MaintenanceOperation::Compact { focus } => {
-                        let model = self.effective_registry_model().ok_or_else(|| {
-                            Error::UnsupportedByBackend {
-                                capability: "compact".into(),
-                                backend: self.backend.label(),
-                            }
-                        })?;
-                        let limits = Limits::resolve(&model, &self.maintenance.settings)?;
-                        self.compact_inner(
-                            CompactionReason::Manual,
-                            limits,
-                            focus.as_deref(),
-                            &cancel,
-                        )
-                        .await?;
-                    }
+                    MaintenanceOperation::Compact { focus } => match &self.backend {
+                        SessionBackend::Driver { .. } => {
+                            self.compact_driver(focus.as_deref(), &cancel).await?;
+                        }
+                        _ => {
+                            let model = self.effective_registry_model().ok_or_else(|| {
+                                Error::UnsupportedByBackend {
+                                    capability: "compact".into(),
+                                    backend: self.backend.label(),
+                                }
+                            })?;
+                            let limits = Limits::resolve(&model, &self.maintenance.settings)?;
+                            self.compact_inner(
+                                CompactionReason::Manual,
+                                limits,
+                                focus.as_deref(),
+                                &cancel,
+                            )
+                            .await?;
+                        }
+                    },
                     MaintenanceOperation::Shake(mode) => {
                         let mode = match mode {
                             ShakeMode::Elide => compaction::elide::ElisionMode::Elide,

@@ -285,7 +285,9 @@ fn is_zero(value: &i64) -> bool {
 pub struct ModeRestore {
     pub provider: String,
     pub model_id: String,
-    pub thinking_level: ThinkingLevel,
+    /// Absent when the backend had no thinking level selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(default)]
     pub service_tier: ServiceTier,
 }
@@ -1145,6 +1147,8 @@ pub enum CompactionReason {
     Threshold,
     /// Overflow recovery after a context-pressure response.
     Overflow,
+    /// `Session::handoff` seeding an external driver with the copied conversation.
+    Handoff,
 }
 /// The host-defined presentation of a submitted custom message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]

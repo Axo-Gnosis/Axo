@@ -318,3 +318,84 @@ fn foreign_signature_only_text_is_dropped() {
         Message::Assistant(assistant) if assistant.content == [text("answer")]
     ));
 }
+
+#[test]
+fn routed_tool_result_takes_the_assistant_call_name() {
+    let routed_call = |id: &str| {
+        AssistantBlock::ToolCall(ToolCall {
+            id: id.to_owned(),
+            name: "call".to_owned(),
+            arguments: Default::default(),
+            arguments_error: None,
+            thought_signature: None,
+        })
+    };
+    let routed_result = |id: &str, name: &str| {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.to_owned(),
+            tool_name: name.to_owned(),
+            content: vec![UserBlock::Text {
+                text: "ok".to_owned(),
+            }],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            duration_ms: None,
+        })
+    };
+
+    // Same-model provider-encoded replay (e.g. pi-google-ai-ultra / gemini-4-neon).
+    let provider_encoded = model(
+        ApiKind::ProviderEncoded,
+        "pi-google-ai-ultra",
+        "gemini-4-neon",
+        vec![InputKind::Text],
+    );
+    let same_model = transform_messages(
+        transcript(vec![
+            assistant(
+                &provider_encoded,
+                vec![routed_call("c1")],
+                StopReason::ToolUse,
+            ),
+            routed_result("c1", "triage_findings"),
+        ]),
+        &provider_encoded,
+    );
+    let Message::ToolResult(same_result) = &same_model[1] else {
+        panic!("expected tool result, got {:?}", same_model[1]);
+    };
+    assert_eq!(same_result.tool_call_id, "c1");
+    assert_eq!(same_result.tool_name, "call");
+
+    // Cross-model replay where Pass 1 normalizes the tool-call id.
+    let target = model(
+        ApiKind::OpenAiCompletions,
+        "openai",
+        "gpt-test",
+        vec![InputKind::Text],
+    );
+    let cross_model = transform_messages(
+        transcript(vec![
+            assistant(
+                &provider_encoded,
+                vec![routed_call("call_1|item_1")],
+                StopReason::ToolUse,
+            ),
+            routed_result("call_1|item_1", "triage_findings"),
+        ]),
+        &target,
+    );
+    let Message::ToolResult(cross_result) = &cross_model[1] else {
+        panic!("expected tool result, got {:?}", cross_model[1]);
+    };
+    assert_eq!(cross_result.tool_call_id, "call_1_item_1");
+    assert_eq!(cross_result.tool_name, "call");
+
+    // Orphaned tool result keeps its original tool_name.
+    let orphan = transform_messages(transcript(vec![routed_result("orphan", "probe")]), &target);
+    let Message::ToolResult(orphan_result) = &orphan[0] else {
+        panic!("expected tool result, got {:?}", orphan[0]);
+    };
+    assert_eq!(orphan_result.tool_name, "probe");
+}

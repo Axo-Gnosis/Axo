@@ -3,13 +3,17 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use axo_ai::{AccountUsage, now_ms};
+use axo_ai::auth::provider::LoginInteraction;
+use axo_ai::{AccountUsage, AuthActions, AuthMethodInfo, AuthState, ProviderStatus, now_ms};
 use axo_macros::expose;
 use indexmap::IndexMap;
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
-use super::{DriverInfo, DriverInitContext, DriverModel, SessionDriver};
+use super::{
+    DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext, DriverModel, SessionDriver,
+};
 use crate::error::Error;
 
 /// The shortest gap between two `SessionDriverFactory::usage` fetches per driver.
@@ -38,6 +42,55 @@ pub trait SessionDriverFactory: Send + Sync {
     async fn usage(&self) -> Result<Option<AccountUsage>, Error> {
         Ok(None)
     }
+
+    /// Runs a standalone one-shot completion without attaching to a live session.
+    async fn complete(
+        &self,
+        _req: DriverCompleteRequest,
+        _on_delta: Arc<dyn Fn(String) + Send + Sync>,
+        _cancel: CancellationToken,
+    ) -> Result<DriverAnswer, Error> {
+        Err(Error::UnsupportedByBackend {
+            capability: "complete".into(),
+            backend: self.id().to_owned(),
+        })
+    }
+
+    /// Authentication methods supported by this driver. `AuthMethodInfo::Login` means the
+    /// driver accepts [`SessionDriverFactory::login`], wherever the credential is stored.
+    fn auth_methods(&self) -> Vec<AuthMethodInfo> {
+        Vec::new()
+    }
+
+    /// Current authentication status for this driver.
+    async fn auth_status(&self) -> Result<ProviderStatus, Error> {
+        Ok(ProviderStatus {
+            state: AuthState::NotNeeded,
+            source: None,
+            actions: AuthActions::default(),
+        })
+    }
+
+    /// Starts an interactive login flow for this driver.
+    async fn login(&self, _interaction: &dyn LoginInteraction) -> Result<(), Error> {
+        Err(Error::UnsupportedByBackend {
+            capability: "login".into(),
+            backend: self.id().to_owned(),
+        })
+    }
+
+    /// Signs out of this driver, clearing any stored or external credentials.
+    async fn logout(&self) -> Result<(), Error> {
+        Err(Error::UnsupportedByBackend {
+            capability: "logout".into(),
+            backend: self.id().to_owned(),
+        })
+    }
+
+    /// Best-effort deletion of remote/external session state saved in `Entry::DriverState`.
+    async fn delete_session(&self, _saved_state: Value) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -56,6 +109,7 @@ struct RegisteredDriver {
 /// Thread-safe registry of external [`SessionDriverFactory`] instances owned by [`crate::Axo`].
 pub struct DriverRegistry {
     drivers: Mutex<IndexMap<String, RegisteredDriver>>,
+    changes: watch::Sender<u64>,
     usage_changes: watch::Sender<u64>,
 }
 
@@ -63,6 +117,7 @@ impl Default for DriverRegistry {
     fn default() -> Self {
         Self {
             drivers: Mutex::new(IndexMap::new()),
+            changes: watch::channel(0).0,
             usage_changes: watch::channel(0).0,
         }
     }
@@ -90,6 +145,7 @@ impl DriverRegistry {
     }
 
     /// Registers a driver factory; validates that `factory.id()` is colon-free and slash-free.
+    /// A native provider with the same id wins: `<id>/<model>` selectors resolve to it first.
     #[ext(skip = "takes a live SessionDriverFactory")]
     pub fn register(&self, factory: Arc<dyn SessionDriverFactory>) -> Result<(), Error> {
         let id = factory.id();
@@ -105,6 +161,7 @@ impl DriverRegistry {
                     usage: TrackedDriverUsage::default(),
                 },
             );
+        self.changes.send_modify(|rev| *rev += 1);
         Ok(())
     }
 
@@ -117,7 +174,7 @@ impl DriverRegistry {
             .shift_remove(id)
             .is_some();
         if removed {
-            self.usage_changes.send_modify(|rev| *rev += 1);
+            self.changes.send_modify(|rev| *rev += 1);
         }
         removed
     }
@@ -129,6 +186,20 @@ impl DriverRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .map(|entry| entry.factory.clone())
+    }
+
+    /// The factory registered under `id`, or `Error::DriverNotFound`.
+    #[ext(skip = "returns a live SessionDriverFactory")]
+    pub fn require(&self, id: &str) -> Result<Arc<dyn SessionDriverFactory>, Error> {
+        self.get(id)
+            .ok_or_else(|| Error::DriverNotFound(id.to_owned()))
+    }
+
+    /// Changes whenever a driver is registered or unregistered, or a refresh changes its
+    /// model list.
+    #[ext(skip = "live watch receiver")]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     #[ext(skip = "host registry query")]
@@ -195,13 +266,15 @@ impl DriverRegistry {
 
     #[ext(skip = "host registry query")]
     pub async fn refresh_models(&self, driver: &str) -> Result<Vec<DriverModel>, Error> {
-        let factory = self
-            .get(driver)
-            .ok_or_else(|| Error::DriverNotFound(driver.to_owned()))?;
-        let models = factory.refresh_models().await?;
-        let mut guard = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.get_mut(driver) {
-            entry.cached_models = Some(models.clone());
+        let models = self.require(driver)?.refresh_models().await?;
+        let changed = {
+            let mut guard = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get_mut(driver).is_some_and(|entry| {
+                entry.cached_models.replace(models.clone()).as_ref() != Some(&models)
+            })
+        };
+        if changed {
+            self.changes.send_modify(|rev| *rev += 1);
         }
         Ok(models)
     }

@@ -151,6 +151,7 @@ fn resolve_backend_selection(
                         return Err(Error::CrossBackendSwitch {
                             from: driver,
                             to: other.backend().label(),
+                            target: None,
                         });
                     }
                     None => suffix = suffix.or(choice.thinking),
@@ -202,6 +203,7 @@ fn resolve_backend_selection(
                 return Err(Error::CrossBackendSwitch {
                     from: "native".into(),
                     to: dm.driver.clone(),
+                    target: None,
                 });
             }
             let mut missing_model = None;
@@ -235,6 +237,7 @@ fn resolve_backend_selection(
                     return Err(Error::CrossBackendSwitch {
                         from: "native".into(),
                         to: dm.driver.clone(),
+                        target: None,
                     });
                 }
                 cascade.target = choice.target;
@@ -255,6 +258,7 @@ fn resolve_backend_selection(
                             return Err(Error::CrossBackendSwitch {
                                 from: "native".into(),
                                 to: dm.driver,
+                                target: None,
                             });
                         }
                         None => return Err(Error::NoModel),
@@ -964,6 +968,7 @@ impl Axo {
                 return Err(Error::CrossBackendSwitch {
                     from: saved.label(),
                     to: req.label(),
+                    target: None,
                 });
             }
         };

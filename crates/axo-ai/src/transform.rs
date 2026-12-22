@@ -47,6 +47,8 @@ pub(crate) fn replace_images(content: &[UserBlock], placeholder: &str) -> Vec<Us
 /// - text signatures from another model are dropped;
 /// - tool-call ids from another model are normalized for the target API, and the
 ///   matching tool results follow;
+/// - each matched tool result takes the name of its tool call (routed results carry the
+///   inner tool's name on the transcript, while wires expect the name the model called);
 /// - a tool call without a result gets a `"No result provided"` error result before the
 ///   next assistant or user message (system messages between a call and its results are
 ///   held until after the results).
@@ -116,7 +118,15 @@ pub fn transform_messages(transcript: Transcript, model: &Model) -> Transcript {
                 }
                 result.push(Message::Assistant(assistant));
             }
-            Message::ToolResult(tool_result) => {
+            Message::ToolResult(mut tool_result) => {
+                if !tool_result.tool_call_id.is_empty()
+                    && let Some(call) = pending
+                        .iter()
+                        .find(|call| call.id == tool_result.tool_call_id)
+                    && tool_result.tool_name != call.name
+                {
+                    tool_result.tool_name = call.name.clone();
+                }
                 answered.insert(tool_result.tool_call_id.clone());
                 result.push(Message::ToolResult(tool_result));
             }
