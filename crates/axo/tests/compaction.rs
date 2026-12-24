@@ -138,6 +138,7 @@ async fn seed_with_options(
                 delivered_jobs: Vec::new(),
                 setup: None,
                 prompt_estimate,
+                driver_checkpoint: None,
             })
             .await
             .unwrap();
@@ -1381,6 +1382,7 @@ async fn compaction_retains_an_oversized_call_result_group_as_a_unit() {
                 delivered_jobs: Vec::new(),
                 setup: None,
                 prompt_estimate: None,
+                driver_checkpoint: None,
             })
             .await
             .unwrap();

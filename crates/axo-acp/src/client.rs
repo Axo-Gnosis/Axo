@@ -46,7 +46,9 @@ use crate::fs_terminal::{AcpCallbacks, TerminalManager};
 use crate::protocol::{
     AcpConnection, InboundHandler, SessionStreamItem, close_session, shutdown_stdio_child,
 };
-use crate::turn::{TurnCoordinator, UsageTracker, map_stop_reason, run_main_updates};
+use crate::turn::{
+    AcpForkCheckpoint, TurnCoordinator, UsageTracker, map_stop_reason, run_main_updates,
+};
 
 /// Grace period after closing stdin before escalating to SIGTERM + SIGKILL (`KILL_GRACE` = 1s,
 /// giving ~3s total grace before force-kill).
@@ -54,12 +56,16 @@ const STDIN_EOF_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_USER: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_SHUTDOWN: Duration = Duration::from_millis(250);
+const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
+const JSONRPC_INVALID_PARAMS: i32 = -32602;
 
 /// Serializable resume state persisted in `Entry::DriverState.state` (NEVER secrets/tokens).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AcpSavedState {
     acp_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_cwd: Option<PathBuf>,
     /// The conversation is fresh and its first `session/prompt` still owes it the journal's
@@ -317,13 +323,19 @@ struct LiveRuntime {
     hook_bridge: Option<Arc<dyn HookBridge>>,
 }
 
+#[derive(Debug, Clone)]
+struct SessionIdentity {
+    acp_session_id: String,
+    lineage_id: String,
+}
+
 /// Live external ACP [`SessionDriver`] attached to one `axo` session.
 pub struct AcpDriver {
     adapter: Arc<dyn AcpAdapter>,
     cx: DriverInitContext,
     agent_info: AgentVersionInfo,
     mcp_servers: Vec<McpServer>,
-    acp_session_id: Mutex<String>,
+    identity: Mutex<SessionIdentity>,
     session_cwd: PathBuf,
     session_cwd_override: Option<PathBuf>,
     capabilities: SessionCapabilities,
@@ -523,6 +535,14 @@ impl AcpDriver {
             !adapter.seeds_context_in_session_meta()
         };
 
+        let initial_lineage_id = if resumed_existing {
+            parsed_saved
+                .as_ref()
+                .and_then(|s| s.lineage_id.clone())
+                .unwrap_or_else(|| acp_session_id.clone())
+        } else {
+            acp_session_id.clone()
+        };
         let config = Arc::new(Mutex::new(config_snapshot));
         let coordinator = Arc::new(TurnCoordinator::new(
             Arc::clone(&adapter),
@@ -541,7 +561,10 @@ impl AcpDriver {
             cx,
             agent_info,
             mcp_servers,
-            acp_session_id: Mutex::new(acp_session_id.clone()),
+            identity: Mutex::new(SessionIdentity {
+                acp_session_id: acp_session_id.clone(),
+                lineage_id: initial_lineage_id,
+            }),
             session_cwd,
             session_cwd_override,
             capabilities,
@@ -567,12 +590,6 @@ impl AcpDriver {
             mcp_server: res.mcp_server.take().expect("mcp_server present"),
             hook_bridge: res.hook_bridge.take(),
         });
-
-        if !resumed_existing
-            && let Err(err) = driver.cx.save_state(driver.saved_state_value(), None).await
-        {
-            warn!(%err, "failed to save initial ACP driver state");
-        }
 
         Ok(Arc::new(driver))
     }
@@ -670,13 +687,11 @@ impl AcpDriver {
             let live = live_guard.as_mut().ok_or(axo::Error::SessionClosed)?;
             let consumer = self.attach_main(new_id);
             *self.config.lock().unwrap_or_else(PoisonError::into_inner) = new_config;
-            let old_id = std::mem::replace(
-                &mut *self
-                    .acp_session_id
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-                new_id.to_owned(),
-            );
+            let old_id = {
+                let mut identity = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
+                identity.lineage_id = new_id.to_owned();
+                std::mem::replace(&mut identity.acp_session_id, new_id.to_owned())
+            };
             *self
                 .last_dispatched
                 .lock()
@@ -694,20 +709,29 @@ impl AcpDriver {
         Ok(old_id)
     }
 
-    fn current_session_id(&self) -> String {
-        self.acp_session_id
+    fn current_identity(&self) -> SessionIdentity {
+        self.identity
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    fn saved_state_value(&self) -> Value {
+    fn current_session_id(&self) -> String {
+        self.current_identity().acp_session_id
+    }
+
+    fn saved_state_for(&self, identity: SessionIdentity) -> Value {
         serde_json::to_value(AcpSavedState {
-            acp_session_id: self.current_session_id(),
+            acp_session_id: identity.acp_session_id,
+            lineage_id: Some(identity.lineage_id),
             session_cwd: self.session_cwd_override.clone(),
             needs_seed: self.needs_seed.load(Ordering::Acquire),
         })
         .expect("AcpSavedState serializes")
+    }
+
+    fn saved_state_value(&self) -> Value {
+        self.saved_state_for(self.current_identity())
     }
 
     async fn abort_run(
@@ -720,6 +744,46 @@ impl AcpDriver {
             run.flush_uncommitted_as_aborted(partial).await?;
         }
         Ok(RunOutcome::Aborted(reason))
+    }
+
+    async fn fork_session(
+        &self,
+        target_cwd: &Path,
+        identity: SessionIdentity,
+        meta: Option<Meta>,
+        fallback_on_invalid_params: bool,
+    ) -> Result<Option<Value>, axo::Error> {
+        let cwd = self
+            .session_cwd_override
+            .clone()
+            .unwrap_or_else(|| target_cwd.to_path_buf());
+        let req = ForkSessionRequest::new(identity.acp_session_id, cwd)
+            .mcp_servers(Vec::new())
+            .meta(meta);
+        let res: ForkSessionResponse = match self.connection.request("session/fork", &req).await {
+            Ok(res) => res,
+            Err(Error::Rpc {
+                code: JSONRPC_INVALID_PARAMS,
+                message,
+                ..
+            }) if fallback_on_invalid_params => {
+                warn!(
+                    %message,
+                    "ACP session/fork rejected checkpoint ({JSONRPC_INVALID_PARAMS}); falling back to seeded fork"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into_axo()),
+        };
+        let saved = AcpSavedState {
+            acp_session_id: res.session_id.0.to_string(),
+            lineage_id: Some(identity.lineage_id),
+            session_cwd: self.session_cwd_override.clone(),
+            needs_seed: self.needs_seed.load(Ordering::Acquire),
+        };
+        serde_json::to_value(saved)
+            .map(Some)
+            .map_err(|err| Error::Json(err).into_axo())
     }
 
     async fn apply_side_config(
@@ -813,6 +877,10 @@ impl SessionDriver for AcpDriver {
             .current_thinking
     }
 
+    fn initial_state(&self) -> Option<Value> {
+        Some(self.saved_state_value())
+    }
+
     fn available_models(&self) -> Vec<DriverModel> {
         self.config
             .lock()
@@ -865,11 +933,15 @@ impl SessionDriver for AcpDriver {
             prompt_blocks.insert(0, ContentBlock::Text(TextContent::new(context)));
         }
 
+        let identity = self.current_identity();
         // Persist last_dispatched_submission_id (and the consumed seed) BEFORE dispatching
         // session/prompt so crash + session/resume never duplicates a prompt or its seed.
         if let Err(err) = self
             .cx
-            .save_state(self.saved_state_value(), submission_id.clone())
+            .save_state(
+                self.saved_state_for(identity.clone()),
+                submission_id.clone(),
+            )
             .await
         {
             self.needs_seed.fetch_or(seeding, Ordering::AcqRel);
@@ -900,12 +972,13 @@ impl SessionDriver for AcpDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(active_turn_cancel.clone());
 
-        let session_id = self.current_session_id();
+        let session_id = identity.acp_session_id;
         self.bridge.reset_turn();
         let turn_abort = self
             .coordinator
             .begin_turn(
                 Arc::clone(&run),
+                identity.lineage_id,
                 self.adapter.id().to_owned(),
                 model_id,
                 thinking,
@@ -1113,29 +1186,38 @@ impl SessionDriver for AcpDriver {
         Ok(applied)
     }
 
-    async fn fork_leaf(&self, target_cwd: &Path) -> Result<Value, axo::Error> {
+    async fn fork_leaf(&self, target_cwd: &Path) -> Result<Option<Value>, axo::Error> {
         if !self.supports_fork {
-            return Err(axo::Error::UnsupportedByBackend {
-                capability: "fork_leaf".into(),
-                backend: self.adapter.id().to_owned(),
-            });
+            return Ok(None);
         }
-        let cwd = self
-            .session_cwd_override
-            .clone()
-            .unwrap_or_else(|| target_cwd.to_path_buf());
-        let req = ForkSessionRequest::new(self.current_session_id(), cwd).mcp_servers(Vec::new());
-        let res: ForkSessionResponse = self
-            .connection
-            .request("session/fork", &req)
+        self.fork_session(target_cwd, self.current_identity(), None, false)
             .await
-            .map_err(Error::into_axo)?;
-        let saved = AcpSavedState {
-            acp_session_id: res.session_id.0.to_string(),
-            session_cwd: self.session_cwd_override.clone(),
-            needs_seed: false,
+    }
+
+    async fn fork_at(
+        &self,
+        checkpoint: &Value,
+        target_cwd: &Path,
+    ) -> Result<Option<Value>, axo::Error> {
+        if !self.supports_fork {
+            return Ok(None);
+        }
+        let Ok(cp) = serde_json::from_value::<AcpForkCheckpoint>(checkpoint.clone()) else {
+            return Ok(None);
         };
-        serde_json::to_value(saved).map_err(|err| Error::Json(err).into_axo())
+        let identity = self.current_identity();
+        if cp.lineage != identity.lineage_id {
+            return Ok(None);
+        }
+        let Some(meta) = self
+            .adapter
+            .session_fork_meta(&cp.message_id, &self.agent_info)
+            .and_then(value_to_meta)
+        else {
+            return Ok(None);
+        };
+        self.fork_session(target_cwd, identity, Some(meta), true)
+            .await
     }
 
     async fn side(
@@ -1546,7 +1628,10 @@ async fn open_or_resume_session(
                     }
                     return Ok((saved.acp_session_id.clone(), true));
                 }
-                Err(Error::Rpc { code: -32601, .. }) if supports_load => {
+                Err(Error::Rpc {
+                    code: JSONRPC_METHOD_NOT_FOUND,
+                    ..
+                }) if supports_load => {
                     try_load = true;
                 }
                 Err(err) => {

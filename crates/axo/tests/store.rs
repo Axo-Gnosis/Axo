@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axo::{
     ContextReplacement, Entry, EntryBase, EntryId, Header, JsonlStore, NameSource, SeqEntry,
-    SessionStore, SubmissionKind, project,
+    SessionBackend, SessionStore, SubmissionKind, project,
 };
 use axo::{Error, PromptPart};
 use axo_agent::AgentMessage;
@@ -34,6 +34,7 @@ fn user_entry(id: &str, parent: Option<&str>, text: &str) -> Entry {
         delivered_jobs: Vec::new(),
         setup: None,
         prompt_estimate: None,
+        driver_checkpoint: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn assistant_entry(id: &str, parent: &str, text: &str) -> Entry {
         delivered_jobs: Vec::new(),
         setup: None,
         prompt_estimate: None,
+        driver_checkpoint: None,
     }
 }
 
@@ -618,4 +620,104 @@ async fn listings_show_the_latest_name_and_icon() {
         listed().await,
         (Some("two".into()), None, Some(NameSource::User))
     );
+}
+
+#[test]
+fn driver_state_freshness_tracks_backend_and_mutations() {
+    let seq = |entries: Vec<Entry>| -> Vec<SeqEntry> {
+        entries
+            .into_iter()
+            .zip(0..)
+            .map(|(entry, seq)| SeqEntry {
+                seq,
+                entry: Arc::new(entry),
+            })
+            .collect()
+    };
+    let fake = SessionBackend::Driver {
+        driver: "fake".into(),
+    };
+    let driver_state = |id: &str, parent: Option<&str>| Entry::DriverState {
+        base: base(id, parent),
+        driver: "fake".into(),
+        state: serde_json::json!({"conv": 1}),
+        last_dispatched_submission_id: None,
+    };
+    let backend_change =
+        |id: &str, parent: &str, from: SessionBackend, to: SessionBackend| Entry::BackendChange {
+            base: base(id, Some(parent)),
+            from,
+            to,
+            seeded: false,
+        };
+
+    // Single-backend driver session stays fresh.
+    let single = seq(vec![
+        driver_state("ds", None),
+        user_entry("u1", Some("ds"), "hello"),
+        assistant_entry("a1", "u1", "hi"),
+    ]);
+    let projected = project(&single, None);
+    assert!(projected.driver_state.as_ref().is_some_and(|ds| ds.fresh));
+    assert!(projected.resumable_driver_state("fake").is_some());
+
+    // Zero-turn switch to Native keeps DriverState fresh.
+    let mut to_native = vec![
+        driver_state("ds", None),
+        user_entry("u1", Some("ds"), "hello"),
+        assistant_entry("a1", "u1", "hi"),
+        backend_change("bc1", "a1", fake.clone(), SessionBackend::Native),
+    ];
+    let projected = project(&seq(to_native.clone()), None);
+    assert!(projected.driver_state.as_ref().is_some_and(|ds| ds.fresh));
+    assert!(projected.resumable_driver_state("fake").is_some());
+
+    // Zero-turn round-trip back to the driver remains fresh.
+    let mut round_trip = to_native.clone();
+    round_trip.push(backend_change(
+        "bc2",
+        "bc1",
+        SessionBackend::Native,
+        fake.clone(),
+    ));
+    let projected = project(&seq(round_trip), None);
+    assert!(projected.driver_state.as_ref().is_some_and(|ds| ds.fresh));
+    assert!(projected.resumable_driver_state("fake").is_some());
+
+    // A Native Message invalidates freshness.
+    let mut after_msg = to_native.clone();
+    after_msg.push(user_entry("u2", Some("bc1"), "native turn"));
+    let projected = project(&seq(after_msg), None);
+    assert!(!projected.driver_state.as_ref().unwrap().fresh);
+    assert!(projected.resumable_driver_state("fake").is_none());
+
+    // A Native CustomMessage invalidates freshness.
+    to_native.push(Entry::CustomMessage {
+        base: base("cm", Some("bc1")),
+        custom_type: "note".into(),
+        content: vec![UserBlock::Text {
+            text: "native note".into(),
+        }],
+        details: None,
+        display: true,
+    });
+    let projected = project(&seq(to_native), None);
+    assert!(!projected.driver_state.as_ref().unwrap().fresh);
+    assert!(projected.resumable_driver_state("fake").is_none());
+
+    // A ContextEdit invalidates freshness even on a driver session.
+    let edited = seq(vec![
+        backend_change("bc0", "missing", SessionBackend::Native, fake.clone()),
+        driver_state("ds", Some("bc0")),
+        user_entry("u1", Some("ds"), "hello"),
+        assistant_entry("a1", "u1", "hi"),
+        Entry::ContextEdit {
+            base: base("ce", Some("a1")),
+            target_id: EntryId("u1".into()),
+            replacement: None,
+        },
+    ]);
+    let projected = project(&edited, None);
+    assert!(!projected.driver_state.as_ref().unwrap().fresh);
+    assert!(projected.resumable_driver_state("fake").is_none());
 }

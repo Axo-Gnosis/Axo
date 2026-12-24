@@ -5,23 +5,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axo_agent::{AgentMessage, Replay};
-use axo_ai::{Message, UserBlock};
+use axo_ai::{Message, StopReason, UserBlock};
 use axo_macros::expose;
+use serde_json::Value;
 
-use super::driver::ActiveModel;
-use super::{ARTIFACTS_DIR, Engine, LOCAL_DIR, Selection, Session, SessionSetup};
+use super::driver::{ActiveModel, SessionBackend, SessionDriver, SessionDriverFactory};
+use super::seed::{self, SeedCheckpoint, SeedOutcome};
+use super::{ARTIFACTS_DIR, DriverLaunch, Engine, LOCAL_DIR, Selection, Session, SessionSetup};
 use crate::error::Error;
 use crate::input::PromptPart;
 use crate::recovery::{RecoveryPlan, open_run, plan_recovery};
-use crate::store::{self, Entry, EntryBase, EntryId, Header, SeqEntry, project};
+use crate::store::{self, CompactionReason, Entry, EntryBase, EntryId, Header, SeqEntry, project};
 use crate::tools::snapshots::SNAPSHOTS_DIR;
 use crate::tools::{self, SnapshotStore};
+
+/// How a forked session's execution backend was initialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ForkOutcome {
+    /// Native `axo` fork, provider-native `session/fork` (full history & prompt cache intact),
+    /// or a fresh empty session forked before the first assistant reply.
+    Native,
+    /// Fresh external session seeded with verbatim recent history up to the fork point.
+    SeededExcerpt,
+    /// Fresh external session seeded with a summary + recent tail + `local://fork-history.md`.
+    SeededSummarized,
+}
 
 /// A new session copied from a point of another.
 pub struct Fork {
     pub session: Session,
     /// The parts of the user message forked at, for the client to edit and resubmit.
     pub editable: Option<Vec<PromptPart>>,
+    /// Whether the fork preserved provider-native state or seeded a fresh external session.
+    pub outcome: ForkOutcome,
 }
 
 #[expose(block = SESSION_FORK, object = "session")]
@@ -34,12 +51,27 @@ impl Session {
     /// `Axo::open_session` resolves it as an independent root.
     #[ext(skip = "lifecycle belongs to the host")]
     pub async fn fork(&self, entry_id: &EntryId) -> Result<Fork, Error> {
+        let (mut current_engine, mut current_backend, mut caps) = self
+            .hooks
+            .engine_backend_and_capabilities()
+            .ok_or(Error::SessionClosed)?;
+        let _idle = if !caps.can_fork_while_running {
+            let guard = self.hooks.claim_idle_guard()?;
+            (current_engine, current_backend, caps) = self
+                .hooks
+                .engine_backend_and_capabilities()
+                .ok_or(Error::SessionClosed)?;
+            Some(guard)
+        } else {
+            None
+        };
         let Selection {
             model,
             thinking,
             tier,
         } = self.hooks.selection();
-        let caps = self.capabilities();
+
+        // Re-read the path AFTER claiming idle so the copied path reflects the settled journal.
         let (path, editable, is_leaf) = {
             let log = self.hooks.journal.view();
             let index: HashMap<&str, &SeqEntry> = log
@@ -77,18 +109,44 @@ impl Session {
                 }
                 entry => (entry.id(), None),
             };
-            let current_leaf = log
-                .projection
-                .path()
-                .last()
-                .and_then(|&idx| log.entries[idx].entry.id());
-            let is_leaf = editable.is_none() && next == current_leaf;
-            let path = next.map_or_else(Vec::new, |id| {
-                store::path_to(&log.entries, id)
-                    .into_iter()
-                    .map(|index| log.entries[index].entry.clone())
-                    .collect()
-            });
+            let (path, is_leaf) = match (editable.is_none(), next) {
+                (true, Some(target_id)) => {
+                    let branch = log.projection.path();
+                    let semantic_leaf = branch
+                        .iter()
+                        .rposition(|&idx| log.entries[idx].entry.id() == Some(target_id))
+                        .is_some_and(|pos| {
+                            !branch[pos + 1..]
+                                .iter()
+                                .any(|&idx| advances_conversation(&log.entries[idx].entry))
+                        });
+                    if semantic_leaf {
+                        (
+                            branch
+                                .iter()
+                                .map(|&idx| log.entries[idx].entry.clone())
+                                .collect(),
+                            true,
+                        )
+                    } else {
+                        (
+                            store::path_to(&log.entries, target_id)
+                                .into_iter()
+                                .map(|index| log.entries[index].entry.clone())
+                                .collect(),
+                            false,
+                        )
+                    }
+                }
+                (_, Some(target_id)) => (
+                    store::path_to(&log.entries, target_id)
+                        .into_iter()
+                        .map(|index| log.entries[index].entry.clone())
+                        .collect(),
+                    false,
+                ),
+                (_, None) => (Vec::new(), false),
+            };
             (path, editable, is_leaf)
         };
 
@@ -96,65 +154,88 @@ impl Session {
             if !caps.can_fork_leaf {
                 return Err(Error::UnsupportedByBackend {
                     capability: "fork_leaf".into(),
-                    backend: self.hooks.backend.label(),
+                    backend: current_backend.label(),
                 });
             }
         } else if !caps.can_fork_at_entry {
             return Err(Error::UnsupportedByBackend {
                 capability: "fork_at_entry".into(),
-                backend: self.hooks.backend.label(),
+                backend: current_backend.label(),
             });
         }
-
-        let (driver_factory, forked_driver_state) = match &self.engine {
-            Engine::External(driver) => {
-                if !is_leaf {
-                    return Err(Error::UnsupportedByBackend {
-                        capability: "fork_at_entry".into(),
-                        backend: self.hooks.backend.label(),
-                    });
-                }
-                let driver_id = self
-                    .hooks
-                    .backend
-                    .driver_id()
-                    .ok_or_else(|| Error::DriverNotFound("unknown".into()))?;
-                let factory = self
-                    .inherited
-                    .drivers
-                    .get(driver_id)
-                    .ok_or_else(|| Error::DriverNotFound(driver_id.to_owned()))?;
-                // Keep fork_leaf before store.create so a failed driver fork leaves no
-                // orphaned fork file referencing the parent's DriverState.
-                let state = driver.fork_leaf(&self.hooks.inherited.cwd).await?;
-                (Some(factory), Some((driver_id.to_owned(), state)))
-            }
-            Engine::Native(_) | Engine::Driven => (None, None),
-        };
 
         let mut header = Header::new(
             self.hooks.inherited.cwd.clone(),
             Some(self.hooks.path.clone()),
             Some(entry_id.clone()),
         );
-        header.backend = self.hooks.backend.clone();
+        header.backend = current_backend.clone();
         let session_id = header.id.clone();
-        let mut writer = self.inherited.store.create(header).await?;
-        self.copy_side_files(
-            &writer.path().with_extension(""),
-            path.iter().map(|entry| &**entry),
-        )
-        .await;
-        let mut entries = Vec::with_capacity(path.len() + 2);
-        for entry in path {
-            entries.push(writer.append(Arc::unwrap_or_clone(entry)).await?);
-        }
+
+        // Strip all parent DriverState entries on every backend so forks of mixed-backend
+        // sessions never resume or delete the parent's remote conversation.
+        let mut relinked_entries =
+            seed::relinked(&path, |entry| !matches!(entry, Entry::DriverState { .. }));
         // A run open at the fork point continues nowhere: close it so opening the fork
         // does not try to recover it.
-        if let Some(entry) = close_open_run(&entries, model.as_ref(), "fork") {
-            entries.push(writer.append(entry).await?);
+        if let Some(close) = close_open_run(&relinked_entries, model.as_ref(), "fork") {
+            relinked_entries.push(seed::next(&relinked_entries, close));
         }
-        let driver_resume = if let Some((driver, state)) = forked_driver_state {
+
+        // Resolve external driver fork or seed checkpoint BEFORE store.create so a failed
+        // driver RPC or seeding attempt leaves no orphaned fork file on disk.
+        let (driver_factory, forked_state, seed_cp, outcome) = match current_engine {
+            Engine::External(driver) => {
+                self.prepare_external_fork(
+                    driver,
+                    &current_backend,
+                    &relinked_entries,
+                    model.as_ref(),
+                    is_leaf,
+                )
+                .await?
+            }
+            Engine::Native(_) | Engine::Driven => (None, None, None, ForkOutcome::Native),
+        };
+
+        let mut writer = self.inherited.store.create(header).await?;
+        let side_dir = writer.path().with_extension("");
+        self.copy_side_files(&side_dir, relinked_entries.iter().map(|seq| &*seq.entry))
+            .await;
+        let mut entries = Vec::with_capacity(relinked_entries.len() + 3);
+        for seq in &relinked_entries {
+            entries.push(writer.append((*seq.entry).clone()).await?);
+        }
+        let seeded = seed_cp.is_some();
+        if let Some(cp) = seed_cp {
+            seed::write_history(&side_dir, &relinked_entries, seed::FORK_HISTORY_FILE).await?;
+            let cp_entry = cp.into_entry(writer.path());
+            entries.push(writer.append(cp_entry).await?);
+        }
+        let projected = project(&relinked_entries, None);
+        if let Some(prev) = projected.backend
+            && prev != current_backend
+        {
+            let parent = entries
+                .last()
+                .and_then(|last| last.entry.id())
+                .map(|id| EntryId(id.to_owned()));
+            let id = EntryId::generate(|id| entries.iter().any(|seq| seq.entry.id() == Some(id)));
+            entries.push(
+                writer
+                    .append(Entry::BackendChange {
+                        base: EntryBase::new(id, parent),
+                        from: prev,
+                        to: current_backend.clone(),
+                        seeded,
+                    })
+                    .await?,
+            );
+        }
+        let driver_launch = if let Some(state) = forked_state {
+            let driver_id = current_backend
+                .driver_id()
+                .ok_or_else(|| Error::DriverNotFound("unknown".into()))?;
             let parent = entries
                 .last()
                 .and_then(|last| last.entry.id())
@@ -164,15 +245,15 @@ impl Session {
                 writer
                     .append(Entry::DriverState {
                         base: EntryBase::new(id, parent),
-                        driver,
+                        driver: driver_id.to_owned(),
                         state: state.clone(),
                         last_dispatched_submission_id: None,
                     })
                     .await?,
             );
-            Some(Some(state))
+            DriverLaunch::Resume(Some(state))
         } else {
-            None
+            DriverLaunch::Create
         };
 
         let projection = project(&entries, None);
@@ -183,9 +264,9 @@ impl Session {
             inherited: Arc::new(inherited),
             layers,
             merged: None,
-            backend: self.hooks.backend.clone(),
+            backend: current_backend,
             driver_factory,
-            driver_resume,
+            driver_launch,
             model,
             thinking,
             tier,
@@ -197,7 +278,70 @@ impl Session {
             link: None,
         })
         .await?;
-        Ok(Fork { session, editable })
+        Ok(Fork {
+            session,
+            editable,
+            outcome,
+        })
+    }
+
+    async fn prepare_external_fork(
+        &self,
+        driver: Arc<dyn SessionDriver>,
+        backend: &SessionBackend,
+        relinked_entries: &[SeqEntry],
+        model: Option<&ActiveModel>,
+        is_leaf: bool,
+    ) -> Result<PreparedFork, Error> {
+        let driver_id = backend
+            .driver_id()
+            .ok_or_else(|| Error::DriverNotFound("unknown".into()))?;
+        let factory = self.inherited.drivers.require(driver_id)?;
+
+        let (forked_state, seed_cp, outcome) = if !seed::has_conversation_messages(relinked_entries)
+        {
+            // Case A: empty conversation (e.g. forking Turn 1's user message).
+            (None, None, ForkOutcome::Native)
+        } else {
+            let native_state = if is_leaf {
+                // Case B: leaf fork.
+                driver.fork_leaf(&self.hooks.inherited.cwd).await?
+            } else if let Some(checkpoint) = native_checkpoint_for_path(relinked_entries) {
+                // Case C: mid-transcript fork with a valid driver checkpoint.
+                driver
+                    .fork_at(checkpoint, &self.hooks.inherited.cwd)
+                    .await?
+            } else {
+                None
+            };
+
+            if let Some(state) = native_state {
+                (Some(state), None, ForkOutcome::Native)
+            } else {
+                // Case D: seeded fallback into a fresh external conversation.
+                let context_window = model.and_then(ActiveModel::context_window);
+                match self
+                    .hooks
+                    .seed_checkpoint(
+                        relinked_entries,
+                        context_window,
+                        CompactionReason::Fork,
+                        seed::FORK_HISTORY_POINTER,
+                    )
+                    .await?
+                {
+                    Some((cp, SeedOutcome::Summarized)) => {
+                        (None, Some(cp), ForkOutcome::SeededSummarized)
+                    }
+                    Some((cp, SeedOutcome::Excerpt)) => {
+                        (None, Some(cp), ForkOutcome::SeededExcerpt)
+                    }
+                    None => (None, None, ForkOutcome::Native),
+                }
+            }
+        };
+
+        Ok((Some(factory), forked_state, seed_cp, outcome))
     }
 
     /// Copies this session's side files into `child_dir`, the new session holding a copy of
@@ -216,6 +360,71 @@ impl Session {
         )
         .await;
     }
+}
+
+type PreparedFork = (
+    Option<Arc<dyn SessionDriverFactory>>,
+    Option<Value>,
+    Option<SeedCheckpoint>,
+    ForkOutcome,
+);
+
+/// Whether `entry` advances the conversation state after an entry on the active path.
+fn advances_conversation(entry: &Entry) -> bool {
+    matches!(
+        entry,
+        Entry::Message { message, .. } if !matches!(message, AgentMessage::Llm(Message::System(_)))
+    ) || matches!(
+        entry,
+        Entry::CustomMessage { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::HostToolCall { .. }
+            | Entry::FileRestore { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::BackendChange { .. }
+            | Entry::Leaf { .. }
+    )
+}
+
+/// Returns the `driver_checkpoint` of the last completed assistant message on `entries`,
+/// provided no user message, custom message, context edit, backend switch, compaction, or
+/// branch summary appears after it.
+fn native_checkpoint_for_path(entries: &[SeqEntry]) -> Option<&Value> {
+    let (pos, assistant, checkpoint) =
+        entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(pos, seq)| match &*seq.entry {
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::Assistant(assistant)),
+                    driver_checkpoint,
+                    ..
+                } => Some((pos, assistant, driver_checkpoint.as_ref())),
+                _ => None,
+            })?;
+    if matches!(
+        assistant.stop_reason,
+        StopReason::ToolUse | StopReason::Error | StopReason::Aborted
+    ) {
+        return None;
+    }
+    for seq in &entries[pos + 1..] {
+        match &*seq.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::User(_)) | AgentMessage::Custom(_),
+                ..
+            }
+            | Entry::CustomMessage { .. }
+            | Entry::ContextEdit { .. }
+            | Entry::BackendChange { .. }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. } => return None,
+            _ => {}
+        }
+    }
+    checkpoint
 }
 
 /// Collects the snapshot blob hashes referenced by `entries`.

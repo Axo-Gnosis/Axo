@@ -255,11 +255,11 @@ impl SessionHooks {
 
         let (open_run_id, remaining, wake) = {
             let log = self.journal.view();
-            let last_dispatched = log
-                .projection
-                .driver_state
-                .as_ref()
-                .and_then(|(_, _, last)| last.as_deref());
+            let last_dispatched = self.backend().driver_id().and_then(|driver| {
+                log.projection
+                    .resumable_driver_state(driver)
+                    .and_then(|ds| ds.last_dispatched_submission_id.as_deref())
+            });
             let open_run_id = open_run(&log.entries, &log.projection).map(|(_, id)| id.clone());
             let mut wake = false;
             let mut remaining = Vec::new();
@@ -327,7 +327,7 @@ impl SessionHooks {
         &self,
         policy: RecoveryPolicy,
     ) -> Result<Option<Resumption>, Error> {
-        match &self.backend {
+        match self.backend() {
             SessionBackend::Driven => return Ok(None),
             SessionBackend::Driver { .. } => return self.recover_external(policy).await,
             SessionBackend::Native => {}
@@ -475,6 +475,7 @@ impl SessionHooks {
                             delivered_jobs: Vec::new(),
                             setup: None,
                             prompt_estimate: None,
+                            driver_checkpoint: None,
                         }
                     })
                     .collect();

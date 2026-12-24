@@ -2,8 +2,6 @@ use std::path::PathBuf;
 
 use axo_macros::expose;
 
-use crate::session::RequestedTarget;
-
 /// Data reported by a terminal completion error, including any billed usage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -129,15 +127,6 @@ pub enum Error {
     /// The session's backend does not support the requested operation.
     #[error("Operation {capability} is not supported by backend {backend}")]
     UnsupportedByBackend { capability: String, backend: String },
-    /// Switching between backends (e.g. native vs external driver, or two drivers) mid-session.
-    #[error("Cannot switch backend mid-session from {from} to {to}")]
-    CrossBackendSwitch {
-        from: String,
-        to: String,
-        /// The model that was asked for, ready for `Session::handoff`; `None` when creating or
-        /// opening a session on a backend it does not have.
-        target: Option<RequestedTarget>,
-    },
     /// No `SessionDriverFactory` is registered under this driver id.
     #[error("Session driver not found: {0}")]
     DriverNotFound(String),
@@ -187,7 +176,6 @@ pub enum ErrorCode {
     SessionBusy,
     EntryNotFound,
     UnsupportedByBackend,
-    CrossBackendSwitch,
     DriverNotFound,
     SessionClosed,
 }
@@ -248,7 +236,6 @@ impl Error {
             Self::SessionBusy { .. } => ErrorCode::SessionBusy,
             Self::EntryNotFound(_) => ErrorCode::EntryNotFound,
             Self::UnsupportedByBackend { .. } => ErrorCode::UnsupportedByBackend,
-            Self::CrossBackendSwitch { .. } => ErrorCode::CrossBackendSwitch,
             Self::DriverNotFound(_) => ErrorCode::DriverNotFound,
             Self::SessionClosed => ErrorCode::SessionClosed,
         }

@@ -88,7 +88,7 @@ impl SessionHooks {
     }
 
     pub(super) fn default_delivery(&self) -> DeliveryMode {
-        if self.backend.is_driven() {
+        if self.backend().is_driven() {
             DeliveryMode::PullOnly
         } else {
             DeliveryMode::Push
@@ -179,7 +179,7 @@ impl SessionHooks {
             agent.set_tools(self.declared_tools());
             agent.set_deferred(catalog);
         }
-        if self.engine.get().is_some() {
+        if self.current_engine().is_some() {
             let _ = self.events.send(Arc::new(SessionEvent::ToolsChanged));
         }
     }

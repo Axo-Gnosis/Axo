@@ -22,7 +22,7 @@ use crate::jobs::child::turn_budget_wrap_up;
 use crate::session::events::{ContextUsage, SessionEvent};
 use crate::session::prompt::{DeliveryMode, GuidanceOptions, SessionGuidance};
 use crate::session::{SessionHooks, SessionToolInfo, journal};
-use crate::store::{Entry, NameSource};
+use crate::store::{Entry, EntryId, NameSource};
 use crate::tools::SessionTools;
 use crate::tools::output::{MAX_YIELD_FAILURES, YIELD};
 
@@ -35,17 +35,21 @@ const YIELD_NUDGE_TEXT: &str = "You ended your turn without calling yield. Call 
 pub struct DriverInitContext {
     hooks: Weak<SessionHooks>,
     session_id: String,
+    driver_id: String,
     cwd: PathBuf,
     supervisor: Arc<ProcessSupervisor>,
     tools: Arc<SessionTools>,
     initial_model_id: Option<String>,
     initial_thinking: Option<ThinkingLevel>,
+    seed_override: Option<(EntryId, String)>,
 }
 
 impl DriverInitContext {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::session) fn new(
         hooks: Weak<SessionHooks>,
         session_id: String,
+        driver_id: String,
         cwd: PathBuf,
         supervisor: Arc<ProcessSupervisor>,
         tools: Arc<SessionTools>,
@@ -55,12 +59,22 @@ impl DriverInitContext {
         Self {
             hooks,
             session_id,
+            driver_id,
             cwd,
             supervisor,
             tools,
             initial_model_id,
             initial_thinking,
+            seed_override: None,
         }
+    }
+
+    pub(in crate::session) fn with_seed_override(
+        mut self,
+        seed: Option<(EntryId, String)>,
+    ) -> Self {
+        self.seed_override = seed;
+        self
     }
 
     fn upgrade(&self) -> Result<Arc<SessionHooks>, Error> {
@@ -118,9 +132,13 @@ impl DriverInitContext {
     /// `Entry::Compaction` on the active branch, if any.
     #[ext(skip = "driver initialization context")]
     pub fn compacted_context(&self) -> Option<String> {
-        self.hooks
-            .upgrade()
-            .and_then(|hooks| hooks.compacted_context_for_driver())
+        let hooks = self.hooks.upgrade()?;
+        if let Some((pending_id, text)) = &self.seed_override
+            && !hooks.journal.view().has(pending_id.as_str())
+        {
+            return Some(text.clone());
+        }
+        hooks.compacted_context_for_driver()
     }
 
     #[ext(skip = "driver initialization context")]
@@ -153,7 +171,10 @@ impl DriverInitContext {
         hooks.execute_tool(call_id, name, args, cancel).await
     }
 
-    /// Persists opaque driver resume metadata as `Entry::DriverState`.
+    /// Persists opaque driver resume metadata as `Entry::DriverState` for mid-session updates
+    /// (such as `run` or `reset_compacted`). Do not call this from `create` or `resume`;
+    /// `Session` persists [`super::SessionDriver::initial_state`] once on start/resume (when new
+    /// or changed) and on in-place backend switch.
     /// NEVER store secrets, tokens, or credentials in `state` (entries are saved to
     /// disk and observable by extensions).
     #[ext(skip = "driver initialization context")]
@@ -163,11 +184,10 @@ impl DriverInitContext {
         last_dispatched_submission_id: Option<String>,
     ) -> Result<(), Error> {
         let hooks = self.upgrade()?;
-        let driver = hooks.backend.label();
         hooks
             .append(vec![Entry::DriverState {
                 base: journal::base(),
-                driver,
+                driver: self.driver_id.clone(),
                 state,
                 last_dispatched_submission_id,
             }])
@@ -412,6 +432,7 @@ impl DriverRun {
         &self,
         mut assistant: AssistantMessage,
         mut results: Vec<ToolResultMessage>,
+        driver_checkpoint: Option<Value>,
     ) -> Result<(), Error> {
         assistant.api = ApiKind::ProviderEncoded;
         let is_aborted = assistant.stop_reason == StopReason::Aborted;
@@ -444,6 +465,7 @@ impl DriverRun {
             delivered_jobs: Vec::new(),
             setup,
             prompt_estimate: None,
+            driver_checkpoint,
         });
         for result in &results {
             batch.push(Entry::Message {
@@ -454,6 +476,7 @@ impl DriverRun {
                 delivered_jobs: Vec::new(),
                 setup: None,
                 prompt_estimate: None,
+                driver_checkpoint: None,
             });
         }
         self.hooks.append(batch).await?;
@@ -532,6 +555,7 @@ impl DriverRun {
                 delivered_jobs: std::mem::take(&mut receipts.delivered_jobs),
                 setup: None,
                 prompt_estimate: None,
+                driver_checkpoint: None,
             });
             settled_receipts.push(receipts);
             events.push((queued.message, origin));
@@ -588,7 +612,7 @@ impl DriverRun {
             acked
         };
         if !steers.is_empty() {
-            self.hooks.apply_keywords(&steers).await?;
+            self.hooks.apply_keywords(&steers).await;
         }
         if ack.latch_setup || !steers.is_empty() {
             self.hooks.latch().await?;
@@ -692,6 +716,6 @@ impl DriverRun {
             };
             results.push(result);
         }
-        self.commit_round(assistant, results).await
+        self.commit_round(assistant, results, None).await
     }
 }

@@ -430,11 +430,14 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
             result => break result?,
         }
     };
-    let projection = project(&entries, None);
+    let projection = crate::store::project(&entries, None);
     let settings = &seed.inherited.config.settings;
     let selector = projection.model.as_deref().unwrap_or_default();
-    let backend = header.backend.clone();
-    let (driver_factory, driver_resume, model, thinking, tier) = match &backend {
+    let backend = projection
+        .backend
+        .clone()
+        .unwrap_or_else(|| header.backend.clone());
+    let (driver_factory, driver_launch, model, thinking, tier) = match &backend {
         SessionBackend::Native => {
             let model = settings
                 .recorded_target(&seed.inherited.models, &seed.inherited.drivers, selector)?
@@ -451,7 +454,7 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
             );
             (
                 None,
-                None,
+                super::DriverLaunch::Create,
                 Some(model),
                 Some(thinking),
                 Some(projection.tier.unwrap_or_default()),
@@ -478,12 +481,17 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
                     .map_or(level, |target| target.clamp_thinking(level))
             });
             let saved = projection
-                .driver_state
-                .as_ref()
-                .map(|(_, state, _)| state.clone());
-            (Some(factory), Some(saved), model, thinking, None)
+                .resumable_driver_state(driver)
+                .map(|ds| ds.state.clone());
+            (
+                Some(factory),
+                super::DriverLaunch::Resume(saved),
+                model,
+                thinking,
+                None,
+            )
         }
-        SessionBackend::Driven => (None, None, None, None, None),
+        SessionBackend::Driven => (None, super::DriverLaunch::Create, None, None, None),
     };
     Box::pin(Session::start(SessionSetup {
         inherited: seed.inherited.clone(),
@@ -494,7 +502,7 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
         merged: None,
         backend,
         driver_factory,
-        driver_resume,
+        driver_launch,
         model,
         thinking,
         tier,

@@ -1,14 +1,17 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use axo_ai::thinking::clamp_level;
 use axo_ai::{Model, ServiceTier, ThinkingLevel};
 use axo_macros::expose;
+use serde_json::Value;
 
-use super::driver::{ActiveModel, SessionBackend};
-use super::{Session, SessionEvent, SessionHooks, detached, journal};
+use super::driver::{ActiveModel, SessionBackend, SessionCapabilities, SessionDriver};
+use super::setup::Setup;
+use super::{DriverLaunch, Engine, Session, SessionEvent, SessionHooks, detached, journal, seed};
 use crate::config::TargetChoice;
 use crate::error::Error;
-use crate::store::{ChangeCause, Entry};
+use crate::store::{ChangeCause, CompactionReason, Entry, EntryId, SeqEntry};
 
 /// A model, thinking level and chosen service tier, journaled in the order they are picked.
 /// Fields are `None` when not applicable to the session's backend (such as `Driven`).
@@ -19,8 +22,7 @@ pub(super) struct Selection {
     pub(super) tier: Option<ServiceTier>,
 }
 
-/// A model selection a session could not apply. A host passes it to
-/// [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
+/// A model selection a session could not apply mid-turn.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestedTarget {
@@ -57,6 +59,27 @@ impl Selection {
             (Some(a), Some(b)) => a.same_id(b),
             (None, None) => true,
             _ => false,
+        }
+    }
+
+    /// Adopts a newly started driver's advertised initial model (when unset, or refreshing
+    /// metadata when `(driver, id)` matches) and initial thinking level (when unset).
+    pub(super) fn adopt_driver_initial(&mut self, driver: &dyn SessionDriver) {
+        if let Some(advertised) = driver.initial_model() {
+            match &mut self.model {
+                None => self.model = Some(ActiveModel::Driver(advertised)),
+                Some(ActiveModel::Driver(current))
+                    if current.driver == advertised.driver && current.id == advertised.id =>
+                {
+                    *current = advertised;
+                }
+                _ => {}
+            }
+        }
+        if let Some(level) = driver.initial_thinking()
+            && self.thinking.is_none()
+        {
+            self.thinking = Some(level);
         }
     }
 
@@ -145,7 +168,8 @@ fn selection_entries(
 
 impl SessionHooks {
     pub(super) fn resolve_target(&self, selector: &str) -> Result<TargetChoice, Error> {
-        let live_models = match &self.backend {
+        let backend = self.backend();
+        let live_models = match &backend {
             SessionBackend::Driver { driver: driver_id } => self
                 .external_driver()
                 .map(|driver| (driver_id.as_str(), driver.available_models())),
@@ -193,15 +217,20 @@ impl SessionHooks {
         (choice, skipped)
     }
 
-    /// Why this session cannot switch to `model`, or `None` when it can.
+    /// Why this session cannot switch to `model` mid-turn, or `None` when it can.
     pub(super) fn model_skip(
         &self,
         model: &ActiveModel,
         thinking: Option<ThinkingLevel>,
     ) -> Option<SelectionSkip> {
-        let reason = match self.check_model_backend(model, thinking).err()? {
-            Error::CrossBackendSwitch { to, .. } => SkipReason::CrossBackend { to },
-            _ => SkipReason::Unsupported,
+        let reason = if self.is_cross_backend(model) {
+            SkipReason::CrossBackend {
+                to: model.backend().label(),
+            }
+        } else if self.check_same_backend_model(model).is_err() {
+            SkipReason::Unsupported
+        } else {
+            return None;
         };
         Some(SelectionSkip::Model {
             requested: RequestedTarget {
@@ -221,44 +250,319 @@ impl SessionHooks {
         }
     }
 
-    /// Validates that switching to `model` is permitted on this session's backend.
-    /// `thinking` is the level requested with it, carried by the error.
-    pub(super) fn check_model_backend(
-        &self,
-        model: &ActiveModel,
-        thinking: Option<ThinkingLevel>,
-    ) -> Result<(), Error> {
-        let cross = |from: &str, to: &str| Error::CrossBackendSwitch {
-            from: from.to_owned(),
-            to: to.to_owned(),
-            target: Some(RequestedTarget {
-                selector: model.selector(),
-                thinking,
-            }),
-        };
-        match (&self.backend, model) {
+    /// Whether `model` belongs to a different execution backend than the session's current one
+    /// (excluding `SessionBackend::Driven`, which cannot switch models at all).
+    pub(super) fn is_cross_backend(&self, model: &ActiveModel) -> bool {
+        let current = self.backend();
+        !current.is_driven() && current != model.backend()
+    }
+
+    /// Validates that switching to `model` on the current backend is permitted (rejects `Driven`
+    /// and drivers with `can_switch_model == false`).
+    pub(super) fn check_same_backend_model(&self, model: &ActiveModel) -> Result<(), Error> {
+        let backend = self.backend();
+        match (&backend, model) {
             (SessionBackend::Driven, _) => Err(Error::UnsupportedByBackend {
                 capability: "set_model".into(),
-                backend: self.backend.label(),
+                backend: backend.label(),
             }),
-            (SessionBackend::Native, ActiveModel::Registry(_)) => Ok(()),
-            (SessionBackend::Native, ActiveModel::Driver(dm)) => Err(cross("native", &dm.driver)),
-            (SessionBackend::Driver { driver }, ActiveModel::Registry(_)) => {
-                Err(cross(driver, "native"))
+            (SessionBackend::Driver { driver }, ActiveModel::Driver(dm))
+                if dm.driver == *driver && !self.capabilities().can_switch_model =>
+            {
+                Err(Error::UnsupportedByBackend {
+                    capability: "set_model".into(),
+                    backend: driver.clone(),
+                })
             }
-            (SessionBackend::Driver { driver }, ActiveModel::Driver(dm)) => {
-                if dm.driver != *driver {
-                    return Err(cross(driver, &dm.driver));
+            _ => Ok(()),
+        }
+    }
+
+    /// Rejects a requested service tier when `target` (or the current backend when `target`
+    /// is `None`) cannot switch service tiers.
+    pub(super) fn check_tier_for_target(
+        &self,
+        target: Option<&ActiveModel>,
+        tier: Option<ServiceTier>,
+    ) -> Result<(), Error> {
+        if tier.is_none() {
+            return Ok(());
+        }
+        let supported = target
+            .map(|model| model.backend().is_native())
+            .unwrap_or_else(|| self.capabilities().can_switch_tier);
+        if supported {
+            return Ok(());
+        }
+        let backend = target
+            .map(|model| model.backend().label())
+            .unwrap_or_else(|| self.backend().label());
+        Err(Error::UnsupportedByBackend {
+            capability: "set_service_tier".into(),
+            backend,
+        })
+    }
+
+    /// Switches this session's execution backend in place to `target`'s backend.
+    /// Caller must hold `selection_order` and either an `IdleClaim` or the run's
+    /// `activity.running` claim. Returns the applied selection and whether a fresh external
+    /// driver conversation was seeded.
+    pub(super) async fn switch_backend_locked(
+        &self,
+        target: ActiveModel,
+        thinking: Option<ThinkingLevel>,
+        tier: Option<ServiceTier>,
+        extra_entries: Vec<Entry>,
+        extra_setup: impl FnOnce(&mut Setup),
+        cause: Option<ChangeCause>,
+    ) -> Result<(Selection, bool), Error> {
+        struct PreparedSwitch {
+            to: SessionBackend,
+            next_engine: Engine,
+            next_caps: SessionCapabilities,
+            applied: Selection,
+            entries: Vec<Entry>,
+            pending_history: Option<(Vec<SeqEntry>, &'static str)>,
+            seeded: bool,
+            stale_states: Vec<(String, Value)>,
+        }
+
+        let from = self.backend();
+        if from.is_driven() {
+            return Err(Error::UnsupportedByBackend {
+                capability: "set_model".into(),
+                backend: from.label(),
+            });
+        }
+        if self.is_run_active() {
+            return Err(Error::Busy);
+        }
+
+        let to = target.backend();
+        let current = self.selection();
+        let asked = (thinking.is_some(), tier.is_some());
+        let desired = self.target_selection(&current, target.clone(), thinking, tier);
+        if from == to {
+            return Ok((desired, false));
+        }
+
+        let hooks = self.this.upgrade().ok_or(Error::SessionClosed)?;
+
+        let prepared = match &target {
+            ActiveModel::Registry(native_model) => {
+                let next_agent = hooks.build_native_engine(
+                    native_model.clone(),
+                    desired.thinking,
+                    desired.tier,
+                    self.declared_tools(),
+                );
+                let mut entries = vec![Entry::BackendChange {
+                    base: journal::base(),
+                    from,
+                    to: SessionBackend::Native,
+                    seeded: false,
+                }];
+                entries.extend(desired.entries_from(&current, true, cause.as_ref(), asked));
+                PreparedSwitch {
+                    to: SessionBackend::Native,
+                    next_engine: Engine::Native(next_agent),
+                    next_caps: SessionCapabilities::native(),
+                    applied: desired,
+                    entries,
+                    pending_history: None,
+                    seeded: false,
+                    stale_states: Vec::new(),
                 }
-                if !self.capabilities().can_switch_model {
-                    return Err(Error::UnsupportedByBackend {
-                        capability: "set_model".into(),
-                        backend: driver.clone(),
+            }
+            ActiveModel::Driver(dm) => {
+                self.check_tier_for_target(Some(&target), tier)?;
+                let factory = self.inherited.drivers.require(&dm.driver)?;
+                let (path_entries, resumable, stale_states) = {
+                    let view = self.journal.view();
+                    let path_entries: Vec<SeqEntry> = view
+                        .projection
+                        .path()
+                        .iter()
+                        .map(|&idx| view.entries[idx].clone())
+                        .collect();
+                    let resumable = view
+                        .projection
+                        .resumable_driver_state(&dm.driver)
+                        .map(|ds| ds.state.clone());
+                    let mut stale_states = if resumable.is_none() {
+                        seed::collect_driver_states(&path_entries, Some(&dm.driver))
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(from_driver) = from.driver_id()
+                        && from_driver != dm.driver.as_str()
+                        && view
+                            .projection
+                            .resumable_driver_state(from_driver)
+                            .is_none()
+                    {
+                        stale_states.extend(seed::collect_driver_states(
+                            &path_entries,
+                            Some(from_driver),
+                        ));
+                    }
+                    (path_entries, resumable, stale_states)
+                };
+                let has_history = seed::has_conversation_messages(&path_entries);
+                let (pending_checkpoint, seed_override, driver_launch) =
+                    if let Some(saved) = resumable.clone() {
+                        (None, None, DriverLaunch::Resume(Some(saved)))
+                    } else if has_history {
+                        let prepared = self
+                            .seed_checkpoint(
+                                &path_entries,
+                                target.context_window(),
+                                CompactionReason::BackendSwitch,
+                                seed::SWITCH_HISTORY_POINTER,
+                            )
+                            .await?;
+                        let cp_entry = prepared.map(|(cp, _)| cp.into_entry(&self.path));
+                        let seed_override = cp_entry.as_ref().and_then(|entry| {
+                            let id = EntryId(entry.id()?.to_owned());
+                            let text = seed::preview_compacted_context(&path_entries, entry)?;
+                            Some((id, text))
+                        });
+                        (cp_entry, seed_override, DriverLaunch::Create)
+                    } else {
+                        (None, None, DriverLaunch::Create)
+                    };
+
+                // Start the new driver BEFORE writing any journal entries so a spawn failure
+                // leaves zero orphan entries and keeps the previous engine intact.
+                let next_driver = hooks
+                    .build_driver_engine(
+                        &factory,
+                        driver_launch,
+                        Some(dm.id.clone()),
+                        desired.thinking,
+                        seed_override,
+                    )
+                    .await?;
+                let next_caps = next_driver.capabilities();
+
+                let mut applied = desired;
+                applied.adopt_driver_initial(&*next_driver);
+
+                let seeded = pending_checkpoint.is_some();
+                let mut entries = Vec::new();
+                if let Some(cp_entry) = pending_checkpoint {
+                    entries.push(cp_entry);
+                }
+                entries.push(Entry::BackendChange {
+                    base: journal::base(),
+                    from,
+                    to: to.clone(),
+                    seeded,
+                });
+                entries.extend(applied.entries_from(&current, true, cause.as_ref(), asked));
+                if let Some(state) = next_driver.initial_state()
+                    && resumable.as_ref() != Some(&state)
+                {
+                    entries.push(Entry::DriverState {
+                        base: journal::base(),
+                        driver: dm.driver.clone(),
+                        state,
+                        last_dispatched_submission_id: None,
                     });
                 }
-                Ok(())
+                let pending_history = seeded.then_some((path_entries, seed::SWITCH_HISTORY_FILE));
+                PreparedSwitch {
+                    to,
+                    next_engine: Engine::External(next_driver),
+                    next_caps,
+                    applied,
+                    entries,
+                    pending_history,
+                    seeded,
+                    stale_states,
+                }
             }
+        };
+
+        let PreparedSwitch {
+            to,
+            next_engine,
+            next_caps,
+            applied,
+            mut entries,
+            pending_history,
+            seeded,
+            stale_states,
+        } = prepared;
+        let next_native = match &next_engine {
+            Engine::Native(agent) => Some(agent.clone()),
+            _ => None,
+        };
+        let next_driver_ref = match &next_engine {
+            Engine::External(driver) => Some(driver.clone()),
+            _ => None,
+        };
+
+        if self.shutdown.load(Ordering::Acquire) {
+            if let Some(driver) = next_driver_ref {
+                driver.shutdown().await;
+            }
+            return Err(Error::SessionClosed);
         }
+        if let Some((path_entries, filename)) = pending_history
+            && let Err(err) =
+                seed::write_history(&self.path.with_extension(""), &path_entries, filename).await
+        {
+            if let Some(driver) = next_driver_ref {
+                driver.shutdown().await;
+            }
+            return Err(err);
+        }
+        entries.extend(extra_entries);
+        if let Err(err) = self.append(entries).await {
+            if let Some(driver) = next_driver_ref {
+                driver.shutdown().await;
+            }
+            return Err(err);
+        }
+        let old_engine = match self.swap_engine(to.clone(), next_engine, next_caps) {
+            Ok(old) => old,
+            Err(err) => {
+                if let Some(driver) = next_driver_ref {
+                    driver.shutdown().await;
+                }
+                return Err(err);
+            }
+        };
+        drop(next_driver_ref);
+        *self
+            .driver_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.select(|setup| {
+            setup.selection = applied.clone();
+            extra_setup(setup);
+        });
+        if next_native.is_some() {
+            self.rebase_promoted();
+            self.install_tools();
+        }
+        self.latch_locked().await?;
+        if let Some(next_agent) = next_native {
+            self.sync_sections().await?;
+            next_agent.set_messages(self.journal.view().projection.messages.clone());
+        }
+        let _ = self.events.send(Arc::new(SessionEvent::BackendChanged {
+            backend: to,
+            capabilities: next_caps,
+        }));
+        if let Engine::External(old_driver) = old_engine {
+            old_driver.shutdown().await;
+        }
+        if !stale_states.is_empty() {
+            self.retire_driver_states(stale_states).await;
+        }
+        Ok((applied, seeded))
     }
 
     /// Records differences between the current branch and the selected setup,
@@ -333,7 +637,7 @@ impl SessionHooks {
             if !self.capabilities().can_switch_model {
                 return Err(Error::UnsupportedByBackend {
                     capability: "set_model".into(),
-                    backend: self.backend.label(),
+                    backend: self.backend().label(),
                 });
             }
             let updated = driver.set_model(&dm.id).await?;
@@ -348,7 +652,7 @@ impl SessionHooks {
             } else if asked_thinking {
                 return Err(Error::UnsupportedByBackend {
                     capability: "set_thinking".into(),
-                    backend: self.backend.label(),
+                    backend: self.backend().label(),
                 });
             } else {
                 applied.thinking = current.thinking;
@@ -365,14 +669,21 @@ impl SessionHooks {
         tier: Option<ServiceTier>,
         cause: Option<ChangeCause>,
     ) -> Result<(), Error> {
-        self.check_model_backend(&model, thinking)?;
-        if tier.is_some() && !self.capabilities().can_switch_tier {
+        let _order = self.selection_order.lock().await;
+        if self.backend().is_driven() {
             return Err(Error::UnsupportedByBackend {
-                capability: "set_service_tier".into(),
-                backend: self.backend.label(),
+                capability: "set_model".into(),
+                backend: self.backend().label(),
             });
         }
-        let _order = self.selection_order.lock().await;
+        if self.is_cross_backend(&model) {
+            let _claim = self.claim_idle_guard()?;
+            self.switch_backend_locked(model, thinking, tier, Vec::new(), |_| {}, cause)
+                .await?;
+            return Ok(());
+        }
+        self.check_same_backend_model(&model)?;
+        self.check_tier_for_target(Some(&model), tier)?;
         let current = self.selection();
         let asked = (thinking.is_some(), tier.is_some());
         let desired = self.target_selection(&current, model, thinking, tier);
@@ -491,13 +802,13 @@ impl SessionHooks {
         if thinking.is_some() && !caps.can_switch_thinking {
             return Err(Error::UnsupportedByBackend {
                 capability: "set_thinking".into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             });
         }
         if tier.is_some() && !caps.can_switch_tier {
             return Err(Error::UnsupportedByBackend {
                 capability: "set_service_tier".into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             });
         }
         let _order = self.selection_order.lock().await;
@@ -525,7 +836,7 @@ impl SessionHooks {
                     "set_service_tier"
                 }
                 .into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             });
         };
         let mut level = thinking
@@ -612,7 +923,7 @@ impl Session {
     /// driver-advertised models (falling back to the host registry) on `Driver`, empty on `Driven`.
     #[ext]
     pub fn available_models(&self) -> Vec<ActiveModel> {
-        match &self.hooks.backend {
+        match self.hooks.backend() {
             SessionBackend::Native => self
                 .hooks
                 .inherited
@@ -628,7 +939,7 @@ impl Session {
                     .map(|driver| driver.available_models())
                     .unwrap_or_default();
                 let models = if live.is_empty() {
-                    self.hooks.inherited.drivers.models_for(driver_id)
+                    self.hooks.inherited.drivers.models_for(&driver_id)
                 } else {
                     live
                 };
@@ -658,7 +969,7 @@ impl Session {
     /// Thinking levels supported on this session's backend and current model.
     #[ext]
     pub fn available_thinking(&self) -> Vec<ThinkingLevel> {
-        match &self.hooks.backend {
+        match self.hooks.backend() {
             SessionBackend::Native => self
                 .hooks
                 .selection()
@@ -697,9 +1008,8 @@ impl Session {
         }
     }
 
-    /// Switches the model within the current backend, clamping the thinking level to it:
-    /// from the next request, immediately when no run is active. Cross-backend switches
-    /// return `Error::CrossBackendSwitch`.
+    /// Switches the model (and execution backend in place when idle), clamping the thinking
+    /// level to it. Returns `Error::Busy` for cross-backend switches while a run is active.
     #[ext]
     pub async fn set_model(&self, model: ActiveModel) -> Result<(), Error> {
         let hooks = self.hooks.clone();
@@ -707,7 +1017,7 @@ impl Session {
     }
 
     /// Resolves a model selector (`provider/model`, `driver/model`, `@role`, or suffixes)
-    /// and applies it within the current backend.
+    /// and applies it, switching backends in place when idle.
     #[ext]
     pub async fn select_model(&self, selector: &str) -> Result<(), Error> {
         let choice = self.hooks.resolve_target(selector)?;

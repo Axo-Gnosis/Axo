@@ -8,7 +8,6 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use super::changes::SquashedTreeChange;
-use super::delivery::Claim;
 use super::{Session, detached, journal};
 use crate::error::Error;
 use crate::store::Entry;
@@ -198,8 +197,7 @@ impl Session {
     pub async fn restore_files(&self, request: RestoreRequest) -> Result<RestoreResult, Error> {
         let hooks = self.hooks.clone();
         detached(async move {
-            hooks.claim_idle_live()?;
-            let _claim = Claim(&hooks);
+            let _claim = hooks.claim_idle_guard()?;
 
             // 1. Validate paths, canonicalize keys off the async executor, and verify target snapshots.
             let mut raw_paths = Vec::with_capacity(request.files.len());

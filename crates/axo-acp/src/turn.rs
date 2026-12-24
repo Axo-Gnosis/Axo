@@ -17,6 +17,7 @@ use axo_ai::{
     ThinkingLevel, ToolCall, ToolResultMessage, Usage, UserBlock, now_ms,
 };
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,13 @@ use crate::adapter::{AcpAdapter, AcpRunBridge, RoundFlusher, unwrap_tool_call_wi
 use crate::config::ConfigSnapshot;
 use crate::protocol::SessionStreamItem;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpForkCheckpoint {
+    pub(crate) lineage: String,
+    pub(crate) message_id: String,
+}
+
 pub(crate) struct TurnCoordinator {
     adapter: Arc<dyn AcpAdapter>,
     bridge: Arc<AcpRunBridge>,
@@ -34,6 +42,7 @@ pub(crate) struct TurnCoordinator {
 
 struct TurnState {
     run: Arc<DriverRun>,
+    lineage_id: String,
     provider: String,
     model: String,
     thinking: Option<ThinkingLevel>,
@@ -53,6 +62,7 @@ struct RoundState {
     open_text_index: Option<usize>,
     tool_calls: IndexMap<String, TrackedToolCall>,
     usage: Option<Usage>,
+    last_message_id: Option<String>,
 }
 
 struct TrackedToolCall {
@@ -81,6 +91,7 @@ impl RoundState {
             open_text_index: None,
             tool_calls: IndexMap::new(),
             usage: None,
+            last_message_id: None,
         }
     }
 
@@ -105,6 +116,7 @@ impl TurnCoordinator {
     pub(crate) async fn begin_turn(
         &self,
         run: Arc<DriverRun>,
+        lineage_id: String,
         provider: String,
         model: String,
         thinking: Option<ThinkingLevel>,
@@ -112,6 +124,7 @@ impl TurnCoordinator {
         let abort_token = CancellationToken::new();
         *self.state.lock().await = Some(TurnState {
             run,
+            lineage_id,
             provider,
             model,
             thinking,
@@ -150,7 +163,15 @@ impl TurnCoordinator {
         guard.as_mut().and_then(|turn| turn.fatal_error.take())
     }
 
-    async fn apply_thought_chunk(&self, text: String) {
+    fn record_message_id(&self, round: &mut RoundState, message_id: Option<&str>) {
+        if let Some(raw) = message_id
+            && let Some(id) = self.adapter.fork_message_id(raw)
+        {
+            round.last_message_id = Some(id);
+        }
+    }
+
+    async fn apply_thought_chunk(&self, text: String, message_id: Option<&str>) {
         if text.is_empty() {
             return;
         }
@@ -164,6 +185,7 @@ impl TurnCoordinator {
         {
             return;
         }
+        self.record_message_id(&mut turn.round, message_id);
         turn.close_open_text();
         turn.ensure_started();
         let idx = match turn.round.open_thought_index {
@@ -191,7 +213,7 @@ impl TurnCoordinator {
             });
     }
 
-    async fn apply_message_chunk(&self, text: String) {
+    async fn apply_message_chunk(&self, text: String, message_id: Option<&str>) {
         if text.is_empty() {
             return;
         }
@@ -205,6 +227,7 @@ impl TurnCoordinator {
         {
             return;
         }
+        self.record_message_id(&mut turn.round, message_id);
         turn.close_open_thought();
         turn.ensure_started();
         let idx = match turn.round.open_text_index {
@@ -731,7 +754,23 @@ impl TurnCoordinator {
             reason: stop_reason,
             message: assistant.clone(),
         });
-        turn.run.commit_round(assistant, results).await
+        let driver_checkpoint = if !matches!(
+            stop_reason,
+            StopReason::ToolUse | StopReason::Error | StopReason::Aborted
+        ) {
+            round.last_message_id.map(|message_id| {
+                serde_json::to_value(AcpForkCheckpoint {
+                    lineage: turn.lineage_id.clone(),
+                    message_id,
+                })
+                .expect("AcpForkCheckpoint serializes")
+            })
+        } else {
+            None
+        };
+        turn.run
+            .commit_round(assistant, results, driver_checkpoint)
+            .await
     }
 }
 
@@ -869,13 +908,15 @@ pub(crate) async fn run_main_updates(
             }
             SessionStreamItem::Update(notif) => match notif.update {
                 SessionUpdate::AgentThoughtChunk(chunk) => {
+                    let message_id = chunk.message_id.as_ref().map(|id| id.0.as_ref());
                     if let ContentBlock::Text(t) = chunk.content {
-                        coordinator.apply_thought_chunk(t.text).await;
+                        coordinator.apply_thought_chunk(t.text, message_id).await;
                     }
                 }
                 SessionUpdate::AgentMessageChunk(chunk) => {
+                    let message_id = chunk.message_id.as_ref().map(|id| id.0.as_ref());
                     if let ContentBlock::Text(t) = chunk.content {
-                        coordinator.apply_message_chunk(t.text).await;
+                        coordinator.apply_message_chunk(t.text, message_id).await;
                     }
                 }
                 SessionUpdate::ToolCall(tc) => {
@@ -1046,8 +1087,187 @@ fn diff_cumulative_usage(current: &Usage, prev: Option<&Usage>) -> Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::diff_cumulative_usage;
-    use axo_ai::Usage;
+    use std::sync::Arc;
+
+    use agent_client_protocol_schema::v1::ToolCall as AcpToolCall;
+    use async_trait::async_trait;
+    use axo::{
+        Axo, DriverInitContext, DriverModel, DriverRun, JsonlStore, RunCancel, SessionBackend,
+        SessionCapabilities, SessionDriver, SessionDriverFactory, SessionOptions, store::Entry,
+    };
+    use axo_agent::{AgentMessage, QueuedMessage, RunOutcome};
+    use axo_ai::{FileCredentialStore, Models, ModelsConfig, ModelsOptions, StopReason, Usage};
+    use serde_json::Value;
+
+    use super::{TurnCoordinator, diff_cumulative_usage};
+    use crate::adapter::{AcpAdapter, AcpRunBridge, GenericAcpAdapter};
+
+    struct MultiRoundNoFinalMessageIdDriver {
+        cx: DriverInitContext,
+    }
+
+    #[async_trait]
+    impl SessionDriver for MultiRoundNoFinalMessageIdDriver {
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities {
+                can_prompt: true,
+                can_fork_leaf: true,
+                can_fork_at_entry: true,
+                ..SessionCapabilities::default()
+            }
+        }
+
+        async fn run(
+            &self,
+            run: Arc<DriverRun>,
+            _input: Vec<QueuedMessage>,
+            _cancel: RunCancel,
+        ) -> Result<RunOutcome, axo::Error> {
+            let adapter: Arc<dyn AcpAdapter> = Arc::new(GenericAcpAdapter::new(
+                "turn-test",
+                "Turn Test",
+                "/bin/true",
+            ));
+            let bridge = Arc::new(AcpRunBridge::new(self.cx.clone()));
+            let coordinator = TurnCoordinator::new(adapter, bridge);
+            let _abort = coordinator
+                .begin_turn(
+                    Arc::clone(&run),
+                    "lineage-1".to_owned(),
+                    "turn-test".to_owned(),
+                    "test-model".to_owned(),
+                    None,
+                )
+                .await;
+
+            // Round 1: emits a message chunk with a message_id and a completed tool call.
+            coordinator
+                .apply_message_chunk("Calling tool...".to_owned(), Some("step-1"))
+                .await;
+            let tc: AcpToolCall = serde_json::from_value(serde_json::json!({
+                "toolCallId": "tc-1",
+                "title": "echo",
+                "status": "completed"
+            }))
+            .expect("valid AcpToolCall");
+            coordinator.apply_tool_call(tc).await;
+
+            // Round 2 (final answer): arrives without a message_id.
+            // It must NOT inherit Round 1's step-1 id into driver_checkpoint.
+            coordinator
+                .apply_message_chunk("Final answer.".to_owned(), None)
+                .await;
+            coordinator.finish_turn(StopReason::Stop, None).await?;
+            coordinator.end_turn().await;
+            Ok(RunOutcome::Done)
+        }
+    }
+
+    struct MultiRoundFactory;
+
+    #[async_trait]
+    impl SessionDriverFactory for MultiRoundFactory {
+        fn id(&self) -> &str {
+            "turn-test"
+        }
+
+        fn display_name(&self) -> &str {
+            "Turn Test"
+        }
+
+        fn models(&self) -> Vec<DriverModel> {
+            vec![DriverModel {
+                driver: "turn-test".to_owned(),
+                id: "test-model".to_owned(),
+                name: "Test Model".to_owned(),
+                context_window: Some(32_000),
+                thinking_levels: Vec::new(),
+            }]
+        }
+
+        async fn create(
+            &self,
+            cx: DriverInitContext,
+        ) -> Result<Arc<dyn SessionDriver>, axo::Error> {
+            Ok(Arc::new(MultiRoundNoFinalMessageIdDriver { cx }))
+        }
+
+        async fn resume(
+            &self,
+            cx: DriverInitContext,
+            _saved_state: Option<Value>,
+        ) -> Result<Arc<dyn SessionDriver>, axo::Error> {
+            self.create(cx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn final_round_without_message_id_does_not_inherit_prior_round_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models = Arc::new(
+            Models::load(ModelsOptions {
+                http_client: None,
+                websocket_client: None,
+                cache_dir: None,
+                config: ModelsConfig::default(),
+                extended_context: false,
+                credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
+            })
+            .await
+            .expect("load models"),
+        );
+        let axo = Arc::new(
+            Axo::builder(
+                models,
+                Arc::new(JsonlStore::new(dir.path().join("sessions"))),
+            )
+            .cache_dir(dir.path().join("cache"))
+            .driver(Arc::new(MultiRoundFactory))
+            .expect("register driver")
+            .build(),
+        );
+
+        let opts = SessionOptions {
+            cwd: dir.path().to_path_buf(),
+            backend: Some(SessionBackend::Driver {
+                driver: "turn-test".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let session = axo.create_session(opts).await.expect("create session");
+        session.prompt("run tool").await.expect("prompt");
+
+        let snapshot = session.attach(None).await;
+        let assistant_entries: Vec<(&axo_ai::AssistantMessage, &Option<Value>)> = snapshot
+            .missed
+            .iter()
+            .filter_map(|e| match &*e.entry {
+                Entry::Message {
+                    message: AgentMessage::Llm(axo_ai::Message::Assistant(msg)),
+                    driver_checkpoint,
+                    ..
+                } => Some((msg, driver_checkpoint)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            assistant_entries.len(),
+            2,
+            "expected tool-use round + final round"
+        );
+        assert_eq!(assistant_entries[0].0.stop_reason, StopReason::ToolUse);
+        assert!(
+            assistant_entries[0].1.is_none(),
+            "tool-use round must not carry a fork checkpoint"
+        );
+        assert_eq!(assistant_entries[1].0.stop_reason, StopReason::Stop);
+        assert!(
+            assistant_entries[1].1.is_none(),
+            "final round without message_id must emit driver_checkpoint: None instead of inheriting round 1"
+        );
+        session.shutdown().await;
+    }
 
     #[test]
     fn diff_cumulative_usage_handles_accumulation_reset_and_matching_total() {

@@ -120,12 +120,12 @@ pub(super) fn queued_inputs(entries: &[SeqEntry], ids: Vec<String>) -> Vec<Queue
     submissions(entries, &ids)
         .into_iter()
         .flatten()
-        .filter_map(QueuedInput::from_submission)
+        .filter_map(|(_, entry)| QueuedInput::from_submission(entry))
         .collect()
 }
 
-/// The submission entry of each of `ids`, in `ids` order, found in one reverse pass.
-fn submissions<'a>(entries: &'a [SeqEntry], ids: &[&str]) -> Vec<Option<&'a Entry>> {
+/// The entry index and submission entry of each of `ids`, in `ids` order, found in one reverse pass.
+fn submissions<'a>(entries: &'a [SeqEntry], ids: &[&str]) -> Vec<Option<(usize, &'a Entry)>> {
     let mut slots = vec![None; ids.len()];
     let mut positions: HashMap<&str, usize> = ids
         .iter()
@@ -135,17 +135,38 @@ fn submissions<'a>(entries: &'a [SeqEntry], ids: &[&str]) -> Vec<Option<&'a Entr
     if positions.is_empty() {
         return slots;
     }
-    for seq in entries.iter().rev() {
+    for (idx, seq) in entries.iter().enumerate().rev() {
         if let Entry::Submission { submission_id, .. } = &*seq.entry
             && let Some(index) = positions.remove(submission_id.as_str())
         {
-            slots[index] = Some(&*seq.entry);
+            slots[index] = Some((idx, &*seq.entry));
             if positions.is_empty() {
                 break;
             }
         }
     }
     slots
+}
+
+/// True when `entries` already records a keyword-caused model/thinking/tier change for `id`
+/// (e.g. from a pre-run cross-backend switch), so running `apply_keywords` inside the run
+/// does not duplicate the change.
+fn keyword_already_applied(entries: &[SeqEntry], id: &str) -> bool {
+    entries.iter().rev().any(|seq| match &*seq.entry {
+        Entry::ModelChange {
+            cause: Some(ChangeCause::Keyword { submission_id, .. }),
+            ..
+        }
+        | Entry::ThinkingLevelChange {
+            cause: Some(ChangeCause::Keyword { submission_id, .. }),
+            ..
+        }
+        | Entry::ServiceTierChange {
+            cause: Some(ChangeCause::Keyword { submission_id, .. }),
+            ..
+        } => submission_id == id,
+        _ => false,
+    })
 }
 
 /// The name and model selector of the first keyword that names a model.
@@ -229,9 +250,9 @@ impl ActivityState {
 
 /// A `running` claim outside a run; dropping it releases the session (or starts pending
 /// delivery).
-pub(super) struct Claim<'a>(pub(super) &'a SessionHooks);
+pub(super) struct IdleClaim<'a>(pub(super) &'a SessionHooks);
 
-impl Drop for Claim<'_> {
+impl Drop for IdleClaim<'_> {
     fn drop(&mut self) {
         self.0.release_or_deliver();
     }
@@ -273,17 +294,15 @@ impl Engine {
     }
 }
 
-fn spawn_run(
-    engine: Engine,
-    hooks: Arc<SessionHooks>,
-    messages: Vec<QueuedMessage>,
-    failed: &'static str,
-) {
+fn spawn_run(hooks: Arc<SessionHooks>, messages: Vec<QueuedMessage>, failed: &'static str) {
     tokio::spawn(async move {
-        if matches!(engine, Engine::Driven) {
-            return;
-        }
-        if let Err(err) = engine.run_prompt(hooks, messages).await {
+        if let Err(err) = hooks.run_claimed(messages).await
+            && !matches!(err, Error::SessionClosed)
+            && !matches!(
+                err,
+                Error::UnsupportedByBackend { ref backend, .. } if backend == "driven"
+            )
+        {
             warn!(%err, "{failed}");
         }
     });
@@ -306,7 +325,7 @@ impl SessionHooks {
             };
             return Err(Error::UnsupportedByBackend {
                 capability: capability.into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             });
         }
         if kind == SubmissionKind::Steer
@@ -315,19 +334,19 @@ impl SessionHooks {
         {
             return Err(Error::UnsupportedByBackend {
                 capability: "steer_mid_turn".into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             });
         }
         Ok(())
     }
 
     /// The live engine and these hooks, while the session lives (None for `Driven`).
-    fn runnable_owners(&self) -> Option<(Engine, Arc<SessionHooks>)> {
-        let engine = self.engine_strong()?;
+    fn runnable_owners(&self) -> Option<Arc<SessionHooks>> {
+        let engine = self.current_engine()?;
         if matches!(engine, Engine::Driven) {
             return None;
         }
-        Some((engine, self.this.upgrade()?))
+        self.this.upgrade()
     }
 
     /// Submission ids waiting in the input queue, the mail queue and the quiet queue.
@@ -385,6 +404,26 @@ impl SessionHooks {
         outcome
     }
 
+    /// Claims the idle session and returns a guard that releases it on drop.
+    pub(super) fn claim_idle_guard(&self) -> Result<IdleClaim<'_>, Error> {
+        self.claim_idle_live()?;
+        Ok(IdleClaim(self))
+    }
+
+    /// Runs `messages` under an already-held run claim, applying cross-backend keywords first
+    /// and releasing the claim if the session has closed.
+    async fn run_claimed(
+        self: Arc<Self>,
+        messages: Vec<QueuedMessage>,
+    ) -> Result<RunOutcome, Error> {
+        self.apply_keywords_before_run(&messages).await;
+        let Some(engine) = self.current_engine() else {
+            self.release_or_deliver();
+            return Err(Error::SessionClosed);
+        };
+        engine.run_prompt(self, messages).await
+    }
+
     /// Ends the current ownership claim, chaining any ready delivery without going idle.
     pub(super) fn release_or_deliver(&self) {
         self.drive_delivery(true);
@@ -401,7 +440,7 @@ impl SessionHooks {
                 return false;
             }
             if self.deliverable(activity)
-                && let Some((engine, hooks)) = self.runnable_owners()
+                && let Some(hooks) = self.runnable_owners()
             {
                 let queued = self.queue.take_next_input();
                 let delivery = if !queued.is_empty() || self.tools.runner.jobs.has_pending() {
@@ -410,14 +449,14 @@ impl SessionHooks {
                     Vec::new()
                 };
                 if !queued.is_empty() || !delivery.is_empty() {
-                    next = Some((engine, hooks, delivery, queued));
+                    next = Some((hooks, delivery, queued));
                 }
             }
             let was_running = activity.running;
             activity.running = next.is_some();
             was_running != activity.running
         });
-        if let Some((engine, hooks, delivery, queued)) = next {
+        if let Some((hooks, delivery, queued)) = next {
             let failed = if queued.is_empty() {
                 "job result delivery run failed"
             } else {
@@ -425,7 +464,7 @@ impl SessionHooks {
             };
             let mut messages = delivery;
             messages.extend(queued);
-            spawn_run(engine, hooks, messages, failed);
+            spawn_run(hooks, messages, failed);
         }
     }
 
@@ -495,9 +534,20 @@ impl SessionHooks {
         matched
     }
 
+    /// Applies cross-backend model-naming keywords before a run starts (`activity.running == true`,
+    /// `run_active == false`) so the newly active engine runs the batch. Same-backend keywords
+    /// wait for `apply_keywords` inside the run.
+    pub(super) async fn apply_keywords_before_run(&self, input: &[QueuedMessage]) {
+        self.apply_keywords_inner(input, true).await;
+    }
+
     /// Applies the model of each delivered submission's first model-naming keyword. A
     /// selector that no longer resolves is logged and skipped.
-    pub(super) async fn apply_keywords(&self, input: &[QueuedMessage]) -> Result<(), Error> {
+    pub(super) async fn apply_keywords(&self, input: &[QueuedMessage]) {
+        self.apply_keywords_inner(input, false).await;
+    }
+
+    async fn apply_keywords_inner(&self, input: &[QueuedMessage], cross_backend_only: bool) {
         // Only typed input carries keywords; job results and other custom messages never do.
         let ids: Vec<&str> = input
             .iter()
@@ -505,13 +555,16 @@ impl SessionHooks {
             .filter_map(|queued| queued.id.as_deref())
             .collect();
         if ids.is_empty() {
-            return Ok(());
+            return;
         }
         let names: Vec<(&str, Vec<String>)> = self.journal.read(|view| {
             ids.iter()
                 .zip(submissions(&view.entries, &ids))
-                .filter_map(|(id, entry)| match entry? {
-                    Entry::Submission { keywords, .. } if !keywords.is_empty() => {
+                .filter_map(|(id, found)| match found? {
+                    (idx, Entry::Submission { keywords, .. })
+                        if !keywords.is_empty()
+                            && !keyword_already_applied(&view.entries[idx + 1..], id) =>
+                    {
                         Some((*id, keywords.clone()))
                     }
                     _ => None,
@@ -541,11 +594,38 @@ impl SessionHooks {
                     continue;
                 }
             };
-            let (choice, skipped) = self.mid_turn_fallback_choice(choice);
             let cause = ChangeCause::Keyword {
                 name,
                 submission_id: id.to_owned(),
             };
+            if cross_backend_only {
+                if !self.is_run_active()
+                    && choice
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| self.is_cross_backend(target))
+                {
+                    let _order = self.selection_order.lock().await;
+                    if let Some(target) = choice.target
+                        && !self.is_run_active()
+                        && self.is_cross_backend(&target)
+                        && let Err(error) = self
+                            .switch_backend_locked(
+                                target,
+                                choice.thinking,
+                                choice.tier,
+                                Vec::new(),
+                                |_| {},
+                                Some(cause),
+                            )
+                            .await
+                    {
+                        warn!(%error, "keyword backend switch could not be applied before run");
+                    }
+                }
+                continue;
+            }
+            let (choice, skipped) = self.mid_turn_fallback_choice(choice);
             if (choice.target.is_some() || choice.thinking.is_some() || choice.tier.is_some())
                 && let Err(error) = self.select_choice(choice, Some(cause.clone())).await
             {
@@ -553,12 +633,10 @@ impl SessionHooks {
             }
             self.announce_kept(cause, skipped);
         }
-        Ok(())
     }
 
     /// The model selector of the first matched keyword that names one, resolved like
-    /// `/model`'s; resolution errors return before anything is written. `allow_fallback`
-    /// accepts a model on another backend, which delivery then skips.
+    /// `/model`'s; resolution errors return before anything is written.
     fn keyword_choice(
         &self,
         matched: &[Arc<KeywordSpec>],
@@ -568,8 +646,11 @@ impl SessionHooks {
             return Ok(None);
         };
         let choice = self.resolve_target(selector)?;
-        if !allow_fallback && let Some(target) = &choice.target {
-            self.check_model_backend(target, choice.thinking)?;
+        if !allow_fallback
+            && let Some(target) = &choice.target
+            && !self.is_cross_backend(target)
+        {
+            self.check_same_backend_model(target)?;
         }
         Ok(Some(choice))
     }
@@ -617,7 +698,7 @@ impl Session {
         if !self.capabilities().can_prompt {
             return Err(Error::UnsupportedByBackend {
                 capability: "prompt".into(),
-                backend: self.hooks.backend.label(),
+                backend: self.hooks.backend().label(),
             });
         }
         let request_id = request.request_id.as_deref();
@@ -668,7 +749,7 @@ impl Session {
         };
         // From the claim on, the submission, its run and the release belong to one task:
         // a dropped caller cannot strand the session busy.
-        let (hooks, engine) = (self.hooks.clone(), self.engine.clone());
+        let hooks = self.hooks.clone();
         detached(async move {
             let submission = match queued.await {
                 Ok(mut appended) => appended.remove(0),
@@ -688,7 +769,7 @@ impl Session {
             // Pending job results precede the user's message.
             let mut messages = hooks.reserve_delivery();
             messages.push(message);
-            let outcome = engine.run_prompt(hooks, messages).await?;
+            let outcome = hooks.run_claimed(messages).await?;
             Ok(PromptResult::Settled {
                 submission,
                 outcome,

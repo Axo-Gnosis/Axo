@@ -8,14 +8,13 @@ use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEvent;
-use super::delivery::Claim;
+use super::delivery::IdleClaim;
 use super::journal::{self, View};
 use super::{Session, SessionBackend, SessionHooks, detached};
 use crate::compaction::elide::{Artifact, ElisionMode};
 use crate::compaction::summary::Summarizer;
 use crate::compaction::{self, ClearGoal, Limits, PreparedCompaction, TokenScale};
 use crate::config::{CompactionSettings, SummaryRequest};
-use crate::context::conversation::{lowered, serialize};
 use crate::error::Error;
 use crate::store::{CompactionReason, Entry, EntryId, SeqEntry, project};
 
@@ -308,10 +307,10 @@ impl SessionHooks {
     ) -> Result<Result<(compaction::summary::GeneratedSummary, ModelRef), (Error, bool)>, Error>
     {
         let (factory, model);
-        let (summarizer, thinking, reply, billed) = match &self.backend {
+        let (summarizer, thinking, reply, billed) = match self.backend() {
             SessionBackend::Driver { driver } => {
                 let selection = self.selection();
-                factory = self.inherited.drivers.require(driver)?;
+                factory = self.inherited.drivers.require(&driver)?;
                 let model_id = selection.model.as_ref().map(|model| model.id().to_owned());
                 let billed = ModelRef {
                     provider: driver.clone(),
@@ -332,12 +331,12 @@ impl SessionHooks {
                     self.effective_registry_model()
                         .ok_or_else(|| Error::UnsupportedByBackend {
                             capability: kind.to_owned(),
-                            backend: self.backend.label(),
+                            backend: self.backend().label(),
                         })?;
                 (
                     Summarizer::Native(self.inherited.streamer.as_ref(), &model),
                     self.effective_selection().thinking,
-                    // The limits may be another model's, as in a handoff.
+                    // The limits may be another model's, as in a backend switch.
                     limits.reply.min(model.max_tokens),
                     ModelRef::from(&model),
                 )
@@ -408,7 +407,7 @@ impl SessionHooks {
                 }
                 // A driver keeps its own system prompt.
                 let system =
-                    self.backend
+                    self.backend()
                         .is_native()
                         .then(|| {
                             axo_ai::transcript::replay_system_message(
@@ -686,7 +685,7 @@ impl SessionHooks {
             .effective_registry_model()
             .ok_or_else(|| Error::UnsupportedByBackend {
                 capability: "navigate".into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             })?;
         let limits = Limits::resolve(&model, &self.maintenance.settings)?;
         let (prepared, revision, scale, from_id) = {
@@ -779,18 +778,7 @@ impl SessionHooks {
     /// it, as text that seeds a fresh external driver session. `None` without a checkpoint.
     pub(super) fn compacted_context_for_driver(&self) -> Option<String> {
         let view = self.journal.view();
-        let projection = &view.projection;
-        // The projection starts with the checkpoint's own messages.
-        let checkpoint = projection.sources.first()?;
-        let Entry::Compaction { summary, .. } = &*view.entries[checkpoint.entry_index].entry else {
-            return None;
-        };
-        let mut out = format!("<compaction-summary>\n{summary}\n</compaction-summary>");
-        let kept = serialize(&lowered(&projection.messages[checkpoint.messages.end..]));
-        if !kept.trim().is_empty() {
-            out.push_str(&format!("\n\n<recent-history-before-compaction>\n{kept}\n</recent-history-before-compaction>"));
-        }
-        Some(out)
+        super::seed::compacted_context(&view.projection, &view.entries)
     }
 
     /// Compaction limits for a driver whose model has this context window, when known.
@@ -812,7 +800,7 @@ impl SessionHooks {
             .external_driver()
             .ok_or_else(|| Error::UnsupportedByBackend {
                 capability: "compact".into(),
-                backend: self.backend.label(),
+                backend: self.backend().label(),
             })?;
         let reported = self
             .driver_context
@@ -880,7 +868,7 @@ impl SessionHooks {
             true,
             async {
                 match operation {
-                    MaintenanceOperation::Compact { focus } => match &self.backend {
+                    MaintenanceOperation::Compact { focus } => match self.backend() {
                         SessionBackend::Driver { .. } => {
                             self.compact_driver(focus.as_deref(), &cancel).await?;
                         }
@@ -888,7 +876,7 @@ impl SessionHooks {
                             let model = self.effective_registry_model().ok_or_else(|| {
                                 Error::UnsupportedByBackend {
                                     capability: "compact".into(),
-                                    backend: self.backend.label(),
+                                    backend: self.backend().label(),
                                 }
                             })?;
                             let limits = Limits::resolve(&model, &self.maintenance.settings)?;
@@ -949,7 +937,7 @@ impl Session {
         if !self.capabilities().can_compact {
             return Err(Error::UnsupportedByBackend {
                 capability: "compact".into(),
-                backend: self.hooks.backend.label(),
+                backend: self.hooks.backend().label(),
             });
         }
         self.start_maintenance(
@@ -967,7 +955,7 @@ impl Session {
         if !self.capabilities().can_shake {
             return Err(Error::UnsupportedByBackend {
                 capability: "shake".into(),
-                backend: self.hooks.backend.label(),
+                backend: self.hooks.backend().label(),
             });
         }
         self.start_maintenance(MaintenanceKind::Shake, MaintenanceOperation::Shake(mode))
@@ -988,7 +976,7 @@ impl Session {
         if !self.capabilities().can_navigate {
             return Err(Error::UnsupportedByBackend {
                 capability: "navigate".into(),
-                backend: self.hooks.backend.label(),
+                backend: self.hooks.backend().label(),
             });
         }
         let focus = normalize_focus(options.focus);
@@ -1011,7 +999,7 @@ impl Session {
             if !hooks.claim_idle() {
                 return Err(Error::Busy);
             }
-            let _claim = Claim(&hooks);
+            let _claim = IdleClaim(&hooks);
             if let Some(target) = &target
                 && !hooks.journal.view().has(target.as_str())
             {

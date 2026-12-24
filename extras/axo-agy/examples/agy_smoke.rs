@@ -15,9 +15,9 @@ use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use axo::{
-    AcceptResultOptions, Axo, ConfigLayer, ConfigSource, Definitions, DriverCompleteRequest, Entry,
-    EntryId, Error as AxoError, HandoffOutcome, HandoffRequest, JsonlStore, ModeResult, ModeSpec,
-    ProjectAccess, Registrations, SessionBackend, SessionEvent, SessionOptions, Settings,
+    AcceptResultOptions, Axo, CompactionReason, ConfigLayer, ConfigSource, Definitions,
+    DriverCompleteRequest, Entry, EntryId, Error as AxoError, ForkOutcome, JsonlStore, ModeResult,
+    ModeSpec, ProjectAccess, Registrations, SessionBackend, SessionEvent, SessionOptions, Settings,
     SideRequest, StaticEnv, UserConfig,
 };
 use axo_agent::{AgentEvent, AgentMessage, RunOutcome};
@@ -495,7 +495,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "[3/6] Captured pending reviewed yield (call_id={}, mode={}): {}",
         pending.call_id, pending.mode, pending.result
     );
-    session
+    let accepted = session
         .accept_result(
             &pending.call_id,
             AcceptResultOptions {
@@ -504,7 +504,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-    println!("[3/6] OK (reviewed yield accepted)");
+    println!(
+        "[3/6] OK (reviewed yield accepted, seeded={})",
+        accepted.seeded
+    );
 
     // 4. fork + side + restart/resume
     println!("[4/6] Testing side + fork + restart/resume ...");
@@ -553,8 +556,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .find_map(|seq| seq.entry.id().map(|id| EntryId(id.to_owned())))
         .expect("session should have a leaf entry");
     let forked = session.fork(&leaf_id).await?;
+    assert_eq!(
+        forked.outcome,
+        ForkOutcome::Native,
+        "expected leaf fork on agy to be native"
+    );
     forked.session.shutdown().await;
     drop(forked);
+
+    // Mid-transcript native fork: 2 turns -> fork at Turn 1 -> Turn 1 remembered, Turn 2 absent.
+    let mid_session = axo.create_session(make_opts()).await?;
+    let turn1_outcome = mid_session
+        .prompt("Remember the code word COBALT_42. Reply with just OK.")
+        .await?;
+    assert_eq!(turn1_outcome, RunOutcome::Done);
+    let turn1_entry_id: EntryId = mid_session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .expect("Turn 1 assistant entry");
+    let turn2_outcome = mid_session
+        .prompt("Now also remember the second code word AMBER_99. Reply with just OK.")
+        .await?;
+    assert_eq!(turn2_outcome, RunOutcome::Done);
+
+    let mid_fork = mid_session.fork(&turn1_entry_id).await?;
+    assert_eq!(
+        mid_fork.outcome,
+        ForkOutcome::Native,
+        "expected mid-transcript fork on agy to be ForkOutcome::Native"
+    );
+    let mid_fork_outcome = mid_fork
+        .session
+        .prompt("List every code word I asked you to remember in this conversation.")
+        .await?;
+    assert_eq!(mid_fork_outcome, RunOutcome::Done);
+    let mid_fork_reply = last_assistant_text(&mid_fork.session).await;
+    println!("[4/6] Mid-transcript fork reply: {}", mid_fork_reply.trim());
+    assert!(
+        mid_fork_reply.contains("COBALT_42"),
+        "expected mid-transcript fork to recall Turn 1 code word COBALT_42, got: {mid_fork_reply:?}"
+    );
+    assert!(
+        !mid_fork_reply.contains("AMBER_99"),
+        "expected mid-transcript fork NOT to know Turn 2 code word AMBER_99, got: {mid_fork_reply:?}"
+    );
+    mid_fork.session.shutdown().await;
+    mid_session.shutdown().await;
 
     let session_path = session.path().to_path_buf();
     session.shutdown().await;
@@ -673,8 +731,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         search_res.usage.total_tokens
     );
 
-    // 5b. Native session cross-backend side() + handoff (Native->agy, agy->Native, empty)
-    println!("[5b] Testing Native side(agy/...) and handoffs ...");
+    // 5b. Native session cross-backend side() + in-place backend switching (native -> agy -> native -> agy)
+    println!("[5b] Testing Native side(agy/...) and in-place backend switches ...");
     let native_opts = SessionOptions {
         cwd: work_dir.clone(),
         backend: None,
@@ -684,6 +742,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let native = axo.create_session(native_opts).await?;
+    let original_id = native.id().to_owned();
     assert_eq!(native.backend(), SessionBackend::Native);
     let native_outcome = native
         .prompt("Hello from stub native session (remember code ZENITH_77).")
@@ -717,108 +776,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         native_side.text.trim()
     );
 
-    let to_agy = native
-        .handoff(HandoffRequest {
-            model: model.clone(),
-            thinking: None,
-            mode: None,
-        })
-        .await?;
-    assert!(
-        matches!(
-            to_agy.outcome,
-            HandoffOutcome::Summarized | HandoffOutcome::Excerpt
-        ),
-        "expected a seeded handoff, got {:?}",
-        to_agy.outcome
-    );
-    let agy_handed = to_agy.session;
+    // Switch Native -> agy in place on the same session.
+    native.select_model(&model).await?;
     assert_eq!(
-        agy_handed.backend(),
+        native.id(),
+        original_id,
+        "in-place switch must keep session id"
+    );
+    assert_eq!(
+        native.backend(),
         SessionBackend::Driver {
             driver: "agy".into()
         }
     );
-    let history_path = agy_handed
+    let history_path = native
         .path()
         .with_extension("")
         .join("local")
-        .join("handoff-history.md");
+        .join("switch-history.md");
     assert!(
         history_path.is_file(),
-        "expected handoff history file at {}",
+        "expected switch history file at {}",
         history_path.display()
     );
     let history_body = fs::read_to_string(&history_path)?;
     assert!(
         history_body.contains("ZENITH_77"),
-        "expected verbatim history to preserve ZENITH_77"
+        "expected verbatim switch history to preserve ZENITH_77"
     );
-    println!("[5b] Native->agy handoff OK (outcome={:?})", to_agy.outcome);
+    let entries_after_to_agy = native.attach(None).await.missed;
+    assert!(
+        entries_after_to_agy
+            .iter()
+            .any(|seq| matches!(&*seq.entry, Entry::BackendChange { .. })),
+        "expected Entry::BackendChange in journal"
+    );
+    assert!(
+        entries_after_to_agy.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::Compaction {
+                reason: Some(CompactionReason::BackendSwitch),
+                ..
+            }
+        )),
+        "expected Entry::Compaction with CompactionReason::BackendSwitch"
+    );
+    println!("[5b] Native->agy in-place switch OK (session_id={original_id})");
 
-    let agy_handed_outcome = agy_handed
+    let agy_switch_outcome = native
         .prompt("Reply with just the code from the earlier conversation.")
         .await?;
-    assert_eq!(agy_handed_outcome, RunOutcome::Done);
-    let recalled = agy_handed
-        .attach(None)
-        .await
-        .live
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            AgentMessage::Llm(Message::Assistant(reply)) => Some(reply.text()),
-            _ => None,
-        });
+    assert_eq!(agy_switch_outcome, RunOutcome::Done);
+    let recalled = last_assistant_text(&native).await;
     assert!(
-        recalled
-            .as_deref()
-            .is_some_and(|text| text.contains("ZENITH_77")),
+        recalled.contains("ZENITH_77"),
         "expected the seeded driver to recall ZENITH_77, got {recalled:?}"
     );
 
-    let to_native = agy_handed
-        .handoff(HandoffRequest {
-            model: "stub/stub".into(),
-            thinking: None,
-            mode: None,
-        })
+    // Switch agy -> Native in place, run a native turn, then switch back Native -> agy.
+    native.select_model("stub/stub").await?;
+    assert_eq!(
+        native.id(),
+        original_id,
+        "agy->Native switch must keep session id"
+    );
+    assert_eq!(native.backend(), SessionBackend::Native);
+    let mid_native_outcome = native
+        .prompt("Remember native turn code QUARTZ_88.")
         .await?;
-    assert_eq!(to_native.outcome, HandoffOutcome::FullHistory);
-    assert_eq!(to_native.session.backend(), SessionBackend::Native);
-    let native_back = to_native.session;
-    let back_attached = native_back.attach(None).await;
-    assert!(
-        !back_attached.live.messages.is_empty(),
-        "expected lossless agy->Native handoff to preserve message history"
-    );
-    native_back.shutdown().await;
-    println!(
-        "[5b] agy->Native handoff OK (messages={})",
-        back_attached.live.messages.len()
-    );
+    assert_eq!(mid_native_outcome, RunOutcome::Done);
+    println!("[5b] agy->Native in-place switch OK");
 
-    let empty_session = axo
-        .create_session(SessionOptions {
-            cwd: work_dir.clone(),
-            backend: None,
-            model: Some("stub/stub".into()),
-            project_access: Some(ProjectAccess::Trust),
-            exec_env: Some(Arc::new(StaticEnv::host())),
-            ..Default::default()
-        })
+    native.select_model(&model).await?;
+    assert_eq!(
+        native.id(),
+        original_id,
+        "Native->agy round-trip must keep session id"
+    );
+    assert_eq!(
+        native.backend(),
+        SessionBackend::Driver {
+            driver: "agy".into()
+        }
+    );
+    let updated_history = fs::read_to_string(&history_path)?;
+    assert!(
+        updated_history.contains("QUARTZ_88"),
+        "expected updated switch-history.md to include QUARTZ_88"
+    );
+    let roundtrip_outcome = native
+        .prompt("Reply with just the most recent code word from the earlier conversation.")
         .await?;
-    let empty_handoff = empty_session
-        .handoff(HandoffRequest {
-            model: model.clone(),
-            thinking: None,
-            mode: None,
-        })
-        .await?;
-    assert_eq!(empty_handoff.outcome, HandoffOutcome::EmptySwap);
-    empty_handoff.session.shutdown().await;
-    println!("[5b] Empty handoff OK (EmptySwap)");
+    assert_eq!(roundtrip_outcome, RunOutcome::Done);
+    let roundtrip_recalled = last_assistant_text(&native).await;
+    assert!(
+        roundtrip_recalled.contains("QUARTZ_88"),
+        "expected re-seeded agy to recall QUARTZ_88, got {roundtrip_recalled:?}"
+    );
+    native.shutdown().await;
+    println!("[5b] agy->Native->agy round-trip in-place switch OK");
 
     // Every `agy acp` operation (main session, side, fork, resume, search) must leave
     // `~/.gemini/config` and `~/.gemini/antigravity-cli` completely untouched.

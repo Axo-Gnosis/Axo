@@ -222,7 +222,7 @@ pub(super) async fn run_external_to_settle(
                 .events
                 .send(Arc::new(SessionEvent::Agent(AgentEvent::AgentStart)));
 
-            run_hooks.apply_keywords(&input).await?;
+            run_hooks.apply_keywords(&input).await;
             run_hooks.latch().await?;
 
             let cancel = RunCancel::new();
@@ -889,7 +889,7 @@ impl LoopHooks for SessionHooks {
         _cancel: &CancellationToken,
     ) -> Result<Vec<AgentMessage>, HookError> {
         let hook_error = |error: Error| HookError(error.to_string());
-        self.apply_keywords(input).await.map_err(hook_error)?;
+        self.apply_keywords(input).await;
         self.latch().await.map_err(hook_error)?;
         if last.is_none() {
             self.refresh_prompt(self.prompt.note());
@@ -1049,6 +1049,7 @@ impl Persist for SessionHooks {
                     delivered_jobs: std::mem::take(&mut receipts.delivered_jobs),
                     setup: is_assistant.then(|| self.reply_setup()),
                     prompt_estimate,
+                    driver_checkpoint: None,
                 });
                 self.append_settled(batch, receipts)
                     .await

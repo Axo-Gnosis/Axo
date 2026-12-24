@@ -1006,6 +1006,7 @@ async fn navigation_history(
                 delivered_jobs: Vec::new(),
                 setup: None,
                 prompt_estimate: None,
+                driver_checkpoint: None,
             })
             .await
             .unwrap();

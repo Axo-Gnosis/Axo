@@ -999,8 +999,10 @@ export type CompactionReason =
 "threshold" | 
 /**  Overflow recovery after a context-pressure response. */
 "overflow" | 
-/**  `Session::handoff` seeding an external driver with the copied conversation. */
-"handoff";
+/**  Seeded a fresh external-driver conversation on an in-place backend switch. */
+"backend_switch" | 
+/**  Seeded a fresh external-driver conversation when native turn-level fork was unavailable. */
+"fork";
 
 export type CompactionSettings = CompactionSettings_Serialize | CompactionSettings_Deserialize;
 
@@ -1577,6 +1579,11 @@ export type Entry_Deserialize =
 	 *  messages and in older files.
 	 */
 	promptEstimate?: number | null,
+	/**
+	 *  Opaque external-driver fork checkpoint (e.g. conversation lineage + step/cursor id);
+	 *  never in model context. Drivers MUST NEVER store secrets, tokens, or credentials here.
+	 */
+	driverCheckpoint?: Value | null,
 } & EntryBase_Deserialize | {
 	type: "thinking_level_change",
 } & {
@@ -1898,6 +1905,21 @@ export type Entry_Deserialize =
 	driver: string,
 	state: Value,
 	lastDispatchedSubmissionId?: string | null,
+} & EntryBase_Deserialize | 
+/**
+ *  In-place switch of the session's execution backend (e.g. `agy` <-> `native`).
+ *  Persisted so reopening restores the active backend and UIs can show a transition band.
+ */
+{
+	type: "backend_change",
+} & {
+	from: SessionBackend,
+	to: SessionBackend,
+	/**
+	 *  True when the target external driver started a fresh seeded conversation rather
+	 *  than resuming an existing one or running natively.
+	 */
+	seeded?: boolean,
 } & EntryBase_Deserialize | RawEntry;
 
 /**
@@ -1930,6 +1952,11 @@ export type Entry_Serialize =
 	 *  messages and in older files.
 	 */
 	promptEstimate?: number,
+	/**
+	 *  Opaque external-driver fork checkpoint (e.g. conversation lineage + step/cursor id);
+	 *  never in model context. Drivers MUST NEVER store secrets, tokens, or credentials here.
+	 */
+	driverCheckpoint?: Value,
 } & EntryBase_Serialize | {
 	type: "thinking_level_change",
 } & {
@@ -2245,10 +2272,25 @@ export type Entry_Serialize =
 	driver: string,
 	state: Value,
 	lastDispatchedSubmissionId?: string,
+} & EntryBase_Serialize | 
+/**
+ *  In-place switch of the session's execution backend (e.g. `agy` <-> `native`).
+ *  Persisted so reopening restores the active backend and UIs can show a transition band.
+ */
+{
+	type: "backend_change",
+} & {
+	from: SessionBackend,
+	to: SessionBackend,
+	/**
+	 *  True when the target external driver started a fresh seeded conversation rather
+	 *  than resuming an existing one or running natively.
+	 */
+	seeded?: boolean,
 } & EntryBase_Serialize | RawEntry;
 
 /**  Machine-readable category of an [`Error`]. */
-export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "invalid_archive" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found" | "unsupported_by_backend" | "cross_backend_switch" | "driver_not_found" | "session_closed";
+export type ErrorCode = "ai" | "agent" | "io" | "config" | "host" | "invalid_session_header" | "invalid_archive" | "scheme" | "no_model" | "model_not_found" | "model_blocked" | "completion" | "mode_not_found" | "skill_not_found" | "agent_not_found" | "agent_not_root" | "agent_not_subagent" | "spawn_blocked" | "session_not_found" | "child_session" | "unknown_model_role" | "invalid_model_selector" | "invalid_command" | "invalid_input" | "busy" | "compaction" | "maintenance_aborted" | "side" | "side_aborted" | "context_changed" | "invalid_history" | "no_pending_question" | "no_pending_result" | "not_queued" | "session_busy" | "entry_not_found" | "unsupported_by_backend" | "driver_not_found" | "session_closed";
 
 /**
  *  How a tool call runs within its batch. A sequential call is a barrier: earlier calls
@@ -3849,6 +3891,33 @@ export type ProjectSettings_Serialize = {
 	paths: { [key in string]: ProjectAccess },
 };
 
+/**  Latest external-driver resume state projected on the active branch. */
+export type ProjectedDriverState = ProjectedDriverState_Serialize | ProjectedDriverState_Deserialize;
+
+/**  Latest external-driver resume state projected on the active branch. */
+export type ProjectedDriverState_Deserialize = {
+	driver: string,
+	state: Value,
+	lastDispatchedSubmissionId?: string | null,
+	/**
+	 *  True while no non-driver message, compaction, context edit, or branch navigation has
+	 *  diverged this branch from the external conversation recorded in `state`.
+	 */
+	fresh: boolean,
+};
+
+/**  Latest external-driver resume state projected on the active branch. */
+export type ProjectedDriverState_Serialize = {
+	driver: string,
+	state: Value,
+	lastDispatchedSubmissionId?: string,
+	/**
+	 *  True while no non-driver message, compaction, context edit, or branch navigation has
+	 *  diverged this branch from the external conversation recorded in `state`.
+	 */
+	fresh: boolean,
+};
+
 /**  Provenance of one selected context entry, including entries hidden by edits. */
 export type ProjectedSource = {
 	entryIndex: number,
@@ -3878,8 +3947,10 @@ export type Projection_Deserialize = {
 	mode?: string | null,
 	/**  Selection saved by the latest mode change, cleared by model, thinking or tier changes. */
 	modeRestore?: ModeRestore_Deserialize | null,
-	/**  Latest `(driver, state, last_dispatched_submission_id)` from `driver_state` on the path. */
-	driverState?: [string, Value, string | null] | null,
+	/**  Latest `backend_change.to` on the path, if the session switched backends in place. */
+	backend?: SessionBackend | null,
+	/**  Latest `driver_state` on the path and whether it is still fresh for resumption. */
+	driverState?: ProjectedDriverState_Deserialize | null,
 	/**  Latest context tokens observed on a driver-backed (`ProviderEncoded`) reply on the path. */
 	driverContextUsed?: number | null,
 	/**  Id of the entry the path ends at. */
@@ -3908,8 +3979,10 @@ export type Projection_Serialize = {
 	mode: string | null,
 	/**  Selection saved by the latest mode change, cleared by model, thinking or tier changes. */
 	modeRestore: ModeRestore_Serialize | null,
-	/**  Latest `(driver, state, last_dispatched_submission_id)` from `driver_state` on the path. */
-	driverState?: [string, Value, string | null],
+	/**  Latest `backend_change.to` on the path, if the session switched backends in place. */
+	backend?: SessionBackend,
+	/**  Latest `driver_state` on the path and whether it is still fresh for resumption. */
+	driverState?: ProjectedDriverState_Serialize,
 	/**  Latest context tokens observed on a driver-backed (`ProviderEncoded`) reply on the path. */
 	driverContextUsed?: number,
 	/**  Id of the entry the path ends at. */
@@ -4395,26 +4468,17 @@ export type RequestSetup_Serialize = {
 	serviceTier: ServiceTier | null,
 };
 
-/**
- *  A model selection a session could not apply. A host passes it to
- *  [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
- */
+/**  A model selection a session could not apply mid-turn. */
 export type RequestedTarget = RequestedTarget_Serialize | RequestedTarget_Deserialize;
 
-/**
- *  A model selection a session could not apply. A host passes it to
- *  [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
- */
+/**  A model selection a session could not apply mid-turn. */
 export type RequestedTarget_Deserialize = {
 	/**  The resolved `provider/model` or `driver/model` selector, without suffixes. */
 	selector: string,
 	thinking?: ThinkingLevel | null,
 };
 
-/**
- *  A model selection a session could not apply. A host passes it to
- *  [`Session::handoff`](super::Session::handoff) to continue on that model's backend.
- */
+/**  A model selection a session could not apply mid-turn. */
 export type RequestedTarget_Serialize = {
 	/**  The resolved `provider/model` or `driver/model` selector, without suffixes. */
 	selector: string,
@@ -4513,25 +4577,10 @@ export type RestoreTarget =
 /**  Remove the file from disk (for example, reverting a file a turn created). */
 { type: "delete" };
 
-/**  What accepting a mode result left for the host to do. */
-export type ResultAccepted = ResultAccepted_Serialize | ResultAccepted_Deserialize;
-
-/**  What accepting a mode result left for the host to do. */
-export type ResultAccepted_Deserialize = {
-	/**
-	 *  The selection the mode should have restored, when its model is on another backend.
-	 *  The session stays on its current model; `Session::handoff` continues on this one.
-	 */
-	restoreSkipped?: RequestedTarget_Deserialize | null,
-};
-
-/**  What accepting a mode result left for the host to do. */
-export type ResultAccepted_Serialize = {
-	/**
-	 *  The selection the mode should have restored, when its model is on another backend.
-	 *  The session stays on its current model; `Session::handoff` continues on this one.
-	 */
-	restoreSkipped: RequestedTarget_Serialize | null,
+/**  Outcome of accepting a pending reviewed mode result. */
+export type ResultAccepted = {
+	/**  True when restoring the base backend seeded a fresh external-driver conversation. */
+	seeded: boolean,
 };
 
 /**  How a pending mode result review ended. */
@@ -4673,11 +4722,7 @@ export type SessionAcceptResultArgs_Serialize = {
 	options: AcceptResultOptions_Serialize,
 };
 
-export type SessionAcceptResultResult = SessionAcceptResultResult_Serialize | SessionAcceptResultResult_Deserialize;
-
-export type SessionAcceptResultResult_Deserialize = ResultAccepted_Deserialize;
-
-export type SessionAcceptResultResult_Serialize = ResultAccepted_Serialize;
+export type SessionAcceptResultResult = ResultAccepted;
 
 export type SessionAffinityFormat = "openai" | "openai-nosession" | "openrouter";
 
@@ -4779,6 +4824,7 @@ export type SessionCapabilities = {
 	canNavigate: boolean,
 	canForkLeaf: boolean,
 	canForkAtEntry: boolean,
+	canForkWhileRunning: boolean,
 	canSide: boolean,
 	canResume: boolean,
 	canSwitchModel: boolean,
@@ -4911,7 +4957,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side" | "selectionKept";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side" | "selectionKept" | "backendChanged";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -4990,6 +5036,11 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 { type: "selectionKept"; value: {
 	cause: ChangeCause,
 	skipped: SelectionSkip_Deserialize[],
+} } | 
+/**  The session switched execution backends in place. */
+{ type: "backendChanged"; value: {
+	backend: SessionBackend,
+	capabilities: SessionCapabilities,
 } };
 
 export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serialize } | 
@@ -5069,6 +5120,11 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 { type: "selectionKept"; value: {
 	cause: ChangeCause,
 	skipped: SelectionSkip_Serialize[],
+} } | 
+/**  The session switched execution backends in place. */
+{ type: "backendChanged"; value: {
+	backend: SessionBackend,
+	capabilities: SessionCapabilities,
 } };
 
 export type SessionFileLedgerResult = { [key in string]: string };
@@ -7452,14 +7508,13 @@ export interface Session {
    */
   availableThinking(signal?: AbortSignal): Promise<SessionAvailableThinkingResult>;
   /**
-   * Switches the model within the current backend, clamping the thinking level to it:
-   * from the next request, immediately when no run is active. Cross-backend switches
-   * return `Error::CrossBackendSwitch`.
+   * Switches the model (and execution backend in place when idle), clamping the thinking
+   * level to it. Returns `Error::Busy` for cross-backend switches while a run is active.
    */
   setModel(model: SessionSetModelArgs_Deserialize["model"], signal?: AbortSignal): Promise<void>;
   /**
    * Resolves a model selector (`provider/model`, `driver/model`, `@role`, or suffixes)
-   * and applies it within the current backend.
+   * and applies it, switching backends in place when idle.
    */
   selectModel(selector: SessionSelectModelArgs["selector"], signal?: AbortSignal): Promise<void>;
   /**
@@ -7499,7 +7554,6 @@ export interface Session {
   // withheld: setLayer — replaces a host composition layer; extensions register through their manifest
   // withheld: removeLayer — removes a host composition layer; extensions register through their manifest
   // withheld: fork — lifecycle belongs to the host
-  // withheld: handoff — lifecycle belongs to the host
   // withheld: prompt — records caller provenance; see the wire method
   // withheld: promptWith — records caller provenance; see the wire method
   // withheld: steer — records caller provenance; see the wire method
@@ -7626,7 +7680,7 @@ export interface Session {
    * error after the mode change was written (a failed setup latch or follow-up) leaves the
    * result accepted: check `LiveSnapshot::pending_result` to tell the two apart.
    */
-  acceptResult(callId: SessionAcceptResultArgs_Deserialize["callId"], options: SessionAcceptResultArgs_Deserialize["options"], signal?: AbortSignal): Promise<SessionAcceptResultResult_Serialize>;
+  acceptResult(callId: SessionAcceptResultArgs_Deserialize["callId"], options: SessionAcceptResultArgs_Deserialize["options"], signal?: AbortSignal): Promise<SessionAcceptResultResult>;
   /**
    * Renders a discovered skill with command arguments, including skills hidden from the model.
    */

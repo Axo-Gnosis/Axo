@@ -362,6 +362,10 @@ pub enum Entry {
         /// messages and in older files.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_estimate: Option<u64>,
+        /// Opaque external-driver fork checkpoint (e.g. conversation lineage + step/cursor id);
+        /// never in model context. Drivers MUST NEVER store secrets, tokens, or credentials here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver_checkpoint: Option<Value>,
     },
     ThinkingLevelChange {
         #[serde(flatten)]
@@ -747,6 +751,18 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_dispatched_submission_id: Option<String>,
     },
+    /// In-place switch of the session's execution backend (e.g. `agy` <-> `native`).
+    /// Persisted so reopening restores the active backend and UIs can show a transition band.
+    BackendChange {
+        #[serde(flatten)]
+        base: EntryBase,
+        from: SessionBackend,
+        to: SessionBackend,
+        /// True when the target external driver started a fresh seeded conversation rather
+        /// than resuming an existing one or running natively.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        seeded: bool,
+    },
     #[serde(untagged)]
     Unknown(#[specta(type = RawEntry)] Value),
 }
@@ -790,6 +806,7 @@ impl Entry {
             | Entry::JobEnd { .. }
             | Entry::NestedToolCall { .. }
             | Entry::DriverState { .. }
+            | Entry::BackendChange { .. }
             | Entry::Unknown(_) => false,
         }
     }
@@ -821,7 +838,8 @@ impl Entry {
             | Entry::JobEnd { .. }
             | Entry::FileRestore { .. }
             | Entry::JobReceipt { .. }
-            | Entry::DriverState { .. } => true,
+            | Entry::DriverState { .. }
+            | Entry::BackendChange { .. } => true,
             Entry::Message {
                 admitted_jobs,
                 delivered_jobs,
@@ -909,6 +927,7 @@ impl Entry {
             | Entry::JobEnd { .. }
             | Entry::FileRestore { .. }
             | Entry::DriverState { .. }
+            | Entry::BackendChange { .. }
             | Entry::Unknown(_) => None,
         }
     }
@@ -946,6 +965,7 @@ impl Entry {
             | Entry::FileRestore { .. }
             | Entry::JobReceipt { .. }
             | Entry::DriverState { .. }
+            | Entry::BackendChange { .. }
             | Entry::Unknown(_) => Vec::new(),
         }
     }
@@ -1000,6 +1020,7 @@ impl Entry {
             | Entry::FileRestore { .. }
             | Entry::JobReceipt { .. }
             | Entry::DriverState { .. }
+            | Entry::BackendChange { .. }
             | Entry::Unknown(_) => None,
         }
     }
@@ -1047,7 +1068,8 @@ impl Entry {
             | Entry::FileRestore { base, .. }
             | Entry::HostToolCall { base, .. }
             | Entry::JobReceipt { base, .. }
-            | Entry::DriverState { base, .. } => Some(base),
+            | Entry::DriverState { base, .. }
+            | Entry::BackendChange { base, .. } => Some(base),
             Entry::Unknown(_) => None,
         }
     }
@@ -1084,7 +1106,8 @@ impl Entry {
             | Entry::FileRestore { base, .. }
             | Entry::HostToolCall { base, .. }
             | Entry::JobReceipt { base, .. }
-            | Entry::DriverState { base, .. } => Some(base),
+            | Entry::DriverState { base, .. }
+            | Entry::BackendChange { base, .. } => Some(base),
             Entry::Unknown(_) => None,
         }
     }
@@ -1147,8 +1170,10 @@ pub enum CompactionReason {
     Threshold,
     /// Overflow recovery after a context-pressure response.
     Overflow,
-    /// `Session::handoff` seeding an external driver with the copied conversation.
-    Handoff,
+    /// Seeded a fresh external-driver conversation on an in-place backend switch.
+    BackendSwitch,
+    /// Seeded a fresh external-driver conversation when native turn-level fork was unavailable.
+    Fork,
 }
 /// The host-defined presentation of a submitted custom message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]

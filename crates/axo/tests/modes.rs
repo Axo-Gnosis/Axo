@@ -1086,10 +1086,11 @@ async fn reviewed_yield_ends_the_run_and_survives_reopening() {
         Some("final")
     );
     let mut events = attached.events;
-    reopened
+    let accepted = reopened
         .accept_result("final", AcceptResultOptions::default())
         .await
         .unwrap();
+    assert_eq!(accepted, axo::ResultAccepted { seeded: false });
     result_resolved(&mut events, "final", ResultResolution::Accepted).await;
     assert!(reopened.mode().is_none());
     let lines = journal(&reopened);
@@ -1459,10 +1460,11 @@ async fn accepting_a_pinned_mode_after_a_catalog_change_ends_it() {
     assert!(tools.iter().any(|name| name == "call"));
     assert!(!tools.iter().any(|name| name == "yield"));
     assert_eq!(pending_call(&session).await.as_deref(), Some("final-plan"));
-    session
+    let accepted = session
         .accept_result("final-plan", AcceptResultOptions::default())
         .await
         .unwrap();
+    assert_eq!(accepted, axo::ResultAccepted { seeded: false });
     assert!(session.mode().is_none());
     assert_eq!(pending_call(&session).await, None);
     assert_eq!(host.api.requests().len(), 1);

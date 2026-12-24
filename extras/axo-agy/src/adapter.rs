@@ -22,6 +22,7 @@ use crate::{models, plugin, prompt};
 
 const DISPLAY_NAME: &str = "Google Antigravity";
 const LOG_KEEP_COUNT: usize = 10;
+const MIN_TURN_FORK_VERSION: &str = "1.5.28";
 
 /// Protocol adapter for `agy acp`; reads options and binary from the [`Agy`] it serves.
 pub(crate) struct AgyAdapter {
@@ -151,6 +152,14 @@ impl AcpAdapter for AgyAdapter {
         build_session_meta(cx, agent_info, self.mcp_server_name())
     }
 
+    fn fork_message_id(&self, message_id: &str) -> Option<String> {
+        parse_agy_step_id(message_id).map(str::to_owned)
+    }
+
+    fn session_fork_meta(&self, message_id: &str, agent_info: &AgentVersionInfo) -> Option<Value> {
+        build_fork_meta(message_id, agent_info)
+    }
+
     fn seeds_context_in_session_meta(&self) -> bool {
         true
     }
@@ -205,6 +214,39 @@ fn build_session_meta(
         "antigravity": {
             "systemPrompt": {
                 "append": append,
+            }
+        }
+    }))
+}
+
+/// Validates an `agy` step identifier (`"step-<digits>"`) carried on ACP `ContentChunk.message_id`.
+pub(crate) fn parse_agy_step_id(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("step-")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the `agy` binary reports a version that supports per-turn `session/fork`
+/// via `_meta.jetbrains.air.fork.messageId` (`>= 1.5.28`).
+pub(crate) fn supports_turn_fork(agent_info: &AgentVersionInfo) -> bool {
+    let version = agent_info.version.trim();
+    !version.is_empty() && crate::binary::version_meets_minimum(version, MIN_TURN_FORK_VERSION)
+}
+
+pub(crate) fn build_fork_meta(message_id: &str, agent_info: &AgentVersionInfo) -> Option<Value> {
+    if !supports_turn_fork(agent_info) {
+        return None;
+    }
+    let step_id = parse_agy_step_id(message_id)?;
+    Some(json!({
+        "jetbrains": {
+            "air": {
+                "fork": {
+                    "messageId": step_id,
+                }
             }
         }
     }))
@@ -449,5 +491,76 @@ mod tests {
             "antigravity": { "tier": { "name": "Google AI Pro" } }
         })));
         assert_eq!(agy.cached_plan().as_deref(), Some("Google AI Pro"));
+    }
+
+    #[test]
+    fn parse_agy_step_id_accepts_step_digits_only() {
+        assert_eq!(parse_agy_step_id("step-0"), Some("step-0"));
+        assert_eq!(parse_agy_step_id("step-42"), Some("step-42"));
+        assert_eq!(parse_agy_step_id("step-123456"), Some("step-123456"));
+
+        assert_eq!(parse_agy_step_id(""), None);
+        assert_eq!(parse_agy_step_id("step-"), None);
+        assert_eq!(parse_agy_step_id("step-abc"), None);
+        assert_eq!(parse_agy_step_id("step-12a"), None);
+        assert_eq!(parse_agy_step_id("step--1"), None);
+        assert_eq!(parse_agy_step_id("msg-1"), None);
+        assert_eq!(parse_agy_step_id(" step-1"), None);
+    }
+
+    #[test]
+    fn supports_turn_fork_checks_minimum_version() {
+        let info = |version: &str| AgentVersionInfo {
+            name: "antigravity".into(),
+            version: version.into(),
+        };
+        assert!(!supports_turn_fork(&info("")));
+        assert!(!supports_turn_fork(&info("1.5.27")));
+        assert!(!supports_turn_fork(&info("1.4.99")));
+        assert!(!supports_turn_fork(&info("unknown")));
+        assert!(supports_turn_fork(&info("1.5.28")));
+        assert!(supports_turn_fork(&info("1.5.29")));
+        assert!(supports_turn_fork(&info("1.6.2")));
+        assert!(supports_turn_fork(&info("v1.5.28-rc1")));
+    }
+
+    #[test]
+    fn session_fork_meta_builds_jetbrains_air_fork_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = axo::ProcessSupervisor::new(axo::Supervision::ProcessGroup);
+        let agy = Agy::new(
+            supervisor,
+            reqwest::Client::new(),
+            crate::AgyOptions::new(dir.path()),
+        )
+        .unwrap();
+        let adapter = AgyAdapter { agy };
+
+        let ok_info = AgentVersionInfo {
+            name: "antigravity".into(),
+            version: "1.6.2".into(),
+        };
+        let old_info = AgentVersionInfo {
+            name: "antigravity".into(),
+            version: "1.5.27".into(),
+        };
+
+        assert_eq!(adapter.fork_message_id("step-17"), Some("step-17".into()));
+        assert_eq!(adapter.fork_message_id("not-a-step"), None);
+
+        assert_eq!(
+            adapter.session_fork_meta("step-17", &ok_info),
+            Some(json!({
+                "jetbrains": {
+                    "air": {
+                        "fork": {
+                            "messageId": "step-17"
+                        }
+                    }
+                }
+            }))
+        );
+        assert_eq!(adapter.session_fork_meta("step-17", &old_info), None);
+        assert_eq!(adapter.session_fork_meta("not-a-step", &ok_info), None);
     }
 }

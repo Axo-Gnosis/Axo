@@ -544,7 +544,12 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
                 }
             }
         }
-        Entry::Message { message, .. } => {
+        Entry::Message {
+            message,
+            driver_checkpoint,
+            ..
+        } => {
+            *driver_checkpoint = None;
             if let AgentMessage::Llm(Message::ToolResult(result)) = message {
                 map.details(&mut result.details);
             }
@@ -579,6 +584,7 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
         | Entry::SubmissionWithdrawn { .. }
         | Entry::JobReceipt { .. }
         | Entry::DriverState { .. }
+        | Entry::BackendChange { .. }
         | Entry::Unknown(_) => (),
     }
     entry

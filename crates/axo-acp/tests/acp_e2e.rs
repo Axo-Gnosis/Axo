@@ -10,14 +10,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axo::{
-    Axo, ChangeScope, ConfigLayer, ConfigSource, DriverAnswer, DriverCompleteRequest,
-    DriverInitContext, DriverModel, Entry, EntryId, Error as AxoError, GuidanceOptions, JsonlStore,
-    ModeSpec, ProjectAccess, RecoveryPolicy, SessionBackend, SessionDriver, SessionDriverFactory,
-    SessionEvent, SessionOptions, SideRequest, SideUpdate, StaticEnv, UserConfig,
+    Axo, ChangeScope, CompactionReason, ConfigLayer, ConfigSource, DriverAnswer,
+    DriverCompleteRequest, DriverInitContext, DriverModel, Entry, EntryId, Error as AxoError,
+    ForkOutcome, GuidanceOptions, JsonlStore, ModeSpec, ProjectAccess, RecoveryPolicy,
+    SessionBackend, SessionDriver, SessionDriverFactory, SessionEvent, SessionOptions, SideRequest,
+    SideUpdate, StaticEnv, UserConfig,
 };
 use axo_acp::{
-    AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AcpRunBridge, BuiltinToolPolicy,
-    ConversationRole, GenericAcpAdapter, HookBridge,
+    AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AcpRunBridge, AgentVersionInfo,
+    BuiltinToolPolicy, ConversationRole, GenericAcpAdapter, HookBridge,
 };
 use axo_agent::{AgentEvent, AgentMessage, CancelReason, RunOutcome};
 use axo_ai::{
@@ -80,6 +81,20 @@ fn main() -> ExitCode {
 
         test_compaction_seed_retire_and_delete().await;
         println!("acp_e2e: compaction_seed_retire_and_delete ... ok");
+
+        test_mid_transcript_native_fork_and_32602_fallback().await;
+        println!("acp_e2e: mid_transcript_native_fork_and_32602_fallback ... ok");
+
+        test_fork_lineage_invalidation_after_compaction().await;
+        println!("acp_e2e: fork_lineage_invalidation_after_compaction ... ok");
+
+        test_generic_acp_without_fork_capability_falls_back_to_seeded().await;
+        println!("acp_e2e: generic_acp_without_fork_capability_falls_back_to_seeded ... ok");
+
+        test_switch_native_to_acp_writes_single_driver_state_after_compaction().await;
+        println!(
+            "acp_e2e: switch_native_to_acp_writes_single_driver_state_after_compaction ... ok"
+        );
     });
 
     ExitCode::SUCCESS
@@ -195,23 +210,61 @@ async fn build_test_host_with_factory(
     (Arc::new(axo), work)
 }
 
+fn fake_generic_adapter(state_dir: &Path, extra_env: &[(&str, &str)]) -> GenericAcpAdapter {
+    std::fs::create_dir_all(state_dir).unwrap();
+    let exe = std::env::current_exe().expect("test exe path");
+    let mut env = BTreeMap::from([(
+        "FAKE_ACP_STATE_DIR".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+    )]);
+    for (k, v) in extra_env {
+        env.insert((*k).to_owned(), (*v).to_owned());
+    }
+    GenericAcpAdapter::new("fake-acp", "Fake ACP", exe)
+        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
+        .with_env(env)
+        .with_models(fake_models())
+}
+
+async fn assert_seeded_fork(fork: &axo::Fork) {
+    assert!(
+        matches!(
+            fork.outcome,
+            ForkOutcome::SeededExcerpt | ForkOutcome::SeededSummarized
+        ),
+        "expected seeded fallback fork, got {:?}",
+        fork.outcome
+    );
+    let entries = fork.session.attach(None).await.missed;
+    assert!(
+        entries.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::Compaction {
+                reason: Some(CompactionReason::Fork),
+                ..
+            }
+        )),
+        "expected CompactionReason::Fork entry in seeded fork journal"
+    );
+    let history_file = fork
+        .session
+        .path()
+        .with_extension("")
+        .join("local")
+        .join("fork-history.md");
+    assert!(
+        history_file.is_file(),
+        "expected local/fork-history.md at {}",
+        history_file.display()
+    );
+}
+
 async fn build_test_host(
     dir: &Path,
     state_dir: &Path,
     policy: BuiltinToolPolicy,
 ) -> (Arc<Axo>, PathBuf) {
-    std::fs::create_dir_all(state_dir).unwrap();
-    let exe = std::env::current_exe().expect("test exe path");
-    let mut env = BTreeMap::new();
-    env.insert(
-        "FAKE_ACP_STATE_DIR".to_owned(),
-        state_dir.to_string_lossy().into_owned(),
-    );
-    let adapter = GenericAcpAdapter::new("fake-acp", "Fake ACP", exe)
-        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
-        .with_env(env)
-        .with_builtin_policy(policy)
-        .with_models(fake_models());
+    let adapter = fake_generic_adapter(state_dir, &[]).with_builtin_policy(policy);
     build_test_host_with_adapter(dir, Arc::new(adapter)).await
 }
 
@@ -1122,15 +1175,7 @@ fn journaled_user_text(entries: &[axo::SeqEntry]) -> String {
 async fn test_compaction_seed_retire_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("acp-state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let exe = std::env::current_exe().expect("test exe path");
-    let generic = GenericAcpAdapter::new("fake-acp", "Fake ACP", exe)
-        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
-        .with_env(BTreeMap::from([(
-            "FAKE_ACP_STATE_DIR".to_owned(),
-            state_dir.to_string_lossy().into_owned(),
-        )]))
-        .with_models(fake_models());
+    let generic = fake_generic_adapter(&state_dir, &[]);
     let discarded = Arc::new(Mutex::new(Vec::new()));
     let adapter = Arc::new(CompactingAdapter {
         inner: generic.clone(),
@@ -1221,6 +1266,310 @@ async fn test_compaction_seed_retire_and_delete() {
     assert!(tail[0].1.contains(SEED_MARKER) && tail[0].1.contains("reopened-one"));
     assert!(!tail[1].1.contains(SEED_MARKER), "{log:?}");
     within(reopened.shutdown()).await;
+}
+
+/// Adapter that supports per-turn native `session/fork` (`step-<n>` message ids) and optional
+/// compaction.
+struct TurnForkAdapter {
+    inner: GenericAcpAdapter,
+    compaction: bool,
+}
+
+#[async_trait]
+impl AcpAdapter for TurnForkAdapter {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, AxoError> {
+        self.inner.prepare_launch(cx, mcp, hook_env).await
+    }
+
+    fn supports_compaction(&self) -> bool {
+        self.compaction
+    }
+
+    fn fork_message_id(&self, message_id: &str) -> Option<String> {
+        let rest = message_id.strip_prefix("step-")?;
+        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| message_id.to_owned())
+    }
+
+    fn session_fork_meta(&self, message_id: &str, _agent_info: &AgentVersionInfo) -> Option<Value> {
+        Some(json!({
+            "testFork": {
+                "messageId": message_id
+            }
+        }))
+    }
+}
+
+fn fork_meta_log(state_dir: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(state_dir.join("fork_meta.log")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn assistant_entry_ids(entries: &[axo::SeqEntry]) -> Vec<EntryId> {
+    entries
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn test_mid_transcript_native_fork_and_32602_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let generic = fake_generic_adapter(&state_dir, &[]);
+    let adapter = Arc::new(TurnForkAdapter {
+        inner: generic,
+        compaction: false,
+    });
+    let factory = Arc::new(SummarizingFactory {
+        inner: AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>),
+    });
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    assert!(session.capabilities().can_fork_leaf);
+    assert!(session.capabilities().can_fork_at_entry);
+    assert!(!session.capabilities().can_fork_while_running);
+
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+
+    let entries = session.attach(None).await.missed;
+    let assistant_ids = assistant_entry_ids(&entries);
+    assert_eq!(assistant_ids.len(), 2);
+    let turn1_id = &assistant_ids[0];
+
+    // 1. Native mid-transcript fork at Turn 1 passes `_meta.testFork.messageId = "step-1"`.
+    let native_fork = within(session.fork(turn1_id)).await.unwrap();
+    assert_eq!(native_fork.outcome, ForkOutcome::Native);
+    let fork_calls = fork_meta_log(&state_dir);
+    assert_eq!(fork_calls.len(), 1, "{fork_calls:?}");
+    assert_eq!(fork_calls[0]["meta"]["testFork"]["messageId"], "step-1");
+    within(native_fork.session.prompt("scenario:echo_config"))
+        .await
+        .unwrap();
+    let reply = last_assistant_reply(&native_fork.session.attach(None).await.missed);
+    assert!(reply.contains("session=fork_"), "unexpected reply: {reply}");
+
+    // Forking the native fork at the inherited Turn 1 entry succeeds natively.
+    let nested_fork = within(native_fork.session.fork(turn1_id)).await.unwrap();
+    assert_eq!(nested_fork.outcome, ForkOutcome::Native);
+    let fork_calls = fork_meta_log(&state_dir);
+    assert_eq!(fork_calls.len(), 2, "{fork_calls:?}");
+    assert_eq!(fork_calls[1]["meta"]["testFork"]["messageId"], "step-1");
+    within(nested_fork.session.shutdown()).await;
+    within(native_fork.session.shutdown()).await;
+
+    // 2. JSON-RPC -32602 on `session/fork` triggers seeded fallback (`CompactionReason::Fork`
+    //    and `local://fork-history.md`).
+    std::fs::write(state_dir.join("reject_fork_meta"), "").unwrap();
+    let seeded_fork = within(session.fork(turn1_id)).await.unwrap();
+    assert_seeded_fork(&seeded_fork).await;
+    within(seeded_fork.session.shutdown()).await;
+    within(session.shutdown()).await;
+}
+
+async fn test_fork_lineage_invalidation_after_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let generic = fake_generic_adapter(&state_dir, &[]);
+    let adapter = Arc::new(TurnForkAdapter {
+        inner: generic,
+        compaction: true,
+    });
+    let factory = Arc::new(SummarizingFactory {
+        inner: AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>),
+    });
+    let (axo, work) = build_test_host_with_factory(
+        dir.path(),
+        factory,
+        json!({ "compaction": { "keepRecentTokens": 1 } }),
+    )
+    .await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    let turn1_id = assistant_entry_ids(&session.attach(None).await.missed)
+        .pop()
+        .expect("Turn 1 assistant entry");
+
+    let filler = "filler ".repeat(2000);
+    within(session.prompt(filler.as_str())).await.unwrap();
+    within(session.compact(None)).await.unwrap();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+
+    // Turn 1's checkpoint belongs to the pre-compaction lineage (`sess_1`), while the live
+    // driver is now on `sess_2`. Forking at Turn 1 must NOT send a stale `session/fork` RPC
+    // and must fall back cleanly to a seeded fork.
+    let fork = within(session.fork(&turn1_id)).await.unwrap();
+    assert_seeded_fork(&fork).await;
+    assert!(
+        fork_meta_log(&state_dir).is_empty(),
+        "stale checkpoint must never be sent to session/fork after compaction: {:?}",
+        fork_meta_log(&state_dir)
+    );
+    within(fork.session.shutdown()).await;
+    within(session.shutdown()).await;
+}
+
+async fn test_generic_acp_without_fork_capability_falls_back_to_seeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let generic = fake_generic_adapter(&state_dir, &[("FAKE_ACP_NO_FORK", "1")]);
+    let factory = Arc::new(SummarizingFactory {
+        inner: AcpDriverFactory::new(Arc::new(generic)),
+    });
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    assert!(session.capabilities().can_fork_leaf);
+    assert!(session.capabilities().can_fork_at_entry);
+    assert!(!session.capabilities().can_side);
+
+    within(session.prompt("turn-one")).await.unwrap();
+    within(session.prompt("turn-two")).await.unwrap();
+
+    let assistant_ids = assistant_entry_ids(&session.attach(None).await.missed);
+    assert_eq!(assistant_ids.len(), 2);
+
+    // Both leaf fork and mid-transcript fork fall back to seeded fork when the agent lacks
+    // `sessionCapabilities.fork`.
+    for entry_id in [&assistant_ids[1], &assistant_ids[0]] {
+        let fork = within(session.fork(entry_id)).await.unwrap();
+        assert_seeded_fork(&fork).await;
+        within(fork.session.shutdown()).await;
+    }
+    within(session.shutdown()).await;
+}
+
+/// WP-1 acceptance: switching `Native -> fake-acp` in place must write zero
+/// `Entry::DriverState { driver: "native", .. }` entries and exactly one
+/// `Entry::DriverState { driver: "fake-acp", .. }` strictly after `Entry::Compaction` and
+/// `Entry::BackendChange`.
+async fn test_switch_native_to_acp_writes_single_driver_state_after_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let generic = fake_generic_adapter(&state_dir, &[]);
+    let factory = Arc::new(SummarizingFactory {
+        inner: AcpDriverFactory::new(Arc::new(generic)),
+    });
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+    axo_ai::testing::serve_scripted(
+        axo.models(),
+        Arc::new(axo_ai::testing::ScriptedApi::new(vec![
+            axo_ai::testing::ScriptedTurn::Reply(axo_ai::testing::reply_text("native-answer")),
+        ])),
+    );
+
+    let session = within(axo.create_session(session_opts(&work, Some("test/m"))))
+        .await
+        .unwrap();
+    assert_eq!(session.backend(), SessionBackend::Native);
+    within(session.prompt("hello from native")).await.unwrap();
+
+    within(session.select_model("fake-acp/alpha"))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.backend(),
+        SessionBackend::Driver {
+            driver: "fake-acp".into()
+        }
+    );
+
+    let entries = session.attach(None).await.missed;
+    let native_states = entries
+        .iter()
+        .filter(
+            |seq| matches!(&*seq.entry, Entry::DriverState { driver, .. } if driver == "native"),
+        )
+        .count();
+    assert_eq!(
+        native_states, 0,
+        "unexpected native DriverState entries on Native -> fake-acp switch"
+    );
+
+    let compaction_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, seq)| matches!(&*seq.entry, Entry::Compaction { .. }).then_some(i))
+        .collect();
+    let backend_change_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, seq)| matches!(&*seq.entry, Entry::BackendChange { .. }).then_some(i))
+        .collect();
+    let acp_state_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, seq)| {
+            matches!(&*seq.entry, Entry::DriverState { driver, .. } if driver == "fake-acp")
+                .then_some(i)
+        })
+        .collect();
+
+    assert_eq!(
+        compaction_indices.len(),
+        1,
+        "expected one Entry::Compaction on seeded switch, got {compaction_indices:?}"
+    );
+    assert_eq!(
+        backend_change_indices.len(),
+        1,
+        "expected one Entry::BackendChange on switch, got {backend_change_indices:?}"
+    );
+    assert_eq!(
+        acp_state_indices.len(),
+        1,
+        "expected exactly one fake-acp DriverState on switch, got {acp_state_indices:?}"
+    );
+    assert!(
+        acp_state_indices[0] > compaction_indices[0]
+            && acp_state_indices[0] > backend_change_indices[0],
+        "expected fake-acp DriverState ({acp_state_indices:?}) strictly after Compaction ({compaction_indices:?}) and BackendChange ({backend_change_indices:?})"
+    );
+    within(session.shutdown()).await;
 }
 
 // ============================================================================
@@ -1598,20 +1947,25 @@ async fn handle_agent_request(
     params: Value,
 ) -> Result<Value, (i32, String)> {
     match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": 1,
-            "agentInfo": { "name": "fake-acp", "version": "1.0.0" },
-            "agentCapabilities": {
-                "loadSession": false,
-                "promptCapabilities": { "image": false },
-                "mcpCapabilities": { "http": true, "sse": false },
-                "sessionCapabilities": {
-                    "fork": {},
-                    "resume": {},
-                    "close": {}
-                }
+        "initialize" => {
+            let mut session_caps = json!({
+                "resume": {},
+                "close": {}
+            });
+            if std::env::var("FAKE_ACP_NO_FORK").is_err() {
+                session_caps["fork"] = json!({});
             }
-        })),
+            Ok(json!({
+                "protocolVersion": 1,
+                "agentInfo": { "name": "fake-acp", "version": "1.0.0" },
+                "agentCapabilities": {
+                    "loadSession": false,
+                    "promptCapabilities": { "image": false },
+                    "mcpCapabilities": { "http": true, "sse": false },
+                    "sessionCapabilities": session_caps
+                }
+            }))
+        }
         "session/new" => {
             let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("/tmp"));
             let mcp = match parse_http_mcp(&params) {
@@ -1695,6 +2049,21 @@ async fn handle_agent_request(
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing sessionId".to_owned()))?;
+            let meta = params.get("_meta").cloned();
+            {
+                let state_dir = state.lock().unwrap().state_dir.clone();
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(state_dir.join("fork_meta.log"))
+                {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}", json!({ "sourceId": source_id, "meta": meta }));
+                }
+                if meta.is_some() && state_dir.join("reject_fork_meta").exists() {
+                    return Err((-32602, "unknown fork messageId".to_owned()));
+                }
+            }
             let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("/tmp"));
             let (fork_id, model, thought) = {
                 let mut guard = state.lock().unwrap();
@@ -2285,6 +2654,23 @@ async fn handle_prompt(
                 "content": {
                     "type": "text",
                     "text": format!("cwd={} hook_token={token}", cwd.display())
+                }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if let Some(step_id) = prompt_text
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("scenario:step:"))
+    {
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": step_id,
+                "content": {
+                    "type": "text",
+                    "text": format!("ack:{step_id} session={session_id}")
                 }
             }),
         );

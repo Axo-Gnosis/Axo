@@ -45,8 +45,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | effectiveServiceTier |  | The tier requests are sent with on the selected model, if applicable. |
 | availableModels |  | Models available on this session's backend: registry models on Native, live driver-advertised models (falling back to the host registry) on Driver, empty on Driven. |
 | availableThinking |  | Thinking levels supported on this session's backend and current model. |
-| setModel | model | Switches the model within the current backend, clamping the thinking level to it: from the next request, immediately when no run is active. Cross-backend switches return Error::CrossBackendSwitch. |
-| selectModel | selector | Resolves a model selector (provider/model, driver/model, @role, or suffixes) and applies it within the current backend. |
+| setModel | model | Switches the model (and execution backend in place when idle), clamping the thinking level to it. Returns Error::Busy for cross-backend switches while a run is active. |
+| selectModel | selector | Resolves a model selector (provider/model, driver/model, @role, or suffixes) and applies it, switching backends in place when idle. |
 | setThinking | level | Sets the thinking level, clamped to the model, from the next request (immediately when no run is active); returns the level applied. |
 | setServiceTier | tier | Chooses the service tier from the next request (immediately when no run is active); returns the tier the selected model applies. |
 | contextUsage |  | The current estimated context size and effective compaction limits. |
@@ -120,7 +120,6 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | SESSION_REGISTRATIONS::set_layer | replaces a host composition layer; extensions register through their manifest |
 | SESSION_REGISTRATIONS::remove_layer | removes a host composition layer; extensions register through their manifest |
 | SESSION_FORK::fork | lifecycle belongs to the host |
-| SESSION_HANDOFF::handoff | lifecycle belongs to the host |
 | SESSION_DELIVERY::prompt | records caller provenance; see the wire method |
 | SESSION_DELIVERY::prompt_with | records caller provenance; see the wire method |
 | SESSION_DELIVERY::steer | records caller provenance; see the wire method |

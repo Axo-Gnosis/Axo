@@ -20,7 +20,7 @@ pub use entry::{
 pub use jsonl::JsonlStore;
 pub(crate) use jsonl::parse as parse_journal;
 pub(crate) use project::{BRANCH_SUMMARY_TYPE, COMPACTION_SUMMARY_TYPE, path_to};
-pub use project::{ProjectedSource, Projection, project};
+pub use project::{ProjectedDriverState, ProjectedSource, Projection, project};
 
 use crate::error::Error;
 

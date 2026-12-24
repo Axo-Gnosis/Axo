@@ -558,7 +558,7 @@ impl SessionHooks {
                     merged: None,
                     backend,
                     driver_factory,
-                    driver_resume: None,
+                    driver_launch: crate::session::DriverLaunch::Create,
                     model: Some(model),
                     thinking: Some(thinking),
                     tier: child_tier,
@@ -883,11 +883,13 @@ impl SessionHooks {
 
 fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistry>) {
     // The residency slot and host handles own the session, not the task it must cancel on drop.
-    let engine = child.engine.clone();
     let hooks = child.hooks.clone();
     tokio::spawn(async move {
         let mut messages = hooks.reserve_delivery();
         messages.push(message);
+        let Some(engine) = hooks.current_engine() else {
+            return;
+        };
         if matches!(engine, Engine::Driven) {
             return;
         }

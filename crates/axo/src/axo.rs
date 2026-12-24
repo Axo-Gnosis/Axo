@@ -30,9 +30,9 @@ use crate::schemes::{Scheme, SchemeContext, Schemes};
 use crate::session::children::SessionTable;
 use crate::session::transfer::{self, Packed, Unpacked};
 use crate::session::{
-    ActiveModel, AttributedChange, ChangeScope, CollectedChanges, DriverModel, DriverRegistry,
-    Inherited, Layers, RecoveryPolicy, Session, SessionBackend, SessionDriverFactory,
-    SessionOptions, SessionSetup, SquashedTreeChange, session_schemes,
+    ActiveModel, AttributedChange, ChangeScope, CollectedChanges, DriverLaunch, DriverModel,
+    DriverRegistry, Inherited, Layers, RecoveryPolicy, Session, SessionBackend,
+    SessionDriverFactory, SessionOptions, SessionSetup, SquashedTreeChange, session_schemes,
 };
 use crate::store::{
     Header, Projection, SeqEntry, SessionInfo, SessionStore, SessionWriter, project,
@@ -148,11 +148,12 @@ fn resolve_backend_selection(
                         suffix = suffix.or(choice.thinking);
                     }
                     Some(other) => {
-                        return Err(Error::CrossBackendSwitch {
-                            from: driver,
-                            to: other.backend().label(),
-                            target: None,
-                        });
+                        return Err(Error::InvalidInput(format!(
+                            "model \"{}\" belongs to backend \"{}\", not \"{}\"",
+                            other.selector(),
+                            other.backend().label(),
+                            driver
+                        )));
                     }
                     None => suffix = suffix.or(choice.thinking),
                 }
@@ -200,11 +201,11 @@ fn resolve_backend_selection(
         Some(SessionBackend::Native) => {
             let mut cascade = settings.first_target(models, drivers, [model])?;
             if let Some(ActiveModel::Driver(dm)) = &cascade.target {
-                return Err(Error::CrossBackendSwitch {
-                    from: "native".into(),
-                    to: dm.driver.clone(),
-                    target: None,
-                });
+                return Err(Error::InvalidInput(format!(
+                    "model \"{}\" belongs to backend \"{}\", not \"native\"",
+                    dm.selector(),
+                    dm.driver
+                )));
             }
             let mut missing_model = None;
             if cascade.target.is_none()
@@ -234,11 +235,11 @@ fn resolve_backend_selection(
                 let agent_model = agent.and_then(|spec| spec.model.as_deref());
                 let choice = settings.first_target(models, drivers, [agent_model])?;
                 if let Some(ActiveModel::Driver(dm)) = &choice.target {
-                    return Err(Error::CrossBackendSwitch {
-                        from: "native".into(),
-                        to: dm.driver.clone(),
-                        target: None,
-                    });
+                    return Err(Error::InvalidInput(format!(
+                        "agent model \"{}\" belongs to backend \"{}\", not \"native\"",
+                        dm.selector(),
+                        dm.driver
+                    )));
                 }
                 cascade.target = choice.target;
                 cascade.thinking = cascade.thinking.or(choice.thinking);
@@ -255,11 +256,11 @@ fn resolve_backend_selection(
                     match choice.target {
                         Some(ActiveModel::Registry(model)) => model,
                         Some(ActiveModel::Driver(dm)) => {
-                            return Err(Error::CrossBackendSwitch {
-                                from: "native".into(),
-                                to: dm.driver,
-                                target: None,
-                            });
+                            return Err(Error::InvalidInput(format!(
+                                "default model \"{}\" belongs to backend \"{}\", not \"native\"",
+                                dm.selector(),
+                                dm.driver
+                            )));
                         }
                         None => return Err(Error::NoModel),
                     }
@@ -607,6 +608,7 @@ impl Axo {
             });
         }
         let projection = project(&entries, None);
+        let saved_backend = projection.backend.clone().unwrap_or(header.backend);
         let recovery = options.recovery;
         self.start_existing(
             SessionOptions {
@@ -614,7 +616,7 @@ impl Axo {
                 ..options
             },
             header.id,
-            header.backend,
+            saved_backend,
             writer,
             entries,
             projection,
@@ -834,7 +836,7 @@ impl Axo {
             merged: Some(resolved.merged),
             backend: resolved.backend,
             driver_factory: resolved.driver_factory,
-            driver_resume: None,
+            driver_launch: DriverLaunch::Create,
             model: resolved.model,
             thinking: resolved.thinking,
             tier: resolved.tier,
@@ -860,15 +862,14 @@ impl Axo {
         recovery: RecoveryPolicy,
     ) -> Result<Session, Error> {
         let resolved = self.resolve_start(options, Some(saved_backend), &projection)?;
-        let driver_resume = if resolved.driver_factory.is_some() {
-            Some(
+        let driver_launch = if let SessionBackend::Driver { driver } = &resolved.backend {
+            DriverLaunch::Resume(
                 projection
-                    .driver_state
-                    .as_ref()
-                    .map(|(_, state, _)| state.clone()),
+                    .resumable_driver_state(driver)
+                    .map(|ds| ds.state.clone()),
             )
         } else {
-            None
+            DriverLaunch::Create
         };
         Session::start(SessionSetup {
             inherited: resolved.inherited,
@@ -876,7 +877,7 @@ impl Axo {
             merged: Some(resolved.merged),
             backend: resolved.backend,
             driver_factory: resolved.driver_factory,
-            driver_resume,
+            driver_launch,
             model: resolved.model,
             thinking: resolved.thinking,
             tier: resolved.tier,
@@ -965,11 +966,11 @@ impl Axo {
             }
             (Some(saved), Some(req)) if saved == req => Some(req),
             (Some(saved), Some(req)) => {
-                return Err(Error::CrossBackendSwitch {
-                    from: saved.label(),
-                    to: req.label(),
-                    target: None,
-                });
+                return Err(Error::InvalidInput(format!(
+                    "session is on backend \"{}\", cannot open on \"{}\"",
+                    saved.label(),
+                    req.label()
+                )));
             }
         };
 

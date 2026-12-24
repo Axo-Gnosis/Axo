@@ -209,7 +209,7 @@ impl SessionHooks {
     /// native agent's model, thinking and tier, the persona's prompt and tools, and the
     /// tool-policy scope. Callers hold `selection_order`.
     pub(super) async fn latch_locked(&self) -> Result<(), Error> {
-        if self.backend.is_native() {
+        if self.backend().is_native() {
             self.follow_registry_locked().await?;
         }
         let (selected, effective) = {
@@ -281,7 +281,7 @@ impl SessionHooks {
                 true
             }
         };
-        let promoted = if self.backend.is_native() {
+        let promoted = if self.backend().is_native() {
             self.promote_requested()
         } else {
             false

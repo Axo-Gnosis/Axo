@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use axo_agent::{Agent, AgentConfig, AgentMessage, InputQueue, Tool, ToolHooks, ToolRuntime};
@@ -30,7 +30,7 @@ use super::setup::{Setup, SetupState};
 use super::spawn::SpawnTool;
 use super::team::{self, TeamSeat};
 use super::{
-    AgentRoutes, Engine, EngineWeak, Layers, LiveSchemes, RecoveryPolicy, Selection, Session,
+    AgentRoutes, BackendState, Engine, Layers, LiveSchemes, RecoveryPolicy, Selection, Session,
     SessionHooks, ToolScope, entries_usage, modes, session_schemes,
 };
 use crate::commands;
@@ -47,7 +47,7 @@ use crate::exec::host::ProcessSupervisor;
 use crate::jobs::{JobHost, JobRegistry};
 use crate::schemes::SchemeContext;
 use crate::store::{
-    self, Entry, Projection, SeqEntry, SessionStore, SessionWriter, SubmissionKind,
+    self, Entry, EntryId, Projection, SeqEntry, SessionStore, SessionWriter, SubmissionKind,
 };
 use crate::tools::output::{YieldState, YieldTool};
 use crate::tools::{self, PendingQuestions, SessionTools};
@@ -84,6 +84,12 @@ pub(crate) struct Inherited {
     pub(crate) docs: Option<bool>,
 }
 
+/// How a newly attached external driver conversation should be initialized.
+pub(crate) enum DriverLaunch {
+    Create,
+    Resume(Option<Value>),
+}
+
 /// Everything `Axo` resolved for a new, opened or forked session.
 pub(crate) struct SessionSetup {
     pub(crate) inherited: Arc<Inherited>,
@@ -91,8 +97,7 @@ pub(crate) struct SessionSetup {
     pub(crate) merged: Option<(ResolvedDefinitions, Vec<Diagnostic>)>,
     pub(crate) backend: SessionBackend,
     pub(crate) driver_factory: Option<Arc<dyn SessionDriverFactory>>,
-    /// `None` => call `factory.create(cx)`; `Some(saved)` => call `factory.resume(cx, saved)`.
-    pub(crate) driver_resume: Option<Option<Value>>,
+    pub(crate) driver_launch: DriverLaunch,
     pub(crate) model: Option<ActiveModel>,
     /// Already clamped to the model when present.
     pub(crate) thinking: Option<ThinkingLevel>,
@@ -164,7 +169,7 @@ impl Session {
             merged,
             backend,
             driver_factory,
-            driver_resume,
+            driver_launch,
             model,
             thinking,
             tier,
@@ -483,6 +488,13 @@ impl Session {
         })
         .await
         .unwrap_or_else(|_| path.clone());
+        let engine = Arc::new(Mutex::new(Engine::Driven));
+        let engine_slot = Arc::downgrade(&engine);
+        let initial_caps = match &backend {
+            SessionBackend::Native => SessionCapabilities::native(),
+            SessionBackend::Driven => SessionCapabilities::driven(),
+            SessionBackend::Driver { .. } => SessionCapabilities::default(),
+        };
         let hooks = Arc::new_cyclic(|this: &Weak<SessionHooks>| {
             jobs.attach(this.clone() as Weak<dyn JobHost>);
             spawn_tool.attach(this.clone());
@@ -495,9 +507,11 @@ impl Session {
             SessionHooks {
                 events: events.clone(),
                 inherited: inherited.clone(),
-                backend: backend.clone(),
-                capabilities: OnceLock::new(),
-                engine: OnceLock::new(),
+                backend_state: Mutex::new(BackendState {
+                    backend: backend.clone(),
+                    capabilities: initial_caps,
+                }),
+                engine_slot,
                 queue: queue.clone(),
                 runtime: runtime.clone(),
                 run_active: AtomicBool::new(false),
@@ -657,8 +671,6 @@ impl Session {
 
         struct StartContext<'a> {
             hooks: &'a Arc<SessionHooks>,
-            inherited: &'a Arc<Inherited>,
-            session_id: &'a str,
             model: &'a Option<ActiveModel>,
             thinking: Option<ThinkingLevel>,
             tier: Option<ServiceTier>,
@@ -669,34 +681,22 @@ impl Session {
         async fn start_native(
             ctx: StartContext<'_>,
             tools: Vec<Arc<dyn Tool>>,
-        ) -> Result<(Engine, Option<DeferredRun>), Error> {
+        ) -> Result<Option<DeferredRun>, Error> {
             let native_model = ctx
                 .model
                 .as_ref()
                 .and_then(ActiveModel::as_registry)
                 .cloned()
                 .ok_or(Error::NoModel)?;
-            let agent = Agent::new(AgentConfig {
-                thinking: ctx.thinking.unwrap_or_default(),
-                service_tier: ctx.tier.unwrap_or_default(),
-                tools,
-                hooks: ctx.hooks.clone(),
-                persist: Some(ctx.hooks.clone()),
-                queue: ctx.hooks.queue.clone(),
-                runtime: ctx.hooks.runtime.clone(),
-                session_id: Some(ctx.session_id.to_owned()),
-                ..AgentConfig::new(ctx.inherited.streamer.clone(), native_model)
-            });
-            let _ = ctx.hooks.capabilities.set(SessionCapabilities::native());
-            let _ = ctx
+            let agent = ctx
                 .hooks
-                .engine
-                .set(EngineWeak::Native(Arc::downgrade(&agent)));
+                .build_native_engine(native_model, ctx.thinking, ctx.tier, tools);
+            let _ = ctx.hooks.swap_engine(
+                SessionBackend::Native,
+                Engine::Native(agent.clone()),
+                SessionCapabilities::native(),
+            )?;
             ctx.hooks.install_tools();
-            tokio::spawn(super::prompt_cache::keep_warm(
-                Arc::downgrade(ctx.hooks),
-                agent.last_request(),
-            ));
 
             // Nothing else runs on the session yet: these writes go in order.
             ctx.hooks.record_current_selection(None).await?;
@@ -742,26 +742,29 @@ impl Session {
                 }
             };
             let deferred = request.map(|req| DeferredRun::Native(agent.clone(), Box::new(req)));
-            Ok((Engine::Native(agent), deferred))
+            Ok(deferred)
         }
 
-        async fn start_driven(ctx: StartContext<'_>) -> Result<Engine, Error> {
-            let _ = ctx.hooks.capabilities.set(SessionCapabilities::driven());
-            let _ = ctx.hooks.engine.set(EngineWeak::Driven);
+        async fn start_driven(ctx: StartContext<'_>) -> Result<(), Error> {
+            let _ = ctx.hooks.swap_engine(
+                SessionBackend::Driven,
+                Engine::Driven,
+                SessionCapabilities::driven(),
+            )?;
             ctx.hooks.record_current_selection(None).await?;
             if ctx.recovery.is_some() {
                 ctx.hooks.reconcile_jobs(ctx.unfinished).await?;
             }
             restore_tool_state(ctx.hooks);
-            Ok(Engine::Driven)
+            Ok(())
         }
 
         async fn start_driver(
             ctx: StartContext<'_>,
             driver_id: &str,
             driver_factory: Option<Arc<dyn super::driver::SessionDriverFactory>>,
-            driver_resume: Option<Option<serde_json::Value>>,
-        ) -> Result<(Engine, Option<DeferredRun>), Error> {
+            driver_launch: DriverLaunch,
+        ) -> Result<Option<DeferredRun>, Error> {
             let factory =
                 driver_factory.ok_or_else(|| Error::DriverNotFound(driver_id.to_owned()))?;
             // Keep reconcile + recover before factory.resume/create so Entry::RunEnd(Interrupted)
@@ -774,52 +777,47 @@ impl Session {
                 None => None,
             };
             restore_tool_state(ctx.hooks);
-            let cx = DriverInitContext::new(
-                Arc::downgrade(ctx.hooks),
-                ctx.session_id.to_owned(),
-                ctx.inherited.cwd.clone(),
-                ctx.inherited.supervisor.clone(),
-                ctx.hooks.tools.clone(),
-                ctx.model.as_ref().map(|m| m.id().to_owned()),
-                ctx.thinking,
-            );
-            let driver = match driver_resume {
-                Some(saved) => factory.resume(cx, saved).await?,
-                None => factory.create(cx).await?,
+            let resumed_state = match &driver_launch {
+                DriverLaunch::Resume(state) => state.clone(),
+                DriverLaunch::Create => None,
             };
-            let _ = ctx.hooks.capabilities.set(driver.capabilities());
-            let _ = ctx
+            let driver = ctx
                 .hooks
-                .engine
-                .set(EngineWeak::External(Arc::downgrade(&driver)));
+                .build_driver_engine(
+                    &factory,
+                    driver_launch,
+                    ctx.model.as_ref().map(|m| m.id().to_owned()),
+                    ctx.thinking,
+                    None,
+                )
+                .await?;
+            let caps = driver.capabilities();
+            let _ = ctx.hooks.swap_engine(
+                SessionBackend::Driver {
+                    driver: driver_id.to_owned(),
+                },
+                Engine::External(driver.clone()),
+                caps,
+            )?;
 
-            let initial_model = driver.initial_model().map(ActiveModel::Driver);
-            let initial_thinking = driver.initial_thinking();
-            if initial_model.is_some() || initial_thinking.is_some() {
+            {
                 let mut setup = ctx.hooks.setup();
-                if setup.selected.selection.model.is_none()
-                    && let Some(model) = initial_model
-                {
-                    setup.selected.selection.model = Some(model.clone());
-                    setup.effective.selection.model = Some(model);
-                } else if let (
-                    Some(ActiveModel::Driver(current)),
-                    Some(ActiveModel::Driver(advertised)),
-                ) = (&mut setup.selected.selection.model, initial_model)
-                    && current.driver == advertised.driver
-                    && current.id == advertised.id
-                {
-                    *current = advertised.clone();
-                    setup.effective.selection.model = Some(ActiveModel::Driver(advertised));
-                }
-                if setup.selected.selection.thinking.is_none()
-                    && let Some(level) = initial_thinking
-                {
-                    setup.selected.selection.thinking = Some(level);
-                    setup.effective.selection.thinking = Some(level);
-                }
+                setup.selected.selection.adopt_driver_initial(&*driver);
+                setup.effective.selection.adopt_driver_initial(&*driver);
             }
             ctx.hooks.record_current_selection(None).await?;
+            if let Some(state) = driver.initial_state()
+                && resumed_state.as_ref() != Some(&state)
+            {
+                ctx.hooks
+                    .append(vec![Entry::DriverState {
+                        base: super::journal::base(),
+                        driver: driver_id.to_owned(),
+                        state,
+                        last_dispatched_submission_id: None,
+                    }])
+                    .await?;
+            }
 
             let deferred = match resume {
                 Some(Resumption::Requeue { queued, wake }) => {
@@ -828,24 +826,25 @@ impl Session {
                 }
                 _ => None,
             };
-            Ok((Engine::External(driver), deferred))
+            Ok(deferred)
         }
 
         let start_ctx = StartContext {
             hooks: &hooks,
-            inherited: &inherited,
-            session_id: &session_id,
             model: &model,
             thinking,
             tier,
             recovery,
             unfinished,
         };
-        let (engine, deferred_run) = match &backend {
+        let deferred_run = match &backend {
             SessionBackend::Native => start_native(start_ctx, tools).await?,
-            SessionBackend::Driven => (start_driven(start_ctx).await?, None),
+            SessionBackend::Driven => {
+                start_driven(start_ctx).await?;
+                None
+            }
             SessionBackend::Driver { driver: driver_id } => {
-                start_driver(start_ctx, driver_id, driver_factory, driver_resume).await?
+                start_driver(start_ctx, driver_id, driver_factory, driver_launch).await?
             }
         };
 
@@ -880,5 +879,59 @@ impl Session {
             });
         }
         Ok(session)
+    }
+}
+
+impl SessionHooks {
+    /// Constructs a native [`Agent`] and starts its `prompt_cache::keep_warm` task.
+    pub(super) fn build_native_engine(
+        self: &Arc<Self>,
+        native_model: axo_ai::Model,
+        thinking: Option<ThinkingLevel>,
+        tier: Option<ServiceTier>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> Arc<Agent> {
+        let agent = Agent::new(AgentConfig {
+            thinking: thinking.unwrap_or_default(),
+            service_tier: tier.unwrap_or_default(),
+            tools,
+            hooks: self.clone(),
+            persist: Some(self.clone()),
+            queue: self.queue.clone(),
+            runtime: self.runtime.clone(),
+            session_id: Some(self.session_id.clone()),
+            ..AgentConfig::new(self.inherited.streamer.clone(), native_model)
+        });
+        tokio::spawn(super::prompt_cache::keep_warm(
+            Arc::downgrade(self),
+            agent.last_request(),
+        ));
+        agent
+    }
+
+    /// Creates or resumes an external [`SessionDriver`] using `factory`.
+    pub(super) async fn build_driver_engine(
+        self: &Arc<Self>,
+        factory: &Arc<dyn SessionDriverFactory>,
+        launch: DriverLaunch,
+        initial_model_id: Option<String>,
+        initial_thinking: Option<ThinkingLevel>,
+        seed_override: Option<(EntryId, String)>,
+    ) -> Result<Arc<dyn super::driver::SessionDriver>, Error> {
+        let cx = DriverInitContext::new(
+            Arc::downgrade(self),
+            self.session_id.clone(),
+            factory.id().to_owned(),
+            self.inherited.cwd.clone(),
+            self.inherited.supervisor.clone(),
+            self.tools.clone(),
+            initial_model_id,
+            initial_thinking,
+        )
+        .with_seed_override(seed_override);
+        match launch {
+            DriverLaunch::Resume(saved) => factory.resume(cx, saved).await,
+            DriverLaunch::Create => factory.create(cx).await,
+        }
     }
 }

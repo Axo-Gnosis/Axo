@@ -711,7 +711,7 @@ impl SessionHooks {
     /// Reconciles the selected transcript with the latest prompt and tool definitions.
     /// Native sessions only: Driven and External sessions do not write transcript system diffs.
     pub(super) async fn sync_sections(&self) -> Result<(), Error> {
-        if !self.backend.is_native() {
+        if !self.backend().is_native() {
             return Ok(());
         }
         let Some(current) = self.prompt.sections() else {
@@ -757,6 +757,7 @@ impl SessionHooks {
             delivered_jobs: Vec::new(),
             setup: None,
             prompt_estimate: None,
+            driver_checkpoint: None,
         }])
         .await?;
         Ok(())

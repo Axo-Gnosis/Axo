@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::entry::{ChangeCause, ModeRestore};
 use super::{ContextReplacement, Entry, EntryId, SeqEntry};
+use crate::session::SessionBackend;
 
 // pi `messages.ts:11-24`; baked into the summary message's content because
 // custom messages lower to a user message with their content unchanged.
@@ -27,6 +28,19 @@ pub(crate) const BRANCH_SUMMARY_TYPE: &str = "branchSummary";
 pub struct ProjectedSource {
     pub entry_index: usize,
     pub messages: std::ops::Range<usize>,
+}
+
+/// Latest external-driver resume state projected on the active branch.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedDriverState {
+    pub driver: String,
+    pub state: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dispatched_submission_id: Option<String>,
+    /// True while no non-driver message, compaction, context edit, or branch navigation has
+    /// diverged this branch from the external conversation recorded in `state`.
+    pub fresh: bool,
 }
 
 /// What a session's current position contributes to the next request.
@@ -53,9 +67,12 @@ pub struct Projection {
     pub mode: Option<String>,
     /// Selection saved by the latest mode change, cleared by model, thinking or tier changes.
     pub mode_restore: Option<ModeRestore>,
-    /// Latest `(driver, state, last_dispatched_submission_id)` from `driver_state` on the path.
+    /// Latest `backend_change.to` on the path, if the session switched backends in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver_state: Option<(String, Value, Option<String>)>,
+    pub backend: Option<SessionBackend>,
+    /// Latest `driver_state` on the path and whether it is still fresh for resumption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_state: Option<ProjectedDriverState>,
     /// Latest context tokens observed on a driver-backed (`ProviderEncoded`) reply on the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_context_used: Option<u64>,
@@ -84,6 +101,14 @@ impl Projection {
     #[ext(skip = "derivable from the value in TypeScript")]
     pub fn is_omitted(&self, id: &str) -> bool {
         self.omitted.contains(id)
+    }
+
+    /// Resumable saved state for `driver_id`, only when driver matches and branch hasn't diverged.
+    #[ext(skip = "derivable from the value in TypeScript")]
+    pub fn resumable_driver_state(&self, driver_id: &str) -> Option<&ProjectedDriverState> {
+        self.driver_state
+            .as_ref()
+            .filter(|ds| ds.fresh && ds.driver == driver_id)
     }
 
     /// Updates the projection for the entries appended since it last ran. A chain of
@@ -148,46 +173,83 @@ impl Projection {
                 self.context_window = *context_window;
                 self.mode_restore = None;
             }
+            Entry::BackendChange { to, .. } => {
+                self.backend = Some(to.clone());
+                self.driver_context_used = None;
+            }
             Entry::DriverState {
                 driver,
                 state,
                 last_dispatched_submission_id,
                 ..
             } => {
-                self.driver_state = Some((
-                    driver.clone(),
-                    state.clone(),
-                    last_dispatched_submission_id.clone(),
-                ));
+                self.driver_state = Some(ProjectedDriverState {
+                    driver: driver.clone(),
+                    state: state.clone(),
+                    last_dispatched_submission_id: last_dispatched_submission_id.clone(),
+                    fresh: true,
+                });
+            }
+            Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::Leaf { .. }
+            | Entry::ContextEdit { .. } => {
+                if let Some(ds) = &mut self.driver_state {
+                    ds.fresh = false;
+                }
+            }
+            Entry::HostToolCall { .. }
+            | Entry::FileRestore { .. }
+            | Entry::CustomMessage { .. } => {
+                if let Some(ds) = &mut self.driver_state
+                    && self
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.driver_id() != Some(ds.driver.as_str()))
+                {
+                    ds.fresh = false;
+                }
             }
             Entry::Message {
-                message: AgentMessage::Llm(Message::Assistant(assistant)),
+                message,
                 prompt_estimate,
                 ..
-            } if !matches!(
-                assistant.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            ) =>
-            {
-                let input = assistant
-                    .usage
-                    .input
-                    .saturating_add(assistant.usage.cache_read)
-                    .saturating_add(assistant.usage.cache_write);
-                if let Some(estimate) = prompt_estimate
-                    && *estimate > 0
-                    && input > 0
+            } => {
+                if !matches!(message, AgentMessage::Llm(Message::System(_)))
+                    && let Some(ds) = &mut self.driver_state
+                    && self
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.driver_id() != Some(ds.driver.as_str()))
                 {
-                    self.calibration = Some((input, *estimate));
+                    ds.fresh = false;
                 }
-                if assistant.api == ApiKind::ProviderEncoded {
-                    let used = if input > 0 {
-                        input
-                    } else {
-                        assistant.usage.total_tokens
-                    };
-                    if used > 0 {
-                        self.driver_context_used = Some(used);
+                if let AgentMessage::Llm(Message::Assistant(assistant)) = message
+                    && !matches!(
+                        assistant.stop_reason,
+                        StopReason::Error | StopReason::Aborted
+                    )
+                {
+                    let input = assistant
+                        .usage
+                        .input
+                        .saturating_add(assistant.usage.cache_read)
+                        .saturating_add(assistant.usage.cache_write);
+                    if let Some(estimate) = prompt_estimate
+                        && *estimate > 0
+                        && input > 0
+                    {
+                        self.calibration = Some((input, *estimate));
+                    }
+                    if assistant.api == ApiKind::ProviderEncoded {
+                        let used = if input > 0 {
+                            input
+                        } else {
+                            assistant.usage.total_tokens
+                        };
+                        if used > 0 {
+                            self.driver_context_used = Some(used);
+                        }
                     }
                 }
             }

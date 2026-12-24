@@ -230,6 +230,7 @@ pub struct SessionCapabilities {
     pub can_navigate: bool,
     pub can_fork_leaf: bool,
     pub can_fork_at_entry: bool,
+    pub can_fork_while_running: bool,
     pub can_side: bool,
     pub can_resume: bool,
     pub can_switch_model: bool,
@@ -250,6 +251,7 @@ impl SessionCapabilities {
             can_navigate: true,
             can_fork_leaf: true,
             can_fork_at_entry: true,
+            can_fork_while_running: true,
             can_side: true,
             can_resume: true,
             can_switch_model: true,
@@ -269,6 +271,7 @@ impl SessionCapabilities {
             can_navigate: false,
             can_fork_leaf: true,
             can_fork_at_entry: true,
+            can_fork_while_running: true,
             can_side: false,
             can_resume: true,
             can_switch_model: false,
@@ -326,7 +329,7 @@ impl RunCancel {
 }
 
 /// Request handed to [`SessionDriverFactory::complete`] for standalone one-shot driver turns
-/// (cross-backend side requests, summaries, handoffs). It carries no output cap: a side
+/// (cross-backend side requests, summaries, backend-switch and fork seeding). It carries no output cap: a side
 /// request's `max_tokens` does not apply here.
 #[derive(Debug, Clone)]
 pub struct DriverCompleteRequest {
@@ -432,6 +435,14 @@ pub trait SessionDriver: Send + Sync {
         None
     }
 
+    /// Returns the opaque resume state for this newly created/resumed driver conversation,
+    /// if already known before the first turn. `Session` persists it on both initial start/resume
+    /// (when new or changed) and in-place backend switch; `create`/`resume` must not push
+    /// `cx.save_state()` themselves.
+    fn initial_state(&self) -> Option<Value> {
+        None
+    }
+
     fn available_models(&self) -> Vec<DriverModel> {
         Vec::new()
     }
@@ -470,11 +481,20 @@ pub trait SessionDriver: Send + Sync {
         })
     }
 
-    async fn fork_leaf(&self, _target_cwd: &Path) -> Result<Value, Error> {
-        Err(Error::UnsupportedByBackend {
-            capability: "fork_leaf".into(),
-            backend: "driver".into(),
-        })
+    async fn fork_leaf(&self, _target_cwd: &Path) -> Result<Option<Value>, Error> {
+        Ok(None)
+    }
+
+    /// Forks the external conversation at a previously committed `driver_checkpoint`.
+    /// Returns `Ok(Some(saved_state))` on native fork, or `Ok(None)` when the driver
+    /// cannot fork natively at this checkpoint (e.g. retired lineage or unsupported
+    /// agent) so `Session::fork` falls back to a seeded fresh conversation.
+    async fn fork_at(
+        &self,
+        _checkpoint: &Value,
+        _target_cwd: &Path,
+    ) -> Result<Option<Value>, Error> {
+        Ok(None)
     }
 
     async fn side(

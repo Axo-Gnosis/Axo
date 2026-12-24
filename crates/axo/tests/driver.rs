@@ -5,15 +5,18 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axo::{
-    AcceptResultOptions, ActiveModel, ChangeScope, CompletionRequest, DeliveryMode, DriverAnswer,
-    DriverCompleteRequest, DriverInitContext, DriverModel, DriverRun, DriverSideRequest, Entry,
-    EntryId, Error, GuidanceOptions, HandoffOutcome, HandoffRequest, HostDelivery, HostMessage,
-    MidTurnAck, ModeResult, ModeSpec, RecoveryPolicy, Registrations, RequestedTarget, RestoreFile,
-    RestoreRequest, RestoreResult, RunCancel, SelectionSkip, SessionBackend, SessionCapabilities,
-    SessionDriver, SessionDriverFactory, SessionEvent, SessionOptions, SideRequest, SideUpdate,
-    SkipReason, ToolInvocationStyle,
+    AcceptResultOptions, ActiveModel, AgentSpec, ChangeScope, CompactionReason, CompletionRequest,
+    DeliveryMode, DriverAnswer, DriverCompleteRequest, DriverInitContext, DriverModel, DriverRun,
+    DriverSideRequest, Entry, EntryId, Error, Exposure, ForkOutcome, GuidanceOptions, HostDelivery,
+    HostMessage, HostTool, MidTurnAck, ModeResult, ModeSpec, RecoveryPolicy, Registrations,
+    RequestedTarget, RestoreFile, RestoreRequest, RestoreResult, ResultAccepted, RunAs, RunCancel,
+    SelectionSkip, SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
+    SessionEvent, SessionOptions, SessionTools, SideRequest, SideUpdate, SkipReason, ToolFactory,
+    ToolInvocationStyle,
 };
-use axo_agent::{AgentMessage, CancelReason, QueuedMessage, RunOutcome};
+use axo_agent::{
+    AgentMessage, CancelReason, QueuedMessage, RunOutcome, Tool, ToolContext, ToolError, ToolOutput,
+};
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{
     ApiKind, AssistantBlock, AssistantEvent, AssistantMessage, JsonMap, Message, ScriptedTurn,
@@ -493,6 +496,18 @@ struct FakeDriverState {
     deleted: Arc<Mutex<Vec<Value>>>,
     /// Input tokens each reply reports on top of 10; compaction measures the context by it.
     extra_input: Arc<AtomicUsize>,
+    /// When true, `create()` assigns a new conversation state and returns it from `initial_state()`.
+    emit_initial_state: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic counter for conversation ids when `emit_initial_state` is set.
+    conv_seq: Arc<AtomicUsize>,
+    /// When true, `SimpleReply` stamps `{"lineage": ..., "step": n}` as `driver_checkpoint`.
+    emit_checkpoints: Arc<std::sync::atomic::AtomicBool>,
+    /// Step counter for `driver_checkpoint`s.
+    step_seq: Arc<AtomicUsize>,
+    /// Recorded `fork_at` checkpoint arguments.
+    fork_at_calls: Arc<Mutex<Vec<Value>>>,
+    /// Override for `fork_at` return value (`Some(override)` bypasses lineage check).
+    fork_at_override: Arc<Mutex<Option<Option<Value>>>>,
 }
 
 #[derive(Clone, Default)]
@@ -533,6 +548,7 @@ impl FakeDriverFactory {
                 can_navigate: false,
                 can_fork_leaf: true,
                 can_fork_at_entry: false,
+                can_fork_while_running: false,
                 can_side: true,
                 can_resume: true,
                 can_switch_model: true,
@@ -559,23 +575,7 @@ impl SessionDriverFactory for FakeDriverFactory {
     }
 
     async fn create(&self, cx: DriverInitContext) -> Result<Arc<dyn SessionDriver>, Error> {
-        let current = cx
-            .initial_model_id()
-            .and_then(|id| self.models.iter().find(|m| m.id == id).cloned())
-            .unwrap_or_else(|| self.models[0].clone());
-        self.state
-            .seeds
-            .lock()
-            .unwrap()
-            .push(cx.compacted_context());
-        Ok(Arc::new(FakeDriver {
-            id: self.id.clone(),
-            cx,
-            caps: self.caps,
-            models: self.models.clone(),
-            current_model: Mutex::new(current),
-            state: self.state.clone(),
-        }))
+        self.build_driver(cx, None)
     }
 
     async fn resume(
@@ -583,8 +583,12 @@ impl SessionDriverFactory for FakeDriverFactory {
         cx: DriverInitContext,
         saved_state: Option<Value>,
     ) -> Result<Arc<dyn SessionDriver>, Error> {
-        self.state.resumed_states.lock().unwrap().push(saved_state);
-        self.create(cx).await
+        self.state
+            .resumed_states
+            .lock()
+            .unwrap()
+            .push(saved_state.clone());
+        self.build_driver(cx, saved_state)
     }
 
     async fn complete(
@@ -614,12 +618,59 @@ impl SessionDriverFactory for FakeDriverFactory {
     }
 }
 
+impl FakeDriverFactory {
+    fn build_driver(
+        &self,
+        cx: DriverInitContext,
+        saved_state: Option<Value>,
+    ) -> Result<Arc<dyn SessionDriver>, Error> {
+        let current = cx
+            .initial_model_id()
+            .and_then(|id| self.models.iter().find(|m| m.id == id).cloned())
+            .unwrap_or_else(|| self.models[0].clone());
+        self.state
+            .seeds
+            .lock()
+            .unwrap()
+            .push(cx.compacted_context());
+        let conv_state = match saved_state {
+            Some(saved) => Some(saved),
+            None if self.state.emit_initial_state.load(Ordering::Acquire) => {
+                let seq = self.state.conv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                Some(json!({"conv": seq, "lineage": format!("L{seq}")}))
+            }
+            None => None,
+        };
+        let lineage = conv_state
+            .as_ref()
+            .and_then(|v| v.get("lineage"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let seq = self.state.conv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                format!("L{seq}")
+            });
+        Ok(Arc::new(FakeDriver {
+            id: self.id.clone(),
+            cx,
+            caps: self.caps,
+            models: self.models.clone(),
+            current_model: Mutex::new(current),
+            conv_state,
+            lineage: Mutex::new(lineage),
+            state: self.state.clone(),
+        }))
+    }
+}
+
 struct FakeDriver {
     id: String,
     cx: DriverInitContext,
     caps: SessionCapabilities,
     models: Vec<DriverModel>,
     current_model: Mutex<DriverModel>,
+    conv_state: Option<Value>,
+    lineage: Mutex<String>,
     state: FakeDriverState,
 }
 
@@ -663,6 +714,10 @@ impl SessionDriver for FakeDriver {
 
     fn initial_thinking(&self) -> Option<ThinkingLevel> {
         Some(ThinkingLevel::Medium)
+    }
+
+    fn initial_state(&self) -> Option<Value> {
+        self.conv_state.clone()
     }
 
     fn available_models(&self) -> Vec<DriverModel> {
@@ -712,7 +767,17 @@ impl SessionDriver for FakeDriver {
                     }],
                     StopReason::Stop,
                 );
-                run.commit_round(reply, Vec::new()).await?;
+                let checkpoint = if self.state.emit_checkpoints.load(Ordering::Acquire) {
+                    let step = self.state.step_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let lineage = self.lineage.lock().unwrap().clone();
+                    Some(json!({"lineage": lineage, "step": step}))
+                } else {
+                    None
+                };
+                if let Some(state) = &self.conv_state {
+                    self.cx.save_state(state.clone(), None).await?;
+                }
+                run.commit_round(reply, Vec::new(), checkpoint).await?;
                 self.cx.set_context_usage(12_345, 128_000);
                 Ok(RunOutcome::Done)
             }
@@ -748,7 +813,7 @@ impl SessionDriver for FakeDriver {
                     timestamp: now_ms(),
                     duration_ms: None,
                 };
-                run.commit_round(assistant1, vec![result1]).await?;
+                run.commit_round(assistant1, vec![result1], None).await?;
 
                 // Round 2 (same run!): wait for bg_1 — works ONLY because JobReceipt settled immediately!
                 let wait_args = json_args(json!({"jobs": ["bg_1"], "timeout": 10}));
@@ -787,7 +852,7 @@ impl SessionDriver for FakeDriver {
                     timestamp: now_ms(),
                     duration_ms: None,
                 };
-                run.commit_round(assistant2, vec![result2]).await?;
+                run.commit_round(assistant2, vec![result2], None).await?;
 
                 let final_reply = self.assistant(
                     vec![AssistantBlock::Text {
@@ -796,7 +861,7 @@ impl SessionDriver for FakeDriver {
                     }],
                     StopReason::Stop,
                 );
-                run.commit_round(final_reply, Vec::new()).await?;
+                run.commit_round(final_reply, Vec::new(), None).await?;
                 Ok(RunOutcome::Done)
             }
             FakeRunMode::SteerMidTurn {
@@ -843,7 +908,7 @@ impl SessionDriver for FakeDriver {
                 assert_eq!(run.peek_mid_turn().steers.len(), 1);
 
                 // Flush Round 1 first so call-result adjacency holds!
-                run.commit_round(assistant1, vec![result1]).await?;
+                run.commit_round(assistant1, vec![result1], None).await?;
                 let acked = run
                     .ack_mid_turn(MidTurnAck {
                         steer_ids,
@@ -861,7 +926,7 @@ impl SessionDriver for FakeDriver {
                     }],
                     StopReason::Stop,
                 );
-                run.commit_round(final_reply, Vec::new()).await?;
+                run.commit_round(final_reply, Vec::new(), None).await?;
                 Ok(RunOutcome::Done)
             }
             FakeRunMode::HangUntilCancel {
@@ -912,9 +977,33 @@ impl SessionDriver for FakeDriver {
         Ok(level)
     }
 
-    async fn fork_leaf(&self, _target_cwd: &Path) -> Result<Value, Error> {
+    async fn fork_leaf(&self, _target_cwd: &Path) -> Result<Option<Value>, Error> {
         self.state.fork_calls.fetch_add(1, Ordering::AcqRel);
-        Ok(json!({"forkedThread": "t-fork-1"}))
+        Ok(Some(json!({"forkedThread": "t-fork-1"})))
+    }
+
+    async fn fork_at(
+        &self,
+        checkpoint: &Value,
+        _target_cwd: &Path,
+    ) -> Result<Option<Value>, Error> {
+        self.state
+            .fork_at_calls
+            .lock()
+            .unwrap()
+            .push(checkpoint.clone());
+        if let Some(override_val) = self.state.fork_at_override.lock().unwrap().clone() {
+            return Ok(override_val);
+        }
+        let current_lineage = self.lineage.lock().unwrap().clone();
+        if checkpoint.get("lineage").and_then(Value::as_str) == Some(current_lineage.as_str()) {
+            Ok(Some(json!({
+                "forkedAt": checkpoint,
+                "lineage": current_lineage,
+            })))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn side(
@@ -1052,26 +1141,28 @@ async fn target_resolver_and_cross_backend_guards() {
     assert_eq!(session.model().unwrap().id(), "alpha");
     assert_eq!(session.thinking(), Some(ThinkingLevel::High));
 
-    // Cross-backend switch Driver -> Native is rejected cleanly.
-    assert!(matches!(
-        session.select_model("test/m").await,
-        Err(Error::CrossBackendSwitch { from, to, target: Some(target) })
-            if from == "fake" && to == "native" && target.selector == "test/m"
-    ));
-    assert_eq!(session.model().unwrap().id(), "alpha");
-
     // Persist the driver session so we can test reopen without driver + Native takeover.
     within(session.prompt("hello")).await.unwrap();
     let saved_path = session.path().to_path_buf();
     session.shutdown().await;
     drop(session);
 
-    // Native session rejects switching to a Driver model.
+    // Cross-backend switch Native -> Driver -> Native works in place on the same session.
     let native = axo.create_session(options(dir.path())).await.unwrap();
-    assert!(matches!(
-        native.select_model("fake/alpha").await,
-        Err(Error::CrossBackendSwitch { from, to, .. }) if from == "native" && to == "fake"
-    ));
+    let native_id = native.id().to_owned();
+    let native_path = native.path().to_path_buf();
+    native.select_model("fake/alpha").await.unwrap();
+    assert_eq!(native.id(), native_id);
+    assert_eq!(native.path(), native_path);
+    assert_eq!(
+        native.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    native.select_model("test/m").await.unwrap();
+    assert_eq!(native.id(), native_id);
+    assert_eq!(native.backend(), SessionBackend::Native);
     native.shutdown().await;
 
     // Reopening a driver session without its driver fails with DriverNotFound,
@@ -1592,7 +1683,7 @@ impl SessionDriver for DynamicDriver {
             timestamp: now_ms(),
             duration_ms: Some(r1.duration_ms),
         };
-        run.commit_round(assistant, vec![tr]).await?;
+        run.commit_round(assistant, vec![tr], None).await?;
         // Second and third yield failures hit MAX_YIELD_FAILURES (3) and error out.
         let _ = run
             .execute_tool(
@@ -2018,14 +2109,6 @@ async fn cross_backend_host(
     (host, state)
 }
 
-fn to(model: &str) -> HandoffRequest {
-    HandoffRequest {
-        model: model.into(),
-        thinking: None,
-        mode: None,
-    }
-}
-
 fn remote_plan() -> ModeSpec {
     ModeSpec {
         name: "remote".into(),
@@ -2086,7 +2169,7 @@ async fn cross_backend_side_repairs_one_bad_answer() {
 }
 
 #[tokio::test]
-async fn cross_backend_mode_is_kept_mid_turn_and_refused_when_idle() {
+async fn cross_backend_mode_is_kept_mid_turn_and_switches_in_place_when_idle() {
     let dir = tempfile::tempdir().unwrap();
     let enter = reply_tool_calls(&[("c1", "enter_mode", json!({"mode": "remote"}))]);
     let (host, _) = cross_backend_host(
@@ -2100,18 +2183,14 @@ async fn cross_backend_mode_is_kept_mid_turn_and_refused_when_idle() {
     let mut opts = options(dir.path());
     opts.host.definitions.modes.push(remote_plan());
     let session = host.axo.create_session(opts).await.unwrap();
+    let original_id = session.id().to_owned();
 
-    let refused = session.set_mode(Some("remote")).await;
-    assert!(
-        matches!(&refused, Err(Error::CrossBackendSwitch { target: Some(target), .. }) if *target == high_alpha()),
-        "{refused:?}"
-    );
-    assert_eq!(session.mode(), None);
-
+    // Mid-turn `enter_mode` keeps the current model and emits `SelectionKept`.
     let mut events = session.attach(None).await.events;
     within(session.prompt("plan this")).await.unwrap();
     assert_eq!(session.mode().unwrap().name, "remote");
     assert_eq!(session.model().unwrap().selector(), "test/m");
+    assert_eq!(session.backend(), SessionBackend::Native);
     let kept: Vec<_> = drain(&mut events)
         .iter()
         .filter_map(|event| match &**event {
@@ -2129,47 +2208,489 @@ async fn cross_backend_mode_is_kept_mid_turn_and_refused_when_idle() {
         name: "remote".into(),
     };
     assert_eq!(kept, vec![(cause, vec![skipped])]);
+
+    // Idle `set_mode(None)` then `set_mode(Some("remote"))` switches backend in place.
+    session.set_mode(None).await.unwrap();
+    session.set_mode(Some("remote")).await.unwrap();
+    assert_eq!(session.id(), original_id);
+    assert_eq!(session.mode().unwrap().name, "remote");
+    assert_eq!(
+        session.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    assert_eq!(session.model().unwrap().selector(), "fake/alpha");
     session.shutdown().await;
 }
 
-/// Guards data loss: only a journal that was never used on any branch may be deleted.
 #[tokio::test]
-async fn handoff_keeps_a_session_whose_active_branch_is_empty() {
+async fn inplace_switch_driver_native_driver_resumes_with_zero_native_turns() {
     let dir = tempfile::tempdir().unwrap();
-    let (host, state) =
-        cross_backend_host(dir.path(), vec![ScriptedTurn::Reply(reply_text("answer"))]).await;
-    let session = host.axo.create_session(options(dir.path())).await.unwrap();
-    within(session.prompt("question")).await.unwrap();
-    session.navigate(None, Default::default()).await.unwrap();
-    let path = session.path().to_path_buf();
-    let moved = within(session.handoff(to("fake/beta"))).await.unwrap();
-    assert_ne!(moved.outcome, HandoffOutcome::EmptySwap);
-    assert!(std::fs::read_to_string(&path).unwrap().contains("question"));
-    moved.session.shutdown().await;
-    session.shutdown().await;
+    let (host, state) = cross_backend_host(dir.path(), Vec::new()).await;
+    state.emit_initial_state.store(true, Ordering::Release);
 
-    // An unused session is replaced, and its external conversation deleted.
-    let unused = host.axo.create_session(options(dir.path())).await.unwrap();
-    let swapped = within(unused.handoff(to("fake/beta"))).await.unwrap();
-    assert_eq!(swapped.outcome, HandoffOutcome::EmptySwap);
-    assert!(!unused.path().exists());
-    assert_eq!(state.seeds.lock().unwrap().last(), Some(&None));
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    let session_id = session.id().to_owned();
+    let session_path = session.path().to_path_buf();
+
+    within(session.prompt("first driver turn")).await.unwrap();
+    let mut events = session.attach(None).await.events;
+
+    // Switch driver -> native with 0 native turns.
+    session.select_model("test/m").await.unwrap();
+    assert_eq!(session.id(), session_id);
+    assert_eq!(session.path(), session_path);
+    assert_eq!(session.backend(), SessionBackend::Native);
+    let changed: Vec<_> = drain(&mut events)
+        .iter()
+        .filter_map(|e| match &**e {
+            SessionEvent::BackendChanged { backend, .. } => Some(backend.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, vec![SessionBackend::Native]);
+
+    // Switch native -> driver with 0 native turns in between: resumes original conversation!
+    session.select_model("fake/alpha").await.unwrap();
+    assert_eq!(session.id(), session_id);
+    assert_eq!(session.path(), session_path);
+    assert_eq!(
+        session.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    let resumed = state.resumed_states.lock().unwrap().clone();
+    assert_eq!(resumed, vec![Some(json!({"conv": 1, "lineage": "L1"}))]);
+    assert!(
+        state.deleted.lock().unwrap().is_empty(),
+        "fresh resumed conversation must not be deleted"
+    );
+
+    let entries = session.attach(None).await.missed;
+    let has_backend_switch_compaction = entries.iter().any(|seq| {
+        matches!(
+            &*seq.entry,
+            Entry::Compaction {
+                reason: Some(CompactionReason::BackendSwitch),
+                ..
+            }
+        )
+    });
+    assert!(
+        !has_backend_switch_compaction,
+        "lossless round-trip with 0 native turns must not write a seed checkpoint"
+    );
+    let backend_changes: Vec<bool> = entries
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::BackendChange { seeded, .. } => Some(*seeded),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(backend_changes, vec![false, false]);
+    session.shutdown().await;
 }
 
-/// Guards data loss: the conversation lives in every hop's journal, not in one process.
 #[tokio::test]
-async fn handoff_chain_keeps_the_conversation_and_its_driver_seed() {
+async fn inplace_switch_driver_native_driver_seeds_after_native_turns_and_retires_stale() {
     let dir = tempfile::tempdir().unwrap();
     let (host, state) = cross_backend_host(
         dir.path(),
-        vec![ScriptedTurn::Reply(reply_text("first answer"))],
+        vec![ScriptedTurn::Reply(reply_text("native answer"))],
     )
     .await;
-    let session = host.axo.create_session(options(dir.path())).await.unwrap();
-    within(session.prompt("first question")).await.unwrap();
-    let hop = within(session.handoff(to("fake/beta"))).await.unwrap();
-    assert_eq!(hop.outcome, HandoffOutcome::Excerpt);
-    let hop = hop.session;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    let session_id = session.id().to_owned();
+    let session_path = session.path().to_path_buf();
+
+    within(session.prompt("driver question")).await.unwrap();
+    session.select_model("test/m").await.unwrap();
+    within(session.prompt("native question")).await.unwrap();
+
+    // Switching back after a native turn must retire conv 1, write BackendSwitch compaction +
+    // local://switch-history.md, and seed the fresh driver with the native turn.
+    session.select_model("fake/alpha").await.unwrap();
+    assert_eq!(session.id(), session_id);
+    assert_eq!(session.path(), session_path);
+    assert_eq!(
+        session.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    assert!(
+        state
+            .deleted
+            .lock()
+            .unwrap()
+            .contains(&json!({"conv": 1, "lineage": "L1"})),
+        "stale external conversation should be retired"
+    );
+    let seed = state
+        .seeds
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .expect("fresh driver should receive compacted seed");
+    assert!(seed.contains("native question"), "{seed}");
+    assert!(seed.contains("native answer"), "{seed}");
+    assert!(seed.contains("local://switch-history.md"), "{seed}");
+
+    let history_path = session_path
+        .with_extension("")
+        .join("local")
+        .join("switch-history.md");
+    let history = std::fs::read_to_string(&history_path).unwrap();
+    assert!(history.contains("native question"), "{history}");
+
+    let entries = session.attach(None).await.missed;
+    assert!(entries.iter().any(|seq| {
+        matches!(
+            &*seq.entry,
+            Entry::Compaction {
+                reason: Some(CompactionReason::BackendSwitch),
+                ..
+            }
+        )
+    }));
+    assert!(entries.iter().any(|seq| {
+        matches!(
+            &*seq.entry,
+            Entry::BackendChange {
+                to: SessionBackend::Driver { driver },
+                seeded: true,
+                ..
+            } if driver == "fake"
+        )
+    }));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn reopen_mixed_backend_session_restores_latest_backend_and_ignores_stale_dispatched_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(
+        dir.path(),
+        vec![ScriptedTurn::Reply(reply_text("native reply"))],
+    )
+    .await;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    let path = session.path().to_path_buf();
+    within(session.prompt("driver turn")).await.unwrap();
+    session.select_model("test/m").await.unwrap();
+    within(session.prompt("native turn")).await.unwrap();
+    session.shutdown().await;
+    drop(session);
+
+    // Header.backend is Driver("fake"), but latest Entry::BackendChange.to is Native!
+    let reopened_native = host
+        .axo
+        .open_session(
+            &path,
+            SessionOptions {
+                model: None,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened_native.backend(), SessionBackend::Native);
+
+    // Switch back to driver (seeded) and reopen before first post-switch turn:
+    // must open on Driver("fake") with fresh state (conv 2), NOT stale conv 1.
+    reopened_native.select_model("fake/alpha").await.unwrap();
+    reopened_native.shutdown().await;
+    drop(reopened_native);
+
+    let reopened_driver = host
+        .axo
+        .open_session(
+            &path,
+            SessionOptions {
+                model: None,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened_driver.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    assert_eq!(
+        state.resumed_states.lock().unwrap().last(),
+        Some(&Some(json!({"conv": 2, "lineage": "L2"})))
+    );
+    reopened_driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn branch_navigation_on_native_marks_prior_driver_state_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(dir.path(), Vec::new()).await;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("driver turn")).await.unwrap();
+
+    // Switch to native and navigate to root (appends Entry::Leaf, marking driver_state stale).
+    session.select_model("test/m").await.unwrap();
+    session.navigate(None, Default::default()).await.unwrap();
+
+    // Switching back to driver must NOT resume stale conv 1.
+    session.select_model("fake/alpha").await.unwrap();
+    assert!(
+        state.resumed_states.lock().unwrap().is_empty(),
+        "stale driver_state after navigation must not be resumed"
+    );
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_mode_round_trip_across_backends_switches_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let submit = reply_tool_calls(&[("y1", "yield", json!({"plan": "do it"}))]);
+    let (host, state) = cross_backend_host(dir.path(), vec![ScriptedTurn::Reply(submit)]).await;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/beta:high".into());
+    let mut spec = remote_plan();
+    spec.model = Some("test/m".into());
+    opts.host.definitions.modes.push(spec);
+
+    let session = host.axo.create_session(opts).await.unwrap();
+    let original_id = session.id().to_owned();
+    let original_path = session.path().to_path_buf();
+    within(session.prompt("hello")).await.unwrap();
+
+    // Enter Plan mode (targets native `test/m`): switches in place!
+    session.set_mode(Some("remote")).await.unwrap();
+    assert_eq!(session.id(), original_id);
+    assert_eq!(session.path(), original_path);
+    assert_eq!(session.mode().unwrap().name, "remote");
+    assert_eq!(session.backend(), SessionBackend::Native);
+    assert_eq!(session.model().unwrap().selector(), "test/m");
+
+    // Yield a plan for review, then accept_result: switches BACK to `fake/beta:high` in place!
+    within(session.prompt("plan")).await.unwrap();
+    let pending = session.attach(None).await.live.pending_result.unwrap();
+    session
+        .accept_result(&pending.call_id, AcceptResultOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(session.id(), original_id);
+    assert_eq!(session.path(), original_path);
+    assert_eq!(session.mode(), None);
+    assert_eq!(
+        session.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    assert_eq!(session.model().unwrap().selector(), "fake/beta");
+    assert_eq!(session.thinking(), Some(ThinkingLevel::High));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_fork_at_mid_transcript_and_user_edit_native_strips_driver_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_fork_at_entry = true;
+    factory.caps.can_compact = true;
+    let state = factory.state.clone();
+    state.emit_initial_state.store(true, Ordering::Release);
+    state.emit_checkpoints.store(true, Ordering::Release);
+    let host = host_with_driver(dir.path(), Some(Arc::new(factory)), json!({})).await;
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("turn one")).await.unwrap();
+    within(session.prompt("turn two")).await.unwrap();
+
+    let entries = session.attach(None).await.missed;
+    let assistant_ids: Vec<EntryId> = entries
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let user_ids: Vec<EntryId> = entries
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::User(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_ids.len(), 2);
+    assert_eq!(user_ids.len(), 2);
+
+    // 1. Mid-transcript fork at Turn 1 assistant entry -> native fork_at with step 1.
+    let fork1 = session.fork(&assistant_ids[0]).await.unwrap();
+    assert_eq!(fork1.outcome, ForkOutcome::Native);
+    assert!(fork1.editable.is_none());
+    assert_eq!(
+        *state.fork_at_calls.lock().unwrap(),
+        vec![json!({"lineage": "L1", "step": 1})]
+    );
+    // Parent DriverState entries must be stripped; only the fork's own DriverState remains.
+    let fork1_driver_states: Vec<Value> = fork1
+        .session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::DriverState { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fork1_driver_states.len(),
+        1,
+        "parent DriverState entries must be stripped: {fork1_driver_states:?}"
+    );
+    assert!(fork1_driver_states[0].get("forkedAt").is_some());
+    fork1.session.shutdown().await;
+
+    // 2. User-message edit fork at Turn 2 user entry -> native fork_at with Turn 1's checkpoint.
+    let fork2 = session.fork(&user_ids[1]).await.unwrap();
+    assert_eq!(fork2.outcome, ForkOutcome::Native);
+    assert!(fork2.editable.is_some());
+    assert_eq!(
+        state.fork_at_calls.lock().unwrap().last(),
+        Some(&json!({"lineage": "L1", "step": 1}))
+    );
+    fork2.session.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_fork_at_turn_1_user_opens_fresh_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_fork_at_entry = true;
+    let state = factory.state.clone();
+    state.emit_initial_state.store(true, Ordering::Release);
+    state.emit_checkpoints.store(true, Ordering::Release);
+    let host = host_with_driver(dir.path(), Some(Arc::new(factory)), json!({})).await;
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("turn one")).await.unwrap();
+
+    let first_user_id = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .find_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::User(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let fork = session.fork(&first_user_id).await.unwrap();
+    assert_eq!(fork.outcome, ForkOutcome::Native);
+    assert!(fork.editable.is_some());
+    assert!(state.fork_at_calls.lock().unwrap().is_empty());
+    assert_eq!(state.fork_calls.load(Ordering::Acquire), 0);
+    assert_eq!(state.seeds.lock().unwrap().last(), Some(&None));
+    fork.session.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_fork_seeded_fallback_on_none_and_after_backend_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_fork_at_entry = true;
+    factory.caps.can_compact = true;
+    let state = factory.state.clone();
+    state.emit_initial_state.store(true, Ordering::Release);
+    state.emit_checkpoints.store(true, Ordering::Release);
+    let host = host_with_driver(dir.path(), Some(Arc::new(factory)), json!({})).await;
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("turn one")).await.unwrap();
+    within(session.prompt("turn two")).await.unwrap();
+
+    let first_assistant_id = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .find_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // Case 1: driver.fork_at returns Ok(None) -> falls back to seeded fork with CompactionReason::Fork.
+    *state.fork_at_override.lock().unwrap() = Some(None);
+    let seeded_fork = session.fork(&first_assistant_id).await.unwrap();
+    assert_eq!(seeded_fork.outcome, ForkOutcome::SeededExcerpt);
+    let fork_entries = seeded_fork.session.attach(None).await.missed;
+    assert!(fork_entries.iter().any(|seq| {
+        matches!(
+            &*seq.entry,
+            Entry::Compaction {
+                reason: Some(CompactionReason::Fork),
+                ..
+            }
+        )
+    }));
+    let fork_history = seeded_fork
+        .session
+        .path()
+        .with_extension("")
+        .join("local")
+        .join("fork-history.md");
+    assert!(
+        std::fs::read_to_string(&fork_history)
+            .unwrap()
+            .contains("turn one")
+    );
     let seed = state
         .seeds
         .lock()
@@ -2178,75 +2699,63 @@ async fn handoff_chain_keeps_the_conversation_and_its_driver_seed() {
         .cloned()
         .flatten()
         .unwrap();
-    assert!(seed.contains("<compaction-summary>"), "{seed}");
-    assert!(seed.contains("[User]: first question") && seed.contains("[Assistant]: first answer"));
-    assert!(seed.contains("local://handoff-history.md"));
+    assert!(seed.contains("local://fork-history.md"), "{seed}");
+    seeded_fork.session.shutdown().await;
 
-    // Handing off again before typing keeps the first hop.
-    let back = within(hop.handoff(to("test/m"))).await.unwrap();
-    assert_eq!(back.outcome, HandoffOutcome::FullHistory);
-    assert!(hop.path().exists());
-    let copied = std::fs::read_to_string(back.session.path()).unwrap();
-    assert!(copied.contains("first question") && copied.contains("first answer"));
-    back.session.shutdown().await;
-
-    // Reopened with only the host's own layers, the driver is seeded again.
-    let path = hop.path().to_path_buf();
-    hop.shutdown().await;
-    drop(hop);
-    let opts = SessionOptions {
-        model: None,
-        ..options(dir.path())
-    };
-    let reopened = host.axo.open_session(&path, opts).await.unwrap();
-    assert_eq!(state.seeds.lock().unwrap().last(), Some(&Some(seed)));
-    reopened.shutdown().await;
+    // Case 2: after driver -> native -> driver round-trip (lineage changed L1 -> L2),
+    // forking at L1's checkpoint gets Ok(None) from lineage mismatch and falls back to seeded.
+    *state.fork_at_override.lock().unwrap() = None;
+    session.select_model("test/m").await.unwrap();
+    within(session.prompt("native middle turn")).await.unwrap();
+    session.select_model("fake/alpha").await.unwrap();
+    let lineage_fallback = session.fork(&first_assistant_id).await.unwrap();
+    assert_eq!(lineage_fallback.outcome, ForkOutcome::SeededExcerpt);
+    lineage_fallback.session.shutdown().await;
     session.shutdown().await;
 }
 
 #[tokio::test]
-async fn handoff_mode_reports_the_other_backend_as_its_restore() {
+async fn external_fork_while_busy_returns_busy_and_leaves_run_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let submit = reply_tool_calls(&[("y1", "yield", json!({"plan": "do it"}))]);
-    let (host, state) = cross_backend_host(dir.path(), vec![ScriptedTurn::Reply(submit)]).await;
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_fork_at_entry = true;
+    factory.caps.can_fork_while_running = false;
+    let state = factory.state.clone();
+    let host = host_with_driver(dir.path(), Some(Arc::new(factory)), json!({})).await;
+
     let mut opts = options(dir.path());
-    opts.model = Some("fake/beta:high".into());
-    let mut spec = remote_plan();
-    spec.model = Some("test/m".into());
-    opts.host.definitions.modes.push(spec);
-    let session = host.axo.create_session(opts).await.unwrap();
-    within(session.prompt("hello")).await.unwrap();
-    let Err(Error::CrossBackendSwitch {
-        target: Some(target),
-        ..
-    }) = session.set_mode(Some("remote")).await
-    else {
-        panic!("expected a cross-backend refusal");
-    };
-    let planning = within(session.handoff(HandoffRequest {
-        model: target.selector,
-        thinking: target.thinking,
-        mode: Some("remote".into()),
-    }))
-    .await
-    .unwrap()
-    .session;
-    assert_eq!(planning.mode().unwrap().name, "remote");
-    within(planning.prompt("plan")).await.unwrap();
-    let pending = planning.attach(None).await.live.pending_result.unwrap();
-    let accepted = planning
-        .accept_result(&pending.call_id, AcceptResultOptions::default())
+    opts.model = Some("fake/alpha".into());
+    let session = Arc::new(host.axo.create_session(opts).await.unwrap());
+    within(session.prompt("initial turn")).await.unwrap();
+    let leaf_id = session
+        .attach(None)
         .await
-        .unwrap();
-    let restore = RequestedTarget {
-        selector: "fake/beta".into(),
-        thinking: Some(ThinkingLevel::High),
+        .missed
+        .last()
+        .unwrap()
+        .entry
+        .id()
+        .unwrap()
+        .to_owned();
+
+    let started = Arc::new(Notify::new());
+    *state.mode.lock().unwrap() = FakeRunMode::HangUntilCancel {
+        started: started.clone(),
+        save_dispatched: false,
     };
-    assert_eq!(accepted.restore_skipped, Some(restore));
-    assert_eq!(planning.mode(), None);
-    assert_eq!(planning.model().unwrap().selector(), "test/m");
-    assert!(state.completions.lock().unwrap().is_empty());
-    planning.shutdown().await;
+    let s = session.clone();
+    let run_task = tokio::spawn(async move { s.prompt("busy turn").await });
+    within(started.notified()).await;
+
+    // Forking while busy on can_fork_while_running == false must return Error::Busy.
+    let err = session.fork(&EntryId(leaf_id)).await;
+    assert!(matches!(err, Err(Error::Busy)));
+    assert_eq!(state.fork_calls.load(Ordering::Acquire), 0);
+
+    // Running turn is untouched and settles cleanly on abort.
+    session.abort();
+    let outcome = within(run_task).await.unwrap().unwrap();
+    assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
     session.shutdown().await;
 }
 
@@ -2305,4 +2814,761 @@ async fn driver_compaction_records_usage_when_the_split_turn_fails() {
     );
     assert!(seed.contains("[Assistant]: driver ok"), "{seed}");
     session.shutdown().await;
+}
+
+#[tokio::test]
+async fn seed_override_expires_after_switch_so_manual_compaction_reports_new_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id": "m"}]),
+        json!({"compaction": {"keepRecentTokens": 1}}),
+        vec![ScriptedTurn::Reply(reply_text("native secret"))],
+    )
+    .await;
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_compact = true;
+    let state = factory.state.clone();
+    host.axo.drivers().register(Arc::new(factory)).unwrap();
+
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(session.prompt("native prompt")).await.unwrap();
+
+    // Seeded switch into FakeDriver records the switch seed containing switch-history.md.
+    session.select_model("fake/alpha").await.unwrap();
+    let switch_seed = state
+        .seeds
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .expect("seeded switch should pass compacted_context");
+    assert!(
+        switch_seed.contains("local://switch-history.md"),
+        "{switch_seed}"
+    );
+
+    // Run driver turns and compact manually: driver.cx.compacted_context() must yield the new
+    // compaction summary instead of the expired switch seed_override.
+    state.extra_input.store(10_000, Ordering::Release);
+    for text in ["one ", "two "] {
+        within(session.prompt(text.repeat(4000))).await.unwrap();
+    }
+    state.completions.lock().unwrap().extend([
+        Some("MANUAL_HIST_SUMMARY".into()),
+        Some("MANUAL_SPLIT_SUMMARY".into()),
+    ]);
+    within(session.compact(None)).await.unwrap();
+    let compacted_seed = state
+        .seeds
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .expect("manual compaction should update compacted_context");
+    assert!(
+        compacted_seed.contains("MANUAL_HIST_SUMMARY"),
+        "{compacted_seed}"
+    );
+    assert!(
+        !compacted_seed.contains("local://switch-history.md"),
+        "expired switch seed_override must not shadow manual compaction: {compacted_seed}"
+    );
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_session_persists_driver_state_once_and_unchanged_resume_does_not_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(FakeDriverFactory::new("fake"));
+    let state = factory.state.clone();
+    state.emit_initial_state.store(true, Ordering::Release);
+    let host = host_with_driver(dir.path(), Some(factory), json!({})).await;
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    let path = session.path().to_path_buf();
+
+    let count_states = |entries: &[axo::SeqEntry]| -> Vec<Value> {
+        entries
+            .iter()
+            .filter_map(|seq| match &*seq.entry {
+                Entry::DriverState { state, .. } => Some(state.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let initial_states = count_states(&session.attach(None).await.missed);
+    assert_eq!(initial_states, vec![json!({"conv": 1, "lineage": "L1"})]);
+
+    // Persist the session file with one turn, then reopen unchanged.
+    within(session.prompt("hello")).await.unwrap();
+    let before_reopen = count_states(&session.attach(None).await.missed);
+    session.shutdown().await;
+    drop(session);
+
+    let reopened = host
+        .axo
+        .open_session(
+            &path,
+            SessionOptions {
+                model: None,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.resumed_states.lock().unwrap().last(),
+        Some(&Some(json!({"conv": 1, "lineage": "L1"})))
+    );
+    let after_reopen = count_states(&reopened.attach(None).await.missed);
+    assert_eq!(
+        after_reopen.len(),
+        before_reopen.len(),
+        "unchanged resume must not write a duplicate Entry::DriverState: {after_reopen:?}"
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_backend_set_mode_and_set_agent_emit_one_setup_and_batch_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) =
+        cross_backend_host(dir.path(), vec![ScriptedTurn::Reply(reply_text("hi"))]).await;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    let mut opts = options(dir.path());
+    opts.host.definitions.modes.push(remote_plan());
+    opts.host.definitions.agents.push(AgentSpec {
+        name: "native-agent".into(),
+        body: "Native helper.".into(),
+        model: Some("test/m".into()),
+        run_as: RunAs::Root,
+        ..Default::default()
+    });
+    opts.host.definitions.agents.push(AgentSpec {
+        name: "bad-tier".into(),
+        body: "Unsupported tier.".into(),
+        model: Some("fake/alpha:fast".into()),
+        run_as: RunAs::Root,
+        ..Default::default()
+    });
+
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("seed turn")).await.unwrap();
+
+    // Cross-backend set_mode (Native -> Driver): ONE Setup event, one atomic batch ending with ModeChange.
+    let mut events = session.attach(None).await.events;
+    session.set_mode(Some("remote")).await.unwrap();
+    let mode_events = drain(&mut events);
+    let setup_count = mode_events
+        .iter()
+        .filter(|e| matches!(e.as_ref(), SessionEvent::Setup(_)))
+        .count();
+    assert_eq!(setup_count, 1, "expected one Setup event: {mode_events:?}");
+    let appended: Vec<&Entry> = mode_events
+        .iter()
+        .filter_map(|e| match &**e {
+            SessionEvent::Entry(seq) => Some(&*seq.entry),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            appended.first(),
+            Some(Entry::Compaction {
+                reason: Some(CompactionReason::BackendSwitch),
+                ..
+            })
+        ),
+        "expected switch Compaction first: {appended:?}"
+    );
+    assert!(
+        matches!(
+            appended.get(1),
+            Some(Entry::BackendChange {
+                from: SessionBackend::Native,
+                to: SessionBackend::Driver { driver },
+                seeded: true,
+                ..
+            }) if driver == "fake"
+        ),
+        "expected BackendChange after Compaction: {appended:?}"
+    );
+    assert!(
+        matches!(
+            appended.last(),
+            Some(Entry::ModeChange { mode: Some(mode), .. }) if mode == "remote"
+        ),
+        "expected ModeChange last in batch: {appended:?}"
+    );
+
+    // Same-backend set_agent rejects unsupported tier on FakeDriver (can_switch_tier == false).
+    assert!(matches!(
+        session.set_agent(Some("bad-tier")).await,
+        Err(Error::UnsupportedByBackend { capability, backend })
+            if capability == "set_service_tier" && backend == "fake"
+    ));
+
+    // Cross-backend set_agent (Driver -> Native): ONE Setup event, BackendChange -> ... -> AgentChange.
+    let mut events = session.attach(None).await.events;
+    session.set_agent(Some("native-agent")).await.unwrap();
+    let agent_events = drain(&mut events);
+    let setup_count = agent_events
+        .iter()
+        .filter(|e| matches!(e.as_ref(), SessionEvent::Setup(_)))
+        .count();
+    assert_eq!(setup_count, 1, "expected one Setup event: {agent_events:?}");
+    let appended: Vec<&Entry> = agent_events
+        .iter()
+        .filter_map(|e| match &**e {
+            SessionEvent::Entry(seq) => Some(&*seq.entry),
+            _ => None,
+        })
+        .collect();
+    // Driver -> Native appends the atomic switch batch [BackendChange, ..., AgentChange],
+    // followed by sync_sections()'s native System message.
+    let switch_batch: Vec<&Entry> = appended
+        .iter()
+        .copied()
+        .take_while(|entry| {
+            !matches!(
+                entry,
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::System(_)),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            switch_batch.first(),
+            Some(Entry::BackendChange {
+                from: SessionBackend::Driver { driver },
+                to: SessionBackend::Native,
+                seeded: false,
+                ..
+            }) if driver == "fake"
+        ),
+        "expected BackendChange first: {switch_batch:?}"
+    );
+    assert!(
+        matches!(
+            switch_batch.last(),
+            Some(Entry::AgentChange { agent: Some(agent), .. }) if agent == "native-agent"
+        ),
+        "expected AgentChange last in atomic switch batch: {switch_batch:?}"
+    );
+    assert_eq!(session.backend(), SessionBackend::Native);
+    assert_eq!(session.agent().unwrap().name, "native-agent");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_driver_to_native_preserves_promoted_deferred_tools() {
+    struct DeferredProbe;
+
+    #[async_trait]
+    impl Tool for DeferredProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn description(&self) -> &str {
+            "Deferred probe tool."
+        }
+
+        fn parameters(&self) -> &Value {
+            static PARAMETERS: std::sync::LazyLock<Value> =
+                std::sync::LazyLock::new(|| json!({"type": "object", "properties": {}}));
+            &PARAMETERS
+        }
+
+        async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput {
+                content: vec![UserBlock::Text {
+                    text: "probe ok".into(),
+                }],
+                ..ToolOutput::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{
+            "id": "m",
+            "api": "anthropic-messages",
+            "compat": {
+                "supportsMidConvoSystemMessages": true,
+                "supportsMidConvoToolChanges": true
+            }
+        }]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "docs",
+                "read",
+                json!({"path": "tool://probe"}),
+            )])),
+            ScriptedTurn::Reply(reply_text("promoted")),
+            ScriptedTurn::Reply(reply_text("still promoted")),
+        ],
+    )
+    .await;
+    let factory = Arc::new(FakeDriverFactory::new("fake"));
+    host.axo.drivers().register(factory).unwrap();
+
+    let factory_fn: ToolFactory = Arc::new(|_: &Arc<SessionTools>| Arc::new(DeferredProbe));
+    let mut opts = options(dir.path());
+    opts.host.tools = vec![HostTool::deferred(Arc::clone(&factory_fn))];
+    let session = host.axo.create_session(opts).await.unwrap();
+
+    let probe_promoted = || {
+        let info = session
+            .tools()
+            .into_iter()
+            .find(|tool| tool.name == "probe")
+            .expect("probe listed");
+        assert_eq!(info.exposure, Exposure::Deferred);
+        info.promoted
+    };
+
+    within(session.prompt("Read tool://probe docs."))
+        .await
+        .unwrap();
+    assert!(probe_promoted(), "probe should be promoted on native");
+
+    // Seeded Native -> Driver writes Entry::Compaction(BackendSwitch), dropping the
+    // pre-compaction System message from the projected transcript. Switching Driver -> Native
+    // calls rebase_promoted(), clearing stale pre-compaction promotions to match a fresh reopen.
+    session.select_model("fake/alpha").await.unwrap();
+    within(session.prompt("driver turn")).await.unwrap();
+    session.select_model("test/m").await.unwrap();
+    assert!(
+        !probe_promoted(),
+        "seeded compaction boundary must clear stale pre-compaction promotion via rebase_promoted()"
+    );
+    within(session.prompt("after return")).await.unwrap();
+    let last_request = host.api.requests().pop().unwrap();
+    assert!(
+        !last_request.transcript.iter().any(|message| matches!(
+            message,
+            Message::System(system) if system.tools_added.iter().any(|tool| tool.name == "probe")
+        )),
+        "post-compaction native request should not carry stale pre-compaction probe declaration"
+    );
+
+    // Conversely, when an uncompacted transcript already declares `probe` and the session
+    // opens on an external driver (where start_driver skips rebase_promoted()), switching
+    // Driver -> Native must rebase and restore `probe` from the projected transcript.
+    let session_path = session.path().to_path_buf();
+    session.shutdown().await;
+    drop(session);
+
+    use axo::{EntryBase, SessionStore};
+    let reopen_store = axo::JsonlStore::new(dir.path().join("sessions"));
+    let (mut header, seq_entries) = reopen_store.open_read(&session_path).await.unwrap();
+    // Keep up to the promoted native System message (before the seeded switch compaction),
+    // then append an unseeded BackendChange to `fake` so the reopened session starts on Driver
+    // while `probe` is still present in the uncompacted transcript.
+    let promote_pos = seq_entries
+        .iter()
+        .position(|seq| {
+            matches!(
+                &*seq.entry,
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::System(system)),
+                    ..
+                } if system.tools_added.iter().any(|tool| tool.name == "probe")
+            )
+        })
+        .expect("promoted system entry");
+    header.id = "uncompacted-driver".into();
+    let mut writer = reopen_store.create(header).await.unwrap();
+    let uncompacted_path = writer.path().to_path_buf();
+    let mut kept: Vec<Entry> = seq_entries[..=promote_pos]
+        .iter()
+        .map(|seq| (*seq.entry).clone())
+        .collect();
+    let last_id = kept
+        .last()
+        .and_then(Entry::id)
+        .map(|id| EntryId::from(id.to_owned()));
+    kept.push(Entry::BackendChange {
+        base: EntryBase {
+            id: EntryId::from("bc-uncompacted".to_owned()),
+            parent_id: last_id,
+            timestamp: "2026-12-24T00:00:00Z".into(),
+        },
+        from: SessionBackend::Native,
+        to: SessionBackend::Driver {
+            driver: "fake".into(),
+        },
+        seeded: false,
+    });
+    for entry in kept {
+        writer.append(entry).await.unwrap();
+    }
+    drop(writer);
+
+    let mut reopen_opts = options(dir.path());
+    reopen_opts.model = None;
+    reopen_opts.host.tools = vec![HostTool::deferred(factory_fn)];
+    let reopened = host
+        .axo
+        .open_session(&uncompacted_path, reopen_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.backend(),
+        SessionBackend::Driver {
+            driver: "fake".into()
+        }
+    );
+    reopened.select_model("test/m").await.unwrap();
+    let reopened_probe = reopened
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name == "probe")
+        .expect("probe listed after Driver -> Native");
+    assert!(
+        reopened_probe.promoted,
+        "Driver -> Native must restore promoted deferred tools from projected transcript via rebase_promoted()"
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_result_reports_whether_backend_restore_seeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let submit = reply_tool_calls(&[("y1", "yield", json!({"plan": "do it"}))]);
+    let (host, state) = cross_backend_host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(submit.clone()),
+            ScriptedTurn::Reply(submit),
+        ],
+    )
+    .await;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    // Seeded restore: Driver -> Native reviewed mode -> yield -> accept_result switches back seeded.
+    let mut seeded_opts = options(dir.path());
+    seeded_opts.model = Some("fake/beta:high".into());
+    let mut spec = remote_plan();
+    spec.model = Some("test/m".into());
+    seeded_opts.host.definitions.modes.push(spec.clone());
+    let seeded_session = host.axo.create_session(seeded_opts).await.unwrap();
+    within(seeded_session.prompt("hello")).await.unwrap();
+    seeded_session.set_mode(Some("remote")).await.unwrap();
+    within(seeded_session.prompt("plan")).await.unwrap();
+    let pending = seeded_session
+        .attach(None)
+        .await
+        .live
+        .pending_result
+        .unwrap();
+    let accepted = seeded_session
+        .accept_result(&pending.call_id, AcceptResultOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(accepted, ResultAccepted { seeded: true });
+    seeded_session.shutdown().await;
+
+    // Native restore: Native -> Native reviewed mode -> yield -> accept_result is unseeded.
+    let mut native_opts = options(dir.path());
+    native_opts.host.definitions.modes.push(spec);
+    let native_session = host.axo.create_session(native_opts).await.unwrap();
+    native_session.set_mode(Some("remote")).await.unwrap();
+    within(native_session.prompt("plan")).await.unwrap();
+    let pending = native_session
+        .attach(None)
+        .await
+        .live
+        .pending_result
+        .unwrap();
+    let accepted = native_session
+        .accept_result(&pending.call_id, AcceptResultOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(accepted, ResultAccepted { seeded: false });
+    native_session.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_at_final_assistant_uses_fork_leaf_and_keeps_run_end_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(FakeDriverFactory::new("fake"));
+    assert!(factory.caps.can_fork_leaf);
+    assert!(!factory.caps.can_fork_at_entry);
+    let state = factory.state.clone();
+    state.emit_initial_state.store(true, Ordering::Release);
+    let host = host_with_driver(dir.path(), Some(factory), json!({})).await;
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("turn one")).await.unwrap();
+    // Append a trailing ModelChange after RunEnd(Done) / DriverState.
+    session.select_model("fake/beta").await.unwrap();
+
+    let parent_entries = session.attach(None).await.missed;
+    let assistant_id = parent_entries
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let forked = session.fork(&assistant_id).await.unwrap();
+    assert_eq!(forked.outcome, ForkOutcome::Native);
+    assert_eq!(state.fork_calls.load(Ordering::Acquire), 1);
+    assert!(state.fork_at_calls.lock().unwrap().is_empty());
+
+    let fork_entries = forked.session.attach(None).await.missed;
+    assert!(
+        fork_entries.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::RunEnd {
+                outcome: axo::RunOutcome::Done,
+                ..
+            }
+        )),
+        "fork must copy trailing RunEnd(Done): {fork_entries:?}"
+    );
+    assert!(
+        !fork_entries.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::RunEnd {
+                outcome: axo::RunOutcome::Interrupted,
+                reason: Some(reason),
+                ..
+            } if reason == "fork"
+        )),
+        "fork must not stamp a bogus RunEnd(Interrupted, \"fork\"): {fork_entries:?}"
+    );
+    assert!(
+        fork_entries.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::ModelChange { model_id, .. } if model_id == "beta"
+        )),
+        "fork must preserve trailing ModelChange: {fork_entries:?}"
+    );
+    forked.session.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn driver_to_native_fork_strips_driver_state_so_switching_back_creates_fresh_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(dir.path(), Vec::new()).await;
+    state.emit_initial_state.store(true, Ordering::Release);
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("driver turn")).await.unwrap();
+    session.select_model("test/m").await.unwrap();
+
+    let leaf_id = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .rev()
+        .find_map(|seq| seq.entry.id().map(|id| EntryId(id.to_owned())))
+        .unwrap();
+
+    let forked = session.fork(&leaf_id).await.unwrap();
+    assert_eq!(forked.outcome, ForkOutcome::Native);
+    assert_eq!(forked.session.backend(), SessionBackend::Native);
+    assert!(
+        !forked
+            .session
+            .attach(None)
+            .await
+            .missed
+            .iter()
+            .any(|seq| matches!(&*seq.entry, Entry::DriverState { .. })),
+        "Native fork must strip parent DriverState entries"
+    );
+
+    // Switching the fork back to fake/alpha must create a fresh conversation instead of resuming
+    // or deleting the parent's conv 1.
+    forked.session.select_model("fake/alpha").await.unwrap();
+    assert!(
+        !state
+            .resumed_states
+            .lock()
+            .unwrap()
+            .contains(&Some(json!({"conv": 1, "lineage": "L1"}))),
+        "fork must never resume parent DriverState"
+    );
+    assert!(
+        !state
+            .deleted
+            .lock()
+            .unwrap()
+            .contains(&json!({"conv": 1, "lineage": "L1"})),
+        "fork must never delete parent DriverState"
+    );
+    let fork_states: Vec<Value> = forked
+        .session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::DriverState { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fork_states, vec![json!({"conv": 2, "lineage": "L2"})]);
+    forked.session.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_transcript_fork_across_round_trip_restores_current_backend_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_text("native one")),
+            ScriptedTurn::Reply(reply_text("native three")),
+            ScriptedTurn::Reply(reply_text("native B")),
+        ],
+    )
+    .await;
+    let mut factory = FakeDriverFactory::new("fake");
+    factory.caps.can_compact = true;
+    factory.caps.can_fork_at_entry = true;
+    let state = factory.state.clone();
+    state.emit_initial_state.store(true, Ordering::Release);
+    host.axo.drivers().register(Arc::new(factory)).unwrap();
+
+    // Case A: Native -> Driver -> Native, mid-transcript fork at Driver turn while on Native.
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(session.prompt("native one")).await.unwrap();
+    session.select_model("fake/alpha").await.unwrap();
+    within(session.prompt("driver two")).await.unwrap();
+    let driver_assistant_id = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    session.select_model("test/m").await.unwrap();
+    within(session.prompt("native three")).await.unwrap();
+
+    let fork_a = session.fork(&driver_assistant_id).await.unwrap();
+    assert_eq!(fork_a.outcome, ForkOutcome::Native);
+    assert_eq!(fork_a.session.backend(), SessionBackend::Native);
+    let fork_a_path = fork_a.session.path().to_path_buf();
+    let fork_a_entries = fork_a.session.attach(None).await.missed;
+    assert!(
+        !fork_a_entries
+            .iter()
+            .any(|seq| matches!(&*seq.entry, Entry::DriverState { .. }))
+    );
+    assert!(
+        fork_a_entries.iter().any(|seq| matches!(
+            &*seq.entry,
+            Entry::BackendChange {
+                from: SessionBackend::Driver { driver },
+                to: SessionBackend::Native,
+                seeded: false,
+                ..
+            } if driver == "fake"
+        )),
+        "expected BackendChange(Driver -> Native, seeded: false) in fork_a: {fork_a_entries:?}"
+    );
+    fork_a.session.shutdown().await;
+    drop(fork_a);
+    let reopened_a = host
+        .axo
+        .open_session(
+            &fork_a_path,
+            SessionOptions {
+                model: None,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened_a.backend(), SessionBackend::Native);
+    reopened_a.shutdown().await;
+    session.shutdown().await;
+
+    // Case B (symmetric reverse): Driver -> Native -> Driver, mid-transcript fork at Native turn
+    // while on Driver.
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session2 = host.axo.create_session(opts).await.unwrap();
+    within(session2.prompt("driver A")).await.unwrap();
+    session2.select_model("test/m").await.unwrap();
+    within(session2.prompt("native B")).await.unwrap();
+    let native_assistant_id = session2
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    session2.select_model("fake/alpha").await.unwrap();
+    within(session2.prompt("driver C")).await.unwrap();
+
+    let fork_b = session2.fork(&native_assistant_id).await.unwrap();
+    let expected_driver = SessionBackend::Driver {
+        driver: "fake".into(),
+    };
+    assert_eq!(fork_b.session.backend(), expected_driver);
+    let fork_b_path = fork_b.session.path().to_path_buf();
+    fork_b.session.shutdown().await;
+    drop(fork_b);
+    let reopened_b = host
+        .axo
+        .open_session(
+            &fork_b_path,
+            SessionOptions {
+                model: None,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened_b.backend(), expected_driver);
+    reopened_b.shutdown().await;
+    session2.shutdown().await;
 }

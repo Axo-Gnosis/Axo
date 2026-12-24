@@ -8,7 +8,6 @@ pub(crate) mod delivery;
 pub(crate) mod driver;
 pub(crate) mod events;
 pub(crate) mod fork;
-pub(crate) mod handoff;
 pub(crate) mod journal;
 pub(crate) mod maintenance;
 pub(crate) mod modes;
@@ -21,6 +20,7 @@ pub(crate) mod registrations;
 pub(crate) mod restore;
 mod resume;
 mod run;
+mod seed;
 pub(crate) mod selection;
 mod setup;
 pub(crate) mod side;
@@ -34,7 +34,7 @@ pub(crate) mod wire;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axo_agent::{
     Agent, AgentMessage, CancelReason, ExecutionMode, InputQueue, QueuedMessage, ToolHooks,
@@ -94,11 +94,10 @@ pub use self::spawn::{
     ChildHandle, InlineSpec, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
     SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest,
 };
-pub(crate) use self::start::{Inherited, SessionSetup};
+pub(crate) use self::start::{DriverLaunch, Inherited, SessionSetup};
 pub(crate) use self::surface::TOOL_CATALOG;
 pub use self::{
-    fork::Fork,
-    handoff::{HandoffOutcome, HandoffRequest, HandoffResult},
+    fork::{Fork, ForkOutcome},
     registrations::Registrations,
 };
 use crate::commands::{self, Command, CommandInfo, RegisteredCommand};
@@ -230,15 +229,14 @@ pub(crate) enum Engine {
     External(Arc<dyn SessionDriver>),
 }
 
-/// Weak reference to [`Engine`] held by [`SessionHooks`] to avoid reference cycles.
-pub(crate) enum EngineWeak {
-    Native(Weak<Agent>),
-    Driven,
-    External(Weak<dyn SessionDriver>),
+/// Mutable backend + capabilities pair guarded by `SessionHooks::backend_state`.
+pub(super) struct BackendState {
+    pub(super) backend: SessionBackend,
+    pub(super) capabilities: SessionCapabilities,
 }
 
 pub struct Session {
-    engine: Engine,
+    engine: Arc<Mutex<Engine>>,
     hooks: Arc<SessionHooks>,
     inherited: Arc<Inherited>,
     diagnostics: Vec<Diagnostic>,
@@ -248,9 +246,8 @@ pub struct Session {
 pub(crate) struct SessionHooks {
     events: broadcast::Sender<Arc<SessionEvent>>,
     inherited: Arc<Inherited>,
-    pub(super) backend: SessionBackend,
-    pub(super) capabilities: OnceLock<SessionCapabilities>,
-    pub(super) engine: OnceLock<EngineWeak>,
+    pub(super) backend_state: Mutex<BackendState>,
+    pub(super) engine_slot: Weak<Mutex<Engine>>,
     pub(super) queue: Arc<InputQueue>,
     pub(super) runtime: Arc<ToolRuntime>,
     /// True only while an actual turn run (Native or External) is executing, NOT during
@@ -398,37 +395,80 @@ fn entry_has_file_change(entry: &Entry) -> bool {
 }
 
 impl SessionHooks {
+    pub(super) fn backend(&self) -> SessionBackend {
+        self.backend_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .backend
+            .clone()
+    }
+
+    pub(super) fn capabilities(&self) -> SessionCapabilities {
+        self.backend_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capabilities
+    }
+
+    pub(super) fn backend_and_capabilities(&self) -> (SessionBackend, SessionCapabilities) {
+        let state = self
+            .backend_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (state.backend.clone(), state.capabilities)
+    }
+
+    pub(super) fn engine_backend_and_capabilities(
+        &self,
+    ) -> Option<(Engine, SessionBackend, SessionCapabilities)> {
+        let slot = self.engine_slot.upgrade()?;
+        let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let engine = guard.clone();
+        let state = self
+            .backend_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some((engine, state.backend.clone(), state.capabilities))
+    }
+
+    pub(super) fn current_engine(&self) -> Option<Engine> {
+        let slot = self.engine_slot.upgrade()?;
+        let engine = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Some(engine)
+    }
+
     pub(super) fn native_agent(&self) -> Option<Arc<Agent>> {
-        match self.engine.get()? {
-            EngineWeak::Native(agent) => agent.upgrade(),
+        match self.current_engine()? {
+            Engine::Native(agent) => Some(agent),
             _ => None,
         }
     }
 
     pub(super) fn external_driver(&self) -> Option<Arc<dyn SessionDriver>> {
-        match self.engine.get()? {
-            EngineWeak::External(driver) => driver.upgrade(),
+        match self.current_engine()? {
+            Engine::External(driver) => Some(driver),
             _ => None,
         }
     }
 
-    pub(super) fn engine_strong(&self) -> Option<Engine> {
-        match self.engine.get()? {
-            EngineWeak::Native(agent) => agent.upgrade().map(Engine::Native),
-            EngineWeak::Driven => Some(Engine::Driven),
-            EngineWeak::External(driver) => driver.upgrade().map(Engine::External),
-        }
-    }
-
-    pub(super) fn capabilities(&self) -> SessionCapabilities {
-        self.capabilities
-            .get()
-            .copied()
-            .unwrap_or_else(|| match self.backend {
-                SessionBackend::Native => SessionCapabilities::native(),
-                SessionBackend::Driven => SessionCapabilities::driven(),
-                SessionBackend::Driver { .. } => SessionCapabilities::default(),
-            })
+    /// Atomically swaps the active engine, backend, and capabilities, returning the previous
+    /// [`Engine`] so the caller drops or shuts it down outside any lock.
+    pub(super) fn swap_engine(
+        &self,
+        next_backend: SessionBackend,
+        next_engine: Engine,
+        next_caps: SessionCapabilities,
+    ) -> Result<Engine, Error> {
+        let slot = self.engine_slot.upgrade().ok_or(Error::SessionClosed)?;
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev = std::mem::replace(&mut *guard, next_engine);
+        let mut state = self
+            .backend_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.backend = next_backend;
+        state.capabilities = next_caps;
+        Ok(prev)
     }
 
     pub(super) fn is_run_active(&self) -> bool {
@@ -576,7 +616,7 @@ impl SessionHooks {
         model: Option<&ActiveModel>,
         projection: &Projection,
     ) -> Option<ContextUsage> {
-        match &self.backend {
+        match self.backend() {
             SessionBackend::Native => {
                 let model = model?.as_registry()?;
                 let limits = Limits::resolve(model, &self.maintenance.settings).ok()?;
@@ -736,7 +776,7 @@ impl Session {
     /// Which execution backend owns this session (`Native`, `Driven`, or `Driver`).
     #[ext]
     pub fn backend(&self) -> SessionBackend {
-        self.hooks.backend.clone()
+        self.hooks.backend()
     }
 
     /// Operations supported by this session's backend.
@@ -1111,7 +1151,7 @@ impl Session {
             false
         });
         self.hooks.cancel_maintenance(false);
-        match &self.engine {
+        match self.engine() {
             Engine::Native(agent) => agent.cancel(CancelReason::User),
             Engine::External(_) => self.hooks.cancel_driver_run(CancelReason::User),
             Engine::Driven => {}
@@ -1128,7 +1168,7 @@ impl Session {
         self.hooks.shutdown.store(true, Ordering::Release);
         self.hooks.runtime.stop();
         // Record CancelReason::Shutdown before cancelling the shared maintenance token.
-        match &self.engine {
+        match self.engine() {
             Engine::Native(agent) => agent.shutdown(),
             Engine::External(_) => self.hooks.cancel_driver_run(CancelReason::Shutdown),
             Engine::Driven => {}
@@ -1163,7 +1203,8 @@ impl Session {
         futures::future::join_all(children.iter().map(|child| Box::pin(child.shutdown()))).await;
         self.inherited.sessions.remove(&ids);
         self.hooks.tools.runner.jobs.shutdown().await;
-        if let Engine::External(driver) = &self.engine {
+        // Re-read after `activity.running` settles so a driver swapped in during shutdown is stopped.
+        if let Engine::External(driver) = self.engine() {
             driver.shutdown().await;
         }
     }
@@ -1196,7 +1237,7 @@ impl Session {
         let hooks = self.hooks.clone();
         detached(async move {
             let _order = hooks.selection_order.lock().await;
-            let choice = if hooks.backend.is_driven() {
+            let choice = if hooks.backend().is_driven() {
                 None
             } else {
                 spec.as_ref()
@@ -1204,12 +1245,41 @@ impl Session {
                     .map(|selector| hooks.resolve_target(selector))
                     .transpose()?
             };
+            let name = spec.as_ref().map(|spec| spec.name.clone());
+            let cause = store::ChangeCause::Agent {
+                name: name.clone().unwrap_or_default(),
+            };
             if let Some(choice) = &choice
                 && let Some(target) = &choice.target
+                && hooks.is_cross_backend(target)
             {
-                hooks.check_model_backend(target, choice.thinking)?;
+                let _claim = hooks.claim_idle_guard()?;
+                let thinking = choice.thinking;
+                let tier = choice.tier;
+                hooks
+                    .switch_backend_locked(
+                        target.clone(),
+                        thinking,
+                        tier,
+                        vec![Entry::AgentChange {
+                            base: journal::base(),
+                            agent: name,
+                            cause: None,
+                        }],
+                        |setup| {
+                            setup.agent = spec;
+                        },
+                        Some(cause),
+                    )
+                    .await?;
+                return Ok(());
             }
-            let name = spec.as_ref().map(|spec| spec.name.clone());
+            if let Some(choice) = &choice {
+                if let Some(target) = &choice.target {
+                    hooks.check_same_backend_model(target)?;
+                }
+                hooks.check_tier_for_target(choice.target.as_ref(), choice.tier)?;
+            }
             let mut entries = vec![Entry::AgentChange {
                 base: journal::base(),
                 agent: name.clone(),
@@ -1232,9 +1302,6 @@ impl Session {
                             let applied = hooks
                                 .apply_driver_selection(&current, desired, explicit_model, asked.0)
                                 .await?;
-                            let cause = store::ChangeCause::Agent {
-                                name: name.clone().unwrap_or_default(),
-                            };
                             entries.extend(applied.entries_from(
                                 &current,
                                 explicit_model,
@@ -1275,13 +1342,22 @@ impl Session {
     }
 }
 
+impl Session {
+    fn engine(&self) -> Engine {
+        self.engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Dropping a session shuts it down: its run task then settles and releases the writer
 /// lock, and every command job's container is killed.
 impl Drop for Session {
     fn drop(&mut self) {
         self.hooks.shutdown.store(true, Ordering::Release);
         self.hooks.runtime.stop();
-        match &self.engine {
+        match self.engine() {
             Engine::Native(agent) => agent.shutdown(),
             Engine::External(_) => self.hooks.cancel_driver_run(CancelReason::Shutdown),
             Engine::Driven => {}

@@ -492,8 +492,9 @@ impl SessionHooks {
         // effective_selection() desync with the driver).
         let live = self.selection();
         let caps = self.capabilities();
+        let backend = self.backend();
         let Some(selector) = selector else {
-            return match &self.backend {
+            return match &backend {
                 SessionBackend::Native => {
                     let model = live
                         .model
@@ -521,14 +522,14 @@ impl SessionHooks {
         let choice = self.resolve_target(selector)?;
         match choice.target {
             Some(ActiveModel::Registry(model)) => {
-                let same = self.backend.is_native()
+                let same = backend.is_native()
                     && live.model.as_ref().is_some_and(|m| {
                         m.as_registry()
                             .is_some_and(|l| l.provider == model.provider && l.id == model.id)
                     });
                 Ok(self.native_side_target(&live, model, choice.thinking, choice.tier, same))
             }
-            Some(ActiveModel::Driver(dm)) => match &self.backend {
+            Some(ActiveModel::Driver(dm)) => match &backend {
                 SessionBackend::Driver { driver: driver_id } if *driver_id == dm.driver => {
                     if choice.tier.is_some() && !caps.can_switch_tier {
                         return Err(Error::UnsupportedByBackend {
@@ -568,7 +569,7 @@ impl SessionHooks {
                     })
                 }
             },
-            None => match &self.backend {
+            None => match &backend {
                 SessionBackend::Native => {
                     let model = live
                         .model
@@ -606,7 +607,7 @@ impl SessionHooks {
                 }
                 SessionBackend::Driven => Err(Error::UnsupportedByBackend {
                     capability: "side".into(),
-                    backend: self.backend.label(),
+                    backend: backend.label(),
                 }),
             },
         }

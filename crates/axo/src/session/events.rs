@@ -107,6 +107,11 @@ pub enum SessionEvent {
         cause: ChangeCause,
         skipped: Vec<SelectionSkip>,
     },
+    /// The session switched execution backends in place.
+    BackendChanged {
+        backend: SessionBackend,
+        capabilities: SessionCapabilities,
+    },
 }
 
 /// The `type` tag of a [`SessionEvent`], used to select which events to receive.
@@ -136,6 +141,7 @@ pub enum SessionEventKind {
     TreeFilesChanged,
     Side,
     SelectionKept,
+    BackendChanged,
 }
 
 #[expose]
@@ -165,6 +171,7 @@ impl SessionEvent {
             Self::TreeFilesChanged { .. } => SessionEventKind::TreeFilesChanged,
             Self::Side { .. } => SessionEventKind::Side,
             Self::SelectionKept { .. } => SessionEventKind::SelectionKept,
+            Self::BackendChanged { .. } => SessionEventKind::BackendChanged,
         }
     }
 }
@@ -309,6 +316,7 @@ impl Session {
             let start = from.map_or(0, |seq| {
                 view.entries.partition_point(|entry| entry.seq <= seq)
             });
+            let (backend, capabilities) = self.hooks.backend_and_capabilities();
             Attach {
                 missed: view.entries[start..].to_vec(),
                 live: LiveSnapshot {
@@ -316,8 +324,8 @@ impl Session {
                     maintenance: activity.maintenance,
                     running: activity.running,
                     setup: setup.snapshot(),
-                    backend: self.hooks.backend.clone(),
-                    capabilities: self.hooks.capabilities(),
+                    backend,
+                    capabilities,
                     context: self.hooks.context_usage_for(
                         setup.effective.selection.model.as_ref(),
                         &view.projection,

@@ -578,14 +578,33 @@ pub trait AcpAdapter: Send + Sync {
             can_compact: self.supports_compaction(),
             can_shake: false,
             can_navigate: false,
-            can_fork_leaf: supports_fork,
-            can_fork_at_entry: false,
+            can_fork_leaf: true,
+            can_fork_at_entry: true,
+            can_fork_while_running: false,
             can_side: supports_fork,
             can_resume: supports_resume,
             can_switch_model: true,
             can_switch_thinking: true,
             can_switch_tier: false,
         }
+    }
+
+    /// Extracts a canonical provider-specific fork checkpoint message id from an ACP
+    /// `ContentChunk.message_id`, or returns `None` when the adapter does not support
+    /// per-turn native `session/fork` (or the id is not a valid checkpoint).
+    fn fork_message_id(&self, _message_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Builds optional `_meta` for an ACP `session/fork` request targeting `message_id`.
+    /// Returning `None` signals that native per-turn fork is unavailable for this agent/version
+    /// and `Session::fork` should fall back to a seeded fresh conversation.
+    fn session_fork_meta(
+        &self,
+        _message_id: &str,
+        _agent_info: &AgentVersionInfo,
+    ) -> Option<Value> {
+        None
     }
 
     fn session_new_meta(
