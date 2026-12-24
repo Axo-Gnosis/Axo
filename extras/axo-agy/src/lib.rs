@@ -16,7 +16,7 @@ mod search;
 mod usage;
 mod worker;
 
-pub use agy::{Agy, AgyOptions, DRIVER_ID};
+pub use agy::{Agy, AgyOptions, Credentials, DRIVER_ID};
 pub use binary::{
     ACP_REGISTRY_URL, BinaryPolicy, BinarySource, BinaryState, MIN_AGY_VERSION, ResolvedBinary,
 };

@@ -1,6 +1,7 @@
 //! [`Agy`], the single runtime owner of everything Antigravity, and the driver factory it
 //! hands to `axo`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use axo::{
 use axo_acp::{AcpDriverFactory, BuiltinToolPolicy};
 use axo_ai::auth::provider::LoginInteraction;
 use axo_ai::{AccountUsage, AuthMethodInfo, ProviderStatus};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -38,6 +40,20 @@ const WARM_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// How long one `agy login --status` answer is reused.
 const AUTH_STATUS_TTL: Duration = Duration::from_secs(30);
 
+/// Where `agy` keeps sign-in credentials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Credentials {
+    /// Reuse the system `agy` CLI's login (OS keyring and `~/.gemini/`). Signing in or out
+    /// through [`Agy`] affects the system `agy` CLI and vice versa.
+    #[default]
+    Shared,
+    /// Keep `agy` credentials isolated inside [`AgyOptions::data_dir`] using file-based token
+    /// storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and isolated `HOME` / XDG directories).
+    /// Never reads or writes the system `agy` CLI's login or the OS keyring.
+    Separate,
+}
+
 /// Configuration for [`Agy`].
 #[derive(Debug, Clone)]
 pub struct AgyOptions {
@@ -51,6 +67,8 @@ pub struct AgyOptions {
     /// Environment overrides applied over the host environment for every `agy` subprocess;
     /// its `PATH` is the one searched for `agy`.
     pub env: EnvMap,
+    /// Where `agy` keeps sign-in credentials (default: [`Credentials::Shared`]).
+    pub credentials: Credentials,
     /// Policy governing `agy` built-in tools (default: [`BuiltinToolPolicy::BlockAll`]).
     ///
     /// [`BuiltinToolPolicy::AllowList`] exposes those built-in tool names on the staged `axo`
@@ -62,8 +80,8 @@ pub struct AgyOptions {
 }
 
 impl AgyOptions {
-    /// Default options rooted at `data_dir`: [`BinaryPolicy::Auto`] under `<data_dir>/bin`
-    /// and [`BuiltinToolPolicy::BlockAll`].
+    /// Default options rooted at `data_dir`: [`BinaryPolicy::Auto`] under `<data_dir>/bin`,
+    /// [`Credentials::Shared`], and [`BuiltinToolPolicy::BlockAll`].
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         let managed_dir = data_dir.join("bin");
@@ -72,6 +90,7 @@ impl AgyOptions {
             binary: BinaryPolicy::Auto { managed_dir },
             hook_binary: None,
             env: EnvMap::new(),
+            credentials: Credentials::Shared,
             builtin_policy: BuiltinToolPolicy::BlockAll,
             registry_url: ACP_REGISTRY_URL.to_owned(),
         }
@@ -90,7 +109,9 @@ pub(crate) struct AgyInner {
     pub(crate) opts: AgyOptions,
     supervisor: Arc<ProcessSupervisor>,
     http: reqwest::Client,
-    /// Host environment with [`AgyOptions::env`] applied.
+    /// [`AgyOptions::env`] plus any [`Credentials::Separate`] isolation variables.
+    pub(crate) env_overrides: EnvMap,
+    /// Host environment with `env_overrides` applied.
     env: EnvMap,
     pub(crate) gemini_dir: PathBuf,
     empty_ws: PathBuf,
@@ -122,15 +143,20 @@ impl Agy {
         http: reqwest::Client,
         opts: AgyOptions,
     ) -> Result<Self, Error> {
-        let base = plugin::stage_base(&opts.data_dir, &opts.builtin_policy)?;
+        let base = plugin::stage_base(&opts.data_dir, opts.credentials, &opts.builtin_policy)?;
         plugin::prune_logs(&base.gemini_dir, LOG_KEEP_COUNT);
+        let mut env_overrides = opts.env.clone();
+        if let Some(auth_home) = base.auth_home.as_deref() {
+            apply_separate_credential_env(&mut env_overrides, auth_home);
+        }
         let mut env: EnvMap = std::env::vars_os().collect();
-        env.extend(opts.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env.extend(env_overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(Self {
             inner: Arc::new(AgyInner {
                 opts,
                 supervisor,
                 http,
+                env_overrides,
                 env,
                 gemini_dir: base.gemini_dir,
                 empty_ws: base.empty_ws,
@@ -453,6 +479,41 @@ impl Agy {
     }
 }
 
+fn apply_separate_credential_env(env: &mut EnvMap, auth_home: &Path) {
+    env.insert(OsString::from("HOME"), auth_home.as_os_str().to_os_string());
+    env.insert(
+        OsString::from("XDG_CONFIG_HOME"),
+        auth_home.join(".config").into_os_string(),
+    );
+    env.insert(
+        OsString::from("XDG_DATA_HOME"),
+        auth_home.join(".local").join("share").into_os_string(),
+    );
+    env.insert(
+        OsString::from("XDG_CACHE_HOME"),
+        auth_home.join(".cache").into_os_string(),
+    );
+    env.insert(
+        OsString::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+        OsString::from("1"),
+    );
+    #[cfg(windows)]
+    {
+        env.insert(
+            OsString::from("USERPROFILE"),
+            auth_home.as_os_str().to_os_string(),
+        );
+        env.insert(
+            OsString::from("APPDATA"),
+            auth_home.join(".config").into_os_string(),
+        );
+        env.insert(
+            OsString::from("LOCALAPPDATA"),
+            auth_home.join(".local").join("share").into_os_string(),
+        );
+    }
+}
+
 fn managed_dir(policy: &BinaryPolicy) -> Option<&Path> {
     match policy {
         BinaryPolicy::Auto { managed_dir } | BinaryPolicy::Managed(managed_dir) => {
@@ -682,5 +743,134 @@ mod tests {
         assert_eq!(resolved.source, BinarySource::Managed);
         assert_eq!(resolved.path, managed_dir.join("1.6.1/agy"));
         assert_eq!(agy.binary_state(), BinaryState::Ready(resolved));
+    }
+
+    #[tokio::test]
+    async fn credentials_separate_isolates_home_xdg_and_token_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Fake `agy` that records the env it received when `login --status` runs.
+        let env_dump = root.join("seen-env.txt");
+        let bin = script(
+            &root.join("bin"),
+            &format!(
+                "if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--status\" ]; then\n  printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_DATA_HOME=%s\\nXDG_CACHE_HOME=%s\\nFORCE=%s\\n' \"$HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_DATA_HOME\" \"$XDG_CACHE_HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" > '{}'\n  exit 1\nfi\necho 1.6.3",
+                env_dump.display()
+            ),
+        );
+
+        let caller_home = root.join("caller-home");
+        let caller_xdg = root.join("caller-xdg");
+
+        // Shared (default): keeps `<data_dir>/gemini` and does not inject file-token isolation.
+        let mut shared_opts = AgyOptions::new(root.join("shared-data"));
+        assert_eq!(shared_opts.credentials, Credentials::Shared);
+        shared_opts.binary = BinaryPolicy::System(bin.clone());
+        shared_opts
+            .env
+            .insert(OsString::from("HOME"), caller_home.as_os_str().to_owned());
+        let shared = Agy::new(
+            ProcessSupervisor::new(Supervision::ProcessGroup),
+            reqwest::Client::new(),
+            shared_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            shared.inner().gemini_dir,
+            std::fs::canonicalize(root.join("shared-data/gemini")).unwrap()
+        );
+        assert!(
+            !shared
+                .inner()
+                .env_overrides
+                .contains_key(&OsString::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))
+        );
+        assert_eq!(
+            shared.inner().env_overrides.get(&OsString::from("HOME")),
+            Some(&caller_home.as_os_str().to_owned())
+        );
+
+        // Separate: stages `<data_dir>/home` (0700) + `<data_dir>/home/.gemini` and overrides
+        // caller-supplied HOME / XDG_* so CLI commands and ACP sessions share one isolated store.
+        let mut sep_opts = AgyOptions::new(root.join("sep-data"));
+        sep_opts.credentials = Credentials::Separate;
+        sep_opts.binary = BinaryPolicy::System(bin);
+        sep_opts
+            .env
+            .insert(OsString::from("HOME"), caller_home.as_os_str().to_owned());
+        sep_opts.env.insert(
+            OsString::from("XDG_CONFIG_HOME"),
+            caller_xdg.as_os_str().to_owned(),
+        );
+        let separate = Agy::new(
+            ProcessSupervisor::new(Supervision::ProcessGroup),
+            reqwest::Client::new(),
+            sep_opts,
+        )
+        .unwrap();
+
+        let expected_home = std::fs::canonicalize(root.join("sep-data/home")).unwrap();
+        let expected_gemini = expected_home.join(".gemini");
+        assert_eq!(separate.inner().gemini_dir, expected_gemini);
+        assert_eq!(
+            std::fs::metadata(&expected_home)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            separate.inner().env_overrides.get(&OsString::from("HOME")),
+            Some(&expected_home.as_os_str().to_owned())
+        );
+        assert_eq!(
+            separate
+                .inner()
+                .env_overrides
+                .get(&OsString::from("XDG_CONFIG_HOME")),
+            Some(&expected_home.join(".config").into_os_string())
+        );
+        assert_eq!(
+            separate
+                .inner()
+                .env_overrides
+                .get(&OsString::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")),
+            Some(&OsString::from("1"))
+        );
+
+        // Verify the subprocess actually receives the isolated env on `auth_status`.
+        let status = loop {
+            match separate.auth_status().await {
+                Err(Error::CommandFailed(msg)) if msg.contains("Text file busy") => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                other => break other.unwrap(),
+            }
+        };
+        assert_eq!(status.state, axo_ai::AuthState::SignedOut);
+        let seen = std::fs::read_to_string(&env_dump).unwrap();
+        assert_eq!(
+            seen,
+            format!(
+                "HOME={}\nXDG_CONFIG_HOME={}\nXDG_DATA_HOME={}\nXDG_CACHE_HOME={}\nFORCE=1\n",
+                expected_home.display(),
+                expected_home.join(".config").display(),
+                expected_home.join(".local/share").display(),
+                expected_home.join(".cache").display(),
+            )
+        );
+
+        // Verify `stage_for` (used by `AgyAdapter::prepare_launch`) resolves the same gemini_dir.
+        let fake_hook = script(&root.join("hook"), "echo '{}'");
+        let staged = plugin::stage_for(
+            &root.join("sep-data"),
+            Credentials::Separate,
+            Some(&fake_hook),
+            &BuiltinToolPolicy::BlockAll,
+        )
+        .unwrap();
+        assert_eq!(staged.gemini_dir, expected_gemini);
     }
 }

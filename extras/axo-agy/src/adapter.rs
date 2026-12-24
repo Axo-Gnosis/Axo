@@ -108,15 +108,16 @@ impl AcpAdapter for AgyAdapter {
     ) -> Result<AcpLaunchSpec, axo::Error> {
         let opts = &self.agy.inner().opts;
         let resolved = self.agy.binary().await?;
-        let staged = plugin::stage(
+        let staged = plugin::stage_for(
             &opts.data_dir,
+            opts.credentials,
             opts.hook_binary.as_deref(),
             &opts.builtin_policy,
         )?;
         plugin::prune_logs(&staged.gemini_dir, LOG_KEEP_COUNT);
 
         let mut env = BTreeMap::new();
-        for (key, value) in &opts.env {
+        for (key, value) in &self.agy.inner().env_overrides {
             if let (Some(k), Some(v)) = (key.to_str(), value.to_str()) {
                 env.insert(k.to_owned(), v.to_owned());
             }

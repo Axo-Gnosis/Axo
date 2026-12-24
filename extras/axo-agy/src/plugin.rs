@@ -14,6 +14,7 @@ use axo_acp::BuiltinToolPolicy;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::agy::Credentials;
 use crate::binary::{hex_lower, temp_suffix};
 use crate::error::Error;
 
@@ -46,17 +47,31 @@ pub(crate) struct BaseStage {
     pub gemini_dir: PathBuf,
     pub empty_ws: PathBuf,
     pub plugin_dir: PathBuf,
+    /// Isolated home directory staged for [`Credentials::Separate`].
+    pub auth_home: Option<PathBuf>,
 }
 
 /// Stages the isolated `--gemini-dir` layout (`plugin.json`, `agents/axo.md`,
 /// `agents/axo-search.md`, `agents/axo-complete.md`, and `empty-ws/`) without staging
 /// `axo-agy-hook` or `hooks.json`.
+///
+/// Under [`Credentials::Separate`], stages a private `home/` directory inside `data_dir` and
+/// roots `--gemini-dir` at `home/.gemini` so `agy login` / `usage` / `models` (which read
+/// `$HOME/.gemini`) and `agy acp --gemini-dir` share one isolated directory.
 pub(crate) fn stage_base(
     data_dir: &Path,
+    credentials: Credentials,
     builtin_policy: &BuiltinToolPolicy,
 ) -> Result<BaseStage, Error> {
     let abs_root = absolutize(data_dir)?;
-    let gemini_dir = abs_root.join("gemini");
+    let (auth_home, gemini_dir) = match credentials {
+        Credentials::Shared => (None, abs_root.join("gemini")),
+        Credentials::Separate => {
+            let home = stage_auth_home(&abs_root.join("home"))?;
+            let gemini_dir = home.join(".gemini");
+            (Some(home), gemini_dir)
+        }
+    };
     let empty_ws = abs_root.join("empty-ws");
     let plugin_dir = gemini_dir.join("config").join("plugins").join(PLUGIN_NAME);
     let agents_dir = plugin_dir.join("agents");
@@ -94,7 +109,21 @@ pub(crate) fn stage_base(
         gemini_dir,
         empty_ws,
         plugin_dir,
+        auth_home,
     })
+}
+
+fn stage_auth_home(home: &Path) -> Result<PathBuf, Error> {
+    fs::create_dir_all(home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::create_dir_all(home.join(".config"))?;
+    fs::create_dir_all(home.join(".local").join("share"))?;
+    fs::create_dir_all(home.join(".cache"))?;
+    Ok(fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()))
 }
 
 /// Stages the full isolated `--gemini-dir` and `axo-bridge` plugin, including a real
@@ -104,7 +133,16 @@ pub fn stage(
     hook_binary: Option<&Path>,
     builtin_policy: &BuiltinToolPolicy,
 ) -> Result<StagedPlugin, Error> {
-    let base = stage_base(data_dir, builtin_policy)?;
+    stage_for(data_dir, Credentials::Shared, hook_binary, builtin_policy)
+}
+
+pub(crate) fn stage_for(
+    data_dir: &Path,
+    credentials: Credentials,
+    hook_binary: Option<&Path>,
+    builtin_policy: &BuiltinToolPolicy,
+) -> Result<StagedPlugin, Error> {
+    let base = stage_base(data_dir, credentials, builtin_policy)?;
     let src_hook = resolve_hook_binary(hook_binary)?;
     let dest_hook = stage_hook_binary(&src_hook, &base.plugin_dir)?;
 
@@ -599,7 +637,12 @@ mod tests {
     #[test]
     fn stage_base_writes_axo_complete_profile() {
         let dir = tempfile::tempdir().unwrap();
-        let base = stage_base(dir.path(), &BuiltinToolPolicy::BlockAll).unwrap();
+        let base = stage_base(
+            dir.path(),
+            Credentials::Shared,
+            &BuiltinToolPolicy::BlockAll,
+        )
+        .unwrap();
         let md = fs::read_to_string(base.plugin_dir.join("agents/axo-complete.md")).unwrap();
         assert!(md.contains("name: axo-complete\n"));
         assert!(md.contains("description: axo managed toolless Antigravity completion agent\n"));
