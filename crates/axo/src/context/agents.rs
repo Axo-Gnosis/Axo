@@ -516,10 +516,10 @@ fn validate_agent(spec: &mut AgentSpec, warn: &mut dyn FnMut(String)) -> bool {
 }
 
 pub(crate) fn member_name_problem(name: &str) -> Option<String> {
-    name_problems(name)
-        .into_iter()
-        .next()
-        .or_else(|| (name == "parent").then(|| "member name \"parent\" is reserved".into()))
+    name_problems(name).into_iter().next().or_else(|| {
+        matches!(name, "parent" | "team" | "all" | "main" | "board")
+            .then(|| format!("member name \"{name}\" is reserved"))
+    })
 }
 
 fn team_problem(team: &TeamSpec, agents: &IndexMap<String, RunAs>) -> Option<String> {

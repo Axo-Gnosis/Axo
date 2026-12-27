@@ -56,13 +56,13 @@ pub struct DirScheme {
 }
 
 impl DirScheme {
-    /// Writable scratch files belonging to one session.
+    /// Writable scratch files shared by a root session and its subagents.
     pub(crate) fn local(root: PathBuf) -> Self {
         Self {
             name: "local".into(),
             root,
             writable: true,
-            doc: "`local://<path>`: this session's scratch files (plans, notes); writable; list them with `find` and `path: \"local://\"`.",
+            doc: "`local://<path>`: scratch files shared across this session and its subagents (plans, notes); writable; list them with `find` and `path: \"local://\"`.",
         }
     }
 

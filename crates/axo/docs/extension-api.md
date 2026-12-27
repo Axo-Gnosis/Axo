@@ -25,7 +25,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | agents |  | Agent and team definitions in force now. |
 | diagnostics |  | Start-time context, skill, prompt, and scheme diagnostics, also logged as warnings. |
 | jobs |  | The background jobs read proc:// lists (promoted, retained and rebuilt, finished ones included), ascending. |
-| killJob | id | Stops job id (bg_N or agent_N), reporting whether it was running. |
+| killJob | id | Stops job id (bg_N or agent_N) or every running member of team_N, reporting whether anything was running. |
 | commandJobs | callId | The job ids of the commands a tool call started, oldest first, foreground commands included. |
 | background | callId | Requests promotion of each foreground command or script the call started. Work that finishes first stays foreground. |
 | tools |  | The tools this session exposes: direct ones in prompt order, then deferred catalog entries. Reading it promotes nothing. |
@@ -52,7 +52,10 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | contextUsage |  | The current estimated context size and effective compaction limits. |
 | isRunning |  | Whether a run, maintenance or navigation currently owns the session. Observing idle does not reserve it against future submissions or background wakes. |
 | treeUsage |  | This session's own recorded spend plus every descendant's, maintenance included; SessionEvent::TreeUsage reports changes. |
+| coordinationSnapshot | limit? | Snapshot of the session tree's coordination board and participants (resolved through root). |
+| coordinationHistory | beforeSeq?, limit | Paginated history of the unified coordination feed (resolved through root). |
 | withdraw | submissionId | Takes a queued steer or follow-up back before it is delivered and returns it for the host to edit and resubmit. Error::NotQueued once it was delivered or withdrawn. |
+| promote | submissionId | Promotes a queued follow-up to a steer in place, preserving its original parts, keywords, host metadata, and provenance (so promoting an agent or Board message does not turn it into a new user side-chat). Returns Error::NotQueued if already delivered or withdrawn; no-ops if the submission is already queued as a steer. |
 | resumeWakes |  | Lifts the pause a Stop or a failed run left and, on an idle session, starts a run with the held steers or follow-ups, else with pending job results and mail. |
 | prompt | input | Expands a /skill args invocation, saves the submission with caller provenance, and runs the prompt; returns when the run settles. |
 | promptWith | request | prompt, deduplicated by request_id, recording caller provenance. |
@@ -86,7 +89,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | fileLedger |  | Read-only copy of recorded full-file hashes, keyed by canonical file path. |
 | squashChanges | changes | The net change per file across changes, re-diffed from this session's blobs. |
 | reloadExecEnv |  | Drops the cached project environment and resolves it again now. When its prompt note or the date changed, the prompt diff reaches the model before its next request. |
-| send | to, message, steer | Routes exactly like the model's send: owned child id, teammate name, or parent. The receipt identifies the saved submission or parent result message. |
+| send | to, message, steer, wake? | Routes like the model's send: owned child id, teammate name, parent, team channel (team_N / team), or session Board (all). The receipt identifies the saved submission(s) or parent result message. |
+| broadcast | text, wake? | Posts a user message to the session Board (or a targeted team/agents). |
 | side | request | Asks the model one thing about this session without adding to its conversation. Works while a run is active and never interrupts it. Dropping the future, shutdown or dropping the session cancels the request; its usage is still recorded. |
 | cancelSide | id | Cancels a running side request, reporting whether one had this id. |
 | collectChanges | scope | Collects and squashes file changes across this session and its descendants for scope. |
@@ -108,6 +112,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | SESSION_CORE::parse_command | nested result; the wire method flattens it |
 | SESSION_CORE::shutdown | lifecycle belongs to the host |
 | SESSION_EVENTS::subscribe | live receiver; the bridge serves session.subscribe |
+| SESSION_EVENTS::subscribe_coordination | live receiver; bridge serves coordination events |
 | SESSION_EVENTS::attach | returns a live receiver; use entries, live and subscribe |
 | SESSION_REGISTRATIONS::set_commands | replaces the host's own registrations; extensions register through their manifest |
 | SESSION_REGISTRATIONS::set_section | edits the host's own registrations; extensions register through their manifest |

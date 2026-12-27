@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axo::{
-    AgentSpec, Entry, Error, InlineSpec, JobInfo, JobKind, JobStatus, RecoveryPolicy, SessionEvent,
+    AgentSpec, Entry, Error, JobInfo, JobKind, JobStatus, RecoveryPolicy, SessionEvent,
     SessionOptions, SessionTools, SpawnContext, SpawnDecision, SpawnHook, SpawnRequest,
     ToolFactory,
 };
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::testing::{RecordedRequest, reply_text, reply_tool_calls};
 use axo_ai::{AssistantBlock, Message, ScriptedTurn, Usage, UserBlock};
-use common::{delivered, entry, journal, only, options, request, runs_ended, until, within};
+use common::{Gated, delivered, entry, journal, only, options, request, runs_ended, until, within};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 
@@ -53,11 +53,8 @@ async fn spawned_child_delivers_once_and_parks() {
     let mut events = parent.attach(None).await.events;
     let handle = parent
         .spawn(SpawnRequest {
-            spec: Some(InlineSpec {
-                prompt: "You check things.".into(),
-                tools: Some(vec!["read".into()]),
-                ..Default::default()
-            }),
+            instructions: Some("You check things.".into()),
+            tools: Some(vec!["read".into()]),
             ..request("check")
         })
         .await
@@ -78,6 +75,7 @@ async fn spawned_child_delivers_once_and_parks() {
                         resident,
                         progress,
                         unread_mail,
+                        stopped: _,
                         tree_usage: _,
                     } = kind
                     else {
@@ -349,10 +347,7 @@ async fn child_finishing_while_parent_closed_is_reconciled() {
     let path = parent.path().to_path_buf();
     let handle = parent
         .spawn(SpawnRequest {
-            spec: Some(InlineSpec {
-                tools: Some(vec!["gate".into()]),
-                ..Default::default()
-            }),
+            tools: Some(vec!["gate".into()]),
             ..request("wait for the gate")
         })
         .await
@@ -450,7 +445,7 @@ async fn adoption_and_lookup_share_one_parked_child_revival() {
     let spawn = ScriptedTurn::Reply(reply_tool_calls(&[(
         "s1",
         "spawn",
-        json!({"spec": {"prompt": "You check."}, "task": "check", "model": "test/child"}),
+        json!({"instructions": "You check.", "task": "check", "model": "test/child"}),
     )]));
     let api = Arc::new(axo_ai::ScriptedApi::new(vec![
         spawn.clone(),
@@ -550,7 +545,11 @@ async fn adoption_and_lookup_share_one_parked_child_revival() {
     });
     let result = &lines[admission + 1 + adoption];
     assert_eq!(result["message"]["isError"], false);
-    assert!(common::message_text(result).starts_with("Spawned agent_1."));
+    assert!(
+        common::message_text(result).starts_with("Spawned agent_1"),
+        "{}",
+        common::message_text(result)
+    );
     let end = only(&lines, "resumed child result", |v| v["type"] == "job_end");
     assert_eq!(lines[end]["jobId"], "agent_1");
     assert_eq!(lines[end]["runId"], run_id);
@@ -739,7 +738,13 @@ async fn turn_budget_wraps_up_and_flags_partial() {
         lines[delivery]["message"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("(partial: turn budget exhausted)")
+            .contains("paused at")
+    );
+    assert!(
+        lines[delivery]["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("use `send` to continue")
     );
     parent.shutdown().await;
 }
@@ -819,10 +824,7 @@ async fn queued_children_publish_running_and_per_run_usage() {
         .await
         .unwrap();
     let spawn = |task| SpawnRequest {
-        spec: Some(InlineSpec {
-            tools: Some(vec!["gate".into(), "read".into()]),
-            ..Default::default()
-        }),
+        tools: Some(vec!["gate".into(), "read".into()]),
         ..request(task)
     };
     let first = parent.spawn(spawn("first")).await.unwrap();
@@ -860,7 +862,8 @@ async fn queued_children_publish_running_and_per_run_usage() {
                     // The first live tool row is the read; the gate keeps the run open.
                     if !progress.tools.is_empty() {
                         assert!(running);
-                        assert_eq!(progress.tools, ["read"]);
+                        assert_eq!(progress.tools.len(), 1);
+                        assert_eq!(progress.tools[0].name, "read");
                         break;
                     }
                 }
@@ -1206,12 +1209,13 @@ async fn steer_right_after_spawn_keeps_the_task_first() {
         .lane("child", vec![ScriptedTurn::Reply(reply_text("done")); 4]);
     let parent = host.axo.create_session(options(dir.path())).await.unwrap();
     let handle = parent.spawn(request("the task")).await.unwrap();
-    let sent = parent.send(&handle.job, "extra", true).await.unwrap();
-    assert_eq!(sent.session_id, handle.session.id());
-    assert_eq!(sent.kind, axo::SendKind::Steer);
-    let axo::SendIdentity::Submission(id) = sent.receipt else {
-        panic!("child steer must identify its durable submission");
-    };
+    let sent = parent.send(&handle.job, "extra", true, None).await.unwrap();
+    assert_eq!(sent.deliveries.len(), 1);
+    assert_eq!(sent.deliveries[0].session_id, handle.session.id());
+    let id = sent.deliveries[0]
+        .submission_id
+        .clone()
+        .expect("child steer must identify its durable submission");
     let lines = journal(&handle.session);
     let submitted = only(&lines, "routed steer", |v| {
         v["type"] == "submission" && v["submissionId"] == id
@@ -1225,25 +1229,28 @@ async fn steer_right_after_spawn_keeps_the_task_first() {
         .find(|r| r.model.id == "child")
         .expect("a child request");
     assert!(request_text(first).contains("the task"));
-    let sent = parent.send(&handle.job, "follow-up", false).await.unwrap();
-    assert_eq!(sent.kind, axo::SendKind::FollowUp);
-    let axo::SendIdentity::Submission(id) = sent.receipt else {
-        panic!("child follow-up must identify its durable submission");
-    };
-    let lines = journal(&handle.session);
-    let submitted = only(&lines, "routed follow-up", |v| v["submissionId"] == id);
-    assert_eq!(lines[submitted]["provenance"]["sessionId"], parent.id());
-    assert_eq!(lines[submitted]["provenance"]["route"], "followUp");
-    let sent = handle
-        .session
-        .send("parent", "a note", false)
+    let sent = parent
+        .send(&handle.job, "mail-msg", false, None)
         .await
         .unwrap();
-    assert_eq!(sent.session_id, parent.id());
-    assert_eq!(sent.kind, axo::SendKind::Note);
-    let axo::SendIdentity::Message(id) = sent.receipt else {
-        panic!("parent note must identify its durable result message");
-    };
+    let id = sent.deliveries[0]
+        .submission_id
+        .clone()
+        .expect("child mail must identify its durable submission");
+    let lines = journal(&handle.session);
+    let submitted = only(&lines, "routed mail", |v| v["submissionId"] == id);
+    assert_eq!(lines[submitted]["provenance"]["sessionId"], parent.id());
+    assert_eq!(lines[submitted]["provenance"]["route"], "mail");
+    let sent = handle
+        .session
+        .send("parent", "a note", false, None)
+        .await
+        .unwrap();
+    assert_eq!(sent.deliveries[0].session_id, parent.id());
+    let id = sent.deliveries[0]
+        .message_ref
+        .clone()
+        .expect("parent note must identify its durable result message");
     let lines = journal(&parent);
     let note = only(&lines, "routed note", |v| {
         v["type"] == "job_end" && v["jobId"] == id
@@ -1360,4 +1367,145 @@ async fn bash_view_attaches_nested_context() {
     let second = common::tool_text(&entries, "v2");
     assert!(!second.contains("SUB RULES"), "attached once: {second}");
     session.shutdown().await;
+}
+
+#[tokio::test]
+async fn promote_preserves_provenance_rekeys_receipt_and_avoids_root_side_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"a"}]),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("parent ok")); 4],
+    )
+    .await;
+    let gate = Gated::new();
+    host.api.lane(
+        "a",
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[("ga", "gate", json!({}))])),
+            ScriptedTurn::Reply(reply_text("child finished with steer")),
+        ],
+    );
+
+    let mut opts = common::team_options(dir.path());
+    opts.host.tools.push(gate.tool());
+    let parent = host.axo.create_session(opts).await.unwrap();
+    let child = parent
+        .spawn(axo::SpawnRequest {
+            name: Some("worker".into()),
+            agent: Some("alpha".into()),
+            task: "work".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    within(gate.started.notified()).await;
+    // Queue a user follow-up while the child is paused in gate, then promote it to a steer.
+    within(child.session.follow_up("please switch direction"))
+        .await
+        .unwrap();
+    let queued = child.session.attach(Some(u64::MAX)).await.live.queued;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].kind, axo::store::SubmissionKind::FollowUp);
+    let old_id = queued[0].submission_id.clone();
+    let orig_provenance = queued[0].provenance.clone();
+
+    // Count side-activity notes recorded on parent from the original follow_up, then promote.
+    let parent_before = journal(&parent)
+        .iter()
+        .filter(|v| v["type"] == "submission" && v["kind"] == "quiet")
+        .count();
+    within(child.session.promote(&old_id)).await.unwrap();
+    let queued_after = child.session.attach(Some(u64::MAX)).await.live.queued;
+    assert_eq!(queued_after.len(), 1);
+    assert_eq!(queued_after[0].kind, axo::store::SubmissionKind::Steer);
+    assert_eq!(queued_after[0].provenance, orig_provenance);
+
+    let parent_after = journal(&parent)
+        .iter()
+        .filter(|v| v["type"] == "submission" && v["kind"] == "quiet")
+        .count();
+    assert_eq!(
+        parent_after, parent_before,
+        "promote must not inject a duplicate [Side activity] quiet note into parent"
+    );
+
+    gate.release.notify_one();
+    common::runs_ended(&child.session, 1).await;
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn admit_child_preserves_stopped_exit_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"a"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[
+                ("sp", "spawn", json!({"agent": "alpha", "task": "hold"})),
+                ("pg", "gate", json!({})),
+            ])),
+            ScriptedTurn::Reply(reply_text("parent done")),
+        ],
+    )
+    .await;
+    let parent_gate = Gated::new();
+    let child_gate = Gated::new();
+    host.api.lane(
+        "a",
+        vec![ScriptedTurn::Reply(reply_tool_calls(&[(
+            "cg",
+            "child_gate",
+            json!({}),
+        )]))],
+    );
+
+    let mut opts = common::team_options(dir.path());
+    opts.host.tools.push(parent_gate.tool());
+    opts.host.tools.push(child_gate.sequential("child_gate"));
+    let parent = std::sync::Arc::new(host.axo.create_session(opts).await.unwrap());
+
+    let run = tokio::spawn({
+        let parent = parent.clone();
+        async move { parent.prompt("go").await }
+    });
+    within(parent_gate.started.notified()).await;
+    within(child_gate.started.notified()).await;
+
+    // Abort the child directly while its spawn tool call is still pending admission (sibling gate is
+    // running), so its stopped JobMessage is held and later journaled by `admit_child`.
+    let child_id = parent
+        .coordination_snapshot(Some(10))
+        .unwrap()
+        .participants
+        .into_iter()
+        .find(|p| p.parent_session_id.as_deref() == Some(parent.id()))
+        .expect("child participant")
+        .session_id;
+    let child = within(host.axo.session(&child_id)).await.unwrap();
+    child.abort();
+    until(|| !child.is_running()).await;
+    drop(child);
+
+    parent_gate.release.notify_one();
+    within(run).await.unwrap().unwrap();
+    let parent_path = parent.path().to_path_buf();
+    parent.shutdown().await;
+    drop(parent);
+
+    // Reloading from disk must still report `stopped: true` because `admit_child` wrote `exit: Aborted`.
+    let (header, entries) = host.axo.open_session_read(&parent_path).await.unwrap();
+    let jobs = axo::jobs_from_entries(&header, &entries);
+    let row = jobs
+        .into_iter()
+        .find(|j| j.id == "agent_1")
+        .expect("reloaded agent_1");
+    assert!(
+        matches!(row.kind, axo::JobKind::Child { stopped: true, .. }),
+        "admit_child must persist Aborted exit so reload preserves stopped: {row:?}"
+    );
 }

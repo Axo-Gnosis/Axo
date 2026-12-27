@@ -788,6 +788,13 @@ impl Axo {
             skills,
             ..Default::default()
         }));
+        let local_base = match &header.spawn {
+            Some(spawn) => self
+                .child_root(&header.cwd, &spawn.parent_session_id)
+                .await
+                .unwrap_or_else(|| path.to_path_buf()),
+            None => path.to_path_buf(),
+        };
         let (schemes, diagnostics, _) = session_schemes(
             self.docs_dir().as_deref(),
             &self.name,
@@ -796,6 +803,7 @@ impl Axo {
                 session_dir: path.with_extension(""),
                 cwd: header.cwd,
             },
+            local_base.with_extension("").join("local"),
             host,
             None,
             definitions,
@@ -1035,6 +1043,7 @@ impl Axo {
                 sessions: self.sessions.clone(),
                 run_slots,
                 docs: None,
+                local_dir: None,
             }),
             layers,
             merged: (resolved, merge_diagnostics),

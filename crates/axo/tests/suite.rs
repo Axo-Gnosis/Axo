@@ -10,6 +10,7 @@ mod codemode;
 mod commands;
 mod compaction;
 mod compaction_limits;
+mod coordination;
 mod deferred;
 mod definitions;
 mod driver;

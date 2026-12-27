@@ -1,7 +1,7 @@
 //! Live and parked child sessions, and registries through which they report results.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use super::coordination_log::CoordinationLog;
 use super::delivery::Activity;
 use super::driver::{ActiveModel, SessionBackend};
 use super::spawn::child_seed;
@@ -22,21 +23,43 @@ use super::team::TeamState;
 use super::{
     Inherited, Layers, RecoveryPolicy, Registrations, Session, SessionHooks, SessionSetup, journal,
 };
+use crate::coordination::{RecipientDelivery, RecipientStatus, Sender};
 use crate::error::Error;
 use crate::jobs::child::{ended_runs, run_message};
 use crate::jobs::{ChildRef, JobRegistry};
 use crate::recovery::needs_recovery;
-use crate::store::{SeqEntry, SessionStore, SpawnLink, TeamLink, project};
+use crate::store::{Entry, RosterEntry, SeqEntry, SessionStore, SpawnLink, TeamLink, project};
 use crate::tools::output::{YIELD, YieldState};
 
-/// Every child session this process knows, live or parked, plus every open session's registry (children deliver through it).
+/// Cached team roster derived from child slots or open sessions.
+#[derive(Clone)]
+pub(crate) struct TeamRosterRecord {
+    pub(crate) owner_session_id: String,
+    pub(crate) team_id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) roster: Vec<RosterEntry>,
+}
+
+pub(crate) enum OwnedTeam {
+    None,
+    One(TeamRosterRecord),
+    Many(Vec<String>),
+}
+
 #[derive(Default)]
-pub(crate) struct SessionTable {
-    slots: Mutex<HashMap<String, Slot>>,
-    registries: Mutex<HashMap<String, Weak<JobRegistry>>>,
+struct OpenSessions {
     /// Open sessions (root or child) indexed by canonical path key, so lock-free `Axo`
     /// queries see live in-memory journal views and active status.
-    open_sessions: Mutex<HashMap<PathBuf, Weak<SessionHooks>>>,
+    by_path: HashMap<PathBuf, Weak<SessionHooks>>,
+    /// Open sessions (root or child) indexed by session id for O(1) registry/coordination/root lookups.
+    by_id: HashMap<String, Weak<SessionHooks>>,
+}
+
+/// Every child session this process knows, live or parked, plus every open session.
+#[derive(Default)]
+pub(crate) struct SessionTable {
+    open: Mutex<OpenSessions>,
+    slots: Mutex<HashMap<String, Slot>>,
     teams: Mutex<HashMap<String, Weak<TeamState>>>,
     // ponytail: one revive gate; per-id gates if revivals contend
     revive: tokio::sync::Mutex<()>,
@@ -244,6 +267,112 @@ impl SessionTable {
         team
     }
 
+    pub(crate) fn team_state(&self, parent: &str, team_id: &str) -> Option<Arc<TeamState>> {
+        let teams = self.teams.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = format!("{parent}/{team_id}");
+        teams.get(&key).and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn coordination(&self, root_id: &str) -> Option<Arc<CoordinationLog>> {
+        self.open_hooks(root_id)
+            .and_then(|hooks| hooks.coordination.clone())
+    }
+
+    pub(crate) fn descendants(&self, root_id: &str) -> Vec<String> {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, slot)| slot.seed.link.root_id() == root_id)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn roster_from_link(link: &SpawnLink) -> Option<TeamRosterRecord> {
+        let team = link.team.as_ref()?;
+        Some(TeamRosterRecord {
+            owner_session_id: link.parent_session_id.clone(),
+            team_id: team.id.clone(),
+            name: team.name.clone(),
+            roster: team.roster.clone(),
+        })
+    }
+
+    pub(crate) fn team_roster(
+        &self,
+        owner_session_id: &str,
+        team_id: &str,
+    ) -> Option<TeamRosterRecord> {
+        {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in slots.values() {
+                if slot.seed.link.parent_session_id == owner_session_id
+                    && slot
+                        .seed
+                        .link
+                        .team
+                        .as_ref()
+                        .is_some_and(|team| team.id == team_id)
+                {
+                    return Self::roster_from_link(&slot.seed.link);
+                }
+            }
+        }
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        for weak in open.by_id.values() {
+            if let Some(hooks) = weak.upgrade()
+                && let Some(child) = &hooks.child
+                && child.link.parent_session_id == owner_session_id
+                && child
+                    .link
+                    .team
+                    .as_ref()
+                    .is_some_and(|team| team.id == team_id)
+            {
+                return Self::roster_from_link(&child.link);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn owned_team_rosters(&self, owner_session_id: &str) -> Vec<TeamRosterRecord> {
+        let mut by_id: HashMap<String, TeamRosterRecord> = HashMap::new();
+        {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in slots.values() {
+                if slot.seed.link.parent_session_id == owner_session_id
+                    && let Some(record) = Self::roster_from_link(&slot.seed.link)
+                {
+                    by_id.entry(record.team_id.clone()).or_insert(record);
+                }
+            }
+        }
+        {
+            let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            for weak in open.by_id.values() {
+                if let Some(hooks) = weak.upgrade()
+                    && let Some(child) = &hooks.child
+                    && child.link.parent_session_id == owner_session_id
+                    && let Some(record) = Self::roster_from_link(&child.link)
+                {
+                    by_id.entry(record.team_id.clone()).or_insert(record);
+                }
+            }
+        }
+        let mut rosters: Vec<TeamRosterRecord> = by_id.into_values().collect();
+        rosters.sort_by(|a, b| a.team_id.cmp(&b.team_id));
+        rosters
+    }
+
+    pub(crate) fn resolve_owned_team(&self, owner_session_id: &str) -> OwnedTeam {
+        let mut owned = self.owned_team_rosters(owner_session_id);
+        match owned.len() {
+            0 => OwnedTeam::None,
+            1 => OwnedTeam::One(owned.remove(0)),
+            _ => OwnedTeam::Many(owned.into_iter().map(|r| r.team_id).collect()),
+        }
+    }
+
     fn finish_park(&self, id: &str, parked: Option<(Arc<Session>, String)>) {
         if let Some((session, parent)) = parked {
             if let Some(parent) = self.registry(&parent) {
@@ -272,54 +401,48 @@ impl SessionTable {
         drop(removed);
     }
 
-    pub(crate) fn register(&self, session_id: String, registry: Weak<JobRegistry>) {
-        self.registries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(session_id, registry);
-    }
-
-    pub(crate) fn unregister(&self, session_id: &str, registry: &Arc<JobRegistry>) {
-        let mut registries = self
-            .registries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if registries
-            .get(session_id)
-            .is_some_and(|registered| registered.ptr_eq(&Arc::downgrade(registry)))
-        {
-            registries.remove(session_id);
-        }
-    }
-
     pub(crate) fn registry(&self, session_id: &str) -> Option<Arc<JobRegistry>> {
-        self.registries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(session_id)
-            .and_then(Weak::upgrade)
+        self.open_hooks(session_id)
+            .map(|hooks| hooks.tools.runner.jobs.clone())
     }
 
     pub(crate) fn register_open(&self, canonical_path: PathBuf, hooks: Weak<SessionHooks>) {
-        let mut open = self
-            .open_sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        open.retain(|_, weak| weak.strong_count() > 0);
-        open.insert(canonical_path, hooks);
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.by_id.retain(|_, weak| weak.strong_count() > 0);
+        open.by_path.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(strong) = hooks.upgrade() {
+            open.by_id
+                .insert(strong.session_id.clone(), Arc::downgrade(&strong));
+        }
+        open.by_path.insert(canonical_path, hooks);
     }
 
     pub(crate) fn unregister_open(&self, canonical_path: &Path, hooks: &Arc<SessionHooks>) {
-        let mut open = self
-            .open_sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let weak = Arc::downgrade(hooks);
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if open
+            .by_path
             .get(canonical_path)
-            .is_some_and(|registered| registered.ptr_eq(&Arc::downgrade(hooks)))
+            .is_some_and(|registered| registered.ptr_eq(&weak))
         {
-            open.remove(canonical_path);
+            open.by_path.remove(canonical_path);
         }
+        if open
+            .by_id
+            .get(&hooks.session_id)
+            .is_some_and(|registered| registered.ptr_eq(&weak))
+        {
+            open.by_id.remove(&hooks.session_id);
+        }
+    }
+
+    pub(crate) fn open_hooks(&self, session_id: &str) -> Option<Arc<SessionHooks>> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_id
+            .get(session_id)
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) async fn open_session(&self, path: &Path) -> Option<Arc<SessionHooks>> {
@@ -327,9 +450,10 @@ impl SessionTable {
         let key = tokio::task::spawn_blocking(move || crate::tools::file_key(&path))
             .await
             .ok()?;
-        self.open_sessions
+        self.open
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .by_path
             .get(&key)
             .and_then(Weak::upgrade)
     }
@@ -340,7 +464,7 @@ impl SessionTable {
         Reconciling(self.clone())
     }
 
-    fn seed_of(&self, id: &str) -> Option<Arc<ChildSeed>> {
+    pub(crate) fn seed_of(&self, id: &str) -> Option<Arc<ChildSeed>> {
         self.slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -391,6 +515,12 @@ impl SessionTable {
         if let Some(session) = self.pin(id) {
             return Ok(session);
         }
+        let _revive_guard = seed
+            .link
+            .team
+            .as_ref()
+            .and_then(|team| self.team_state(&seed.link.parent_session_id, &team.id))
+            .map(|team_state| team_state.begin_revive(id));
         let session = revive(&seed).await?;
         self.insert_live(id.to_owned(), seed, session.clone());
         Ok(session)
@@ -523,6 +653,23 @@ pub(super) struct ChildState {
     pub(super) output: Option<Arc<YieldState>>,
     pub(super) team: Option<Arc<TeamState>>,
     pub(super) first_slot: Mutex<Option<oneshot::Receiver<OwnedSemaphorePermit>>>,
+    pub(super) active_slot: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl ChildState {
+    pub(super) fn set_active_slot(&self, permit: Option<OwnedSemaphorePermit>) {
+        *self
+            .active_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = permit;
+    }
+
+    pub(super) fn take_active_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.active_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 pub(super) struct TurnBudget {
@@ -600,20 +747,67 @@ pub(super) async fn park_when_idle(
     }
 }
 
+pub(super) fn consumed_submissions(entries: &[SeqEntry]) -> HashSet<String> {
+    entries
+        .iter()
+        .filter_map(|seq| match &*seq.entry {
+            Entry::Message {
+                submission_id: Some(id),
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Reports each ended run of `entries` the parent has no result for yet.
 async fn report_runs(
-    jobs: &JobRegistry,
+    parent_hooks: &SessionHooks,
     child_id: &str,
     entries: &[SeqEntry],
     output: Option<&Value>,
 ) -> Result<(), Error> {
+    let jobs = &parent_hooks.tools.runner.jobs;
     let reported = jobs.reported_runs(child_id);
     for run_id in ended_runs(entries) {
-        if reported.contains(&run_id) {
+        if reported.contains(&run_id)
+            || super::run::run_origin(entries, &run_id, &parent_hooks.session_id)
+                != super::run::RunOrigin::Parent
+        {
             continue;
         }
         if let Some(message) = run_message(entries, &run_id, output) {
-            jobs.child_message(child_id, message, false).await?;
+            let text = message.text.clone();
+            if let Some(msg_ref) = jobs.child_message(child_id, message, false).await?
+                && let Some(log) = parent_hooks.coordination_log()
+            {
+                let ref_id = msg_ref.to_string();
+                let job_id = msg_ref.job.to_string();
+                let label = log.label_of(child_id, &job_id);
+                let parent_fallback = if parent_hooks.child.is_none() {
+                    "main"
+                } else {
+                    "parent"
+                };
+                let parent_label = log.label_of(&parent_hooks.session_id, parent_fallback);
+                parent_hooks.record_child_result(
+                    &log,
+                    Sender::Agent {
+                        session_id: child_id.to_owned(),
+                        job_id: Some(job_id),
+                        label,
+                    },
+                    ref_id.clone(),
+                    text,
+                    Some(RecipientDelivery {
+                        session_id: parent_hooks.session_id.clone(),
+                        label: parent_label,
+                        submission_id: None,
+                        message_ref: Some(ref_id),
+                        status: RecipientStatus::Queued,
+                    }),
+                );
+            }
         }
     }
     Ok(())
@@ -658,23 +852,27 @@ impl SessionHooks {
 
     async fn try_reconcile_child(&self, child: &ChildRef) -> Result<(), Error> {
         let child_id = &child.session_id;
-        let jobs = &self.tools.runner.jobs;
         let sessions = &self.inherited.sessions;
         let log = sessions
             .child_log(&*self.inherited.store, child_id, &child.path)
             .await?;
-        report_runs(jobs, child_id, log.entries(), log.output_schema()).await?;
+        report_runs(self, child_id, log.entries(), log.output_schema()).await?;
         if log.live.is_some() {
             return Ok(());
         }
         let recover = needs_recovery(log.entries());
-        let Some(link) = log.link else {
+        let Some(ref link) = log.link else {
             warn!(%child_id, "child session has no spawn link");
             return Ok(());
         };
+        let consumed = if recover {
+            Default::default()
+        } else {
+            consumed_submissions(log.entries())
+        };
         sessions.seed(
             child_id.clone(),
-            Arc::new(child_seed(self, child.path.clone(), link)),
+            Arc::new(child_seed(self, child.path.clone(), link.clone())),
         );
         if recover {
             let child = sessions.session(child_id).await?;
@@ -683,7 +881,9 @@ impl SessionHooks {
             let output = child
                 .spawn_link()
                 .and_then(|link| link.spec.output.as_ref());
-            report_runs(jobs, child_id, &view.entries, output).await?;
+            report_runs(self, child_id, &view.entries, output).await?;
+        } else if let Some(coord_log) = self.coordination_log() {
+            coord_log.settle_session_pending(child_id, &consumed, &HashSet::new());
         }
         Ok(())
     }

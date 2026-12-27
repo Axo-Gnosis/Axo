@@ -118,7 +118,8 @@ fn candidate<'a>(word: &'a str, schemes: &Schemes) -> Option<(&'a str, SchemeUrl
             }
             (word, false)
         };
-    if let Some(url) = schemes.exact(text).filter(|url| !url.path.is_empty()) {
+    let accepts_url = |url: &SchemeUrl| !url.path.is_empty() || url.scheme == "local";
+    if let Some(url) = schemes.exact(text).filter(accepts_url) {
         return Some(("", url, quoted));
     }
     let (name, value) = text.split_once('=')?;
@@ -134,7 +135,7 @@ fn candidate<'a>(word: &'a str, schemes: &Schemes) -> Option<(&'a str, SchemeUrl
     {
         return None;
     }
-    let url = schemes.exact(value).filter(|url| !url.path.is_empty())?;
+    let url = schemes.exact(value).filter(accepts_url)?;
     Some((&text[..name.len() + 1], url, quoted))
 }
 
@@ -503,7 +504,8 @@ mod tests {
                 "curl https://x/?next=local://a",
                 Ok("curl https://x/?next=local://a"),
             ),
-            ("ls local://", Ok("ls local://")),
+            ("ls local://", Ok("ls /L")),
+            ("ls vv://", Ok("ls vv://")),
             ("echo x > artifact://0", Err("artifact://0 is read-only")),
             (
                 "cat vv://thing",

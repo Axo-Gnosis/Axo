@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -417,7 +417,26 @@ fn install(
         let path = side_path(archive, &name, sessions)?;
         fs::create_dir_all(path.parent().unwrap()).map_err(|err| io_error(&path, err))?;
         let mut out = File::create_new(&path).map_err(|err| io_error(&path, err))?;
-        io::copy(&mut file, &mut out).map_err(|err| io_error(&path, err))?;
+        if name
+            == Path::new("files")
+                .join(&root)
+                .join(crate::session::coordination_log::COORDINATION_FILE)
+        {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|err| io_error(&path, err))?;
+            let remapped =
+                crate::session::coordination_log::remap_coordination_jsonl(&bytes, |id| {
+                    sessions
+                        .get(id)
+                        .map(|session| session.id.clone())
+                        .unwrap_or_else(|| id.to_owned())
+                })?;
+            out.write_all(&remapped)
+                .map_err(|err| io_error(&path, err))?;
+        } else {
+            io::copy(&mut file, &mut out).map_err(|err| io_error(&path, err))?;
+        }
     }
     // Read through the gzip trailer so a truncated stream or bad checksum fails the install.
     io::copy(&mut tar.into_inner(), &mut io::sink()).map_err(bad)?;
@@ -461,6 +480,9 @@ impl Map<'_> {
             .get(&spawn.parent_session_id)
             .ok_or_else(|| invalid(archive, "missing spawn parent"))?;
         spawn.parent_session_id.clone_from(&parent.id);
+        if !spawn.root_session_id.is_empty() {
+            self.id(&mut spawn.root_session_id);
+        }
         if let Some(team) = &mut spawn.team {
             for member in &mut team.roster {
                 self.id(&mut member.session_id);
@@ -535,8 +557,27 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
         Entry::Submission {
             parts, provenance, ..
         } => {
-            if let Some(SubmissionProvenance::Agent { session_id, .. }) = provenance {
-                map.id(session_id);
+            match provenance {
+                Some(SubmissionProvenance::Agent {
+                    session_id, room, ..
+                }) => {
+                    map.id(session_id);
+                    if let Some(crate::coordination::RoomScope::Team {
+                        owner_session_id, ..
+                    }) = room
+                    {
+                        map.id(owner_session_id);
+                    }
+                }
+                Some(SubmissionProvenance::User { room, .. }) => {
+                    if let Some(crate::coordination::RoomScope::Team {
+                        owner_session_id, ..
+                    }) = room
+                    {
+                        map.id(owner_session_id);
+                    }
+                }
+                Some(SubmissionProvenance::Extension { .. }) | None => (),
             }
             for part in parts {
                 if let PromptPart::File { path } = part {

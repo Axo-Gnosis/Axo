@@ -292,11 +292,12 @@ async fn hidden_agents_stay_out_of_the_listing_but_spawn_by_name() {
                 .is_err()
         );
     }
+    // Combining a catalog agent with extra instructions and narrowed tools works; widening fails.
     assert!(
         session
             .spawn(axo::SpawnRequest {
                 agent: Some("agent://secret".into()),
-                spec: Some(axo::InlineSpec::default()),
+                tools: Some(vec!["nonexistent_tool".into()]),
                 ..common::request("Inspect.")
             })
             .await

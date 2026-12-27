@@ -380,7 +380,7 @@ pub struct PendingMidTurn {
     pub steers: Vec<QueuedMessage>,
     /// Whether `setup.selected` differs from `setup.effective`.
     pub has_setup_change: bool,
-    /// Whether pending background job results, teammate mail, or quiet messages are waiting.
+    /// Whether pending background job results or teammate mail are waiting (excludes quiet notes).
     pub has_deliveries: bool,
     /// Mode change notice text that would be emitted if setup latches now.
     pub mode_notice: Option<String>,

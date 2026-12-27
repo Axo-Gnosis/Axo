@@ -23,7 +23,7 @@ use super::driver::{DriverRun, DriverToolOutcome, RunCancel, SessionDriver};
 use super::{PendingNestedCall, SessionEvent, SessionHooks, journal};
 use crate::compaction::{self, Limits};
 use crate::error::Error;
-use crate::jobs::{ChildProgress, Receipts};
+use crate::jobs::{ChildProgress, Receipts, ToolActivity, tool_activity};
 use crate::recovery;
 use crate::store::{self, CompactionReason, Entry, EntryId, SeqEntry};
 use crate::tools::output::{MAX_YIELD_FAILURES, YIELD, YIELD_NUDGE, YieldState};
@@ -72,7 +72,6 @@ pub(super) enum RunRequest {
 }
 
 async fn acquire_child_slot(hooks: &SessionHooks) -> Option<OwnedSemaphorePermit> {
-    // ponytail: a waiting child holds its slot while its own children queue; nested trees at maxConcurrent can deadlock — release the slot while in wait if maxDepth > 1 becomes common.
     // ponytail: only a team's first runs reserve slots together; later member runs queue one by one
     let child = hooks.child.as_ref()?;
     let first_slot = child
@@ -126,6 +125,18 @@ impl Drop for RunActiveGuard {
     }
 }
 
+struct SlotGuard {
+    hooks: Arc<SessionHooks>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Some(child) = &self.hooks.child {
+            drop(child.take_active_slot());
+        }
+    }
+}
+
 async fn run_guarded(
     hooks: &Arc<SessionHooks>,
     clear_driver_run: bool,
@@ -133,7 +144,13 @@ async fn run_guarded(
     work: impl std::future::Future<Output = Result<RunOutcome, Error>>,
     after: impl FnOnce(),
 ) -> Result<RunOutcome, Error> {
-    let _slot = acquire_child_slot(hooks).await;
+    let slot = acquire_child_slot(hooks).await;
+    if let Some(child) = &hooks.child {
+        child.set_active_slot(slot);
+    }
+    let _slot_guard = SlotGuard {
+        hooks: hooks.clone(),
+    };
     hooks.run_active.store(true, Ordering::Release);
     let active = RunActiveGuard {
         hooks: hooks.clone(),
@@ -261,6 +278,93 @@ pub(super) async fn run_external_to_settle(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunOrigin {
+    /// Initial spawn task or an inter-agent `send` (including mid-run user steers on it).
+    Parent,
+    /// Started from idle by a teammate's team-channel wake; stays inside the team.
+    Peer,
+    /// Started from idle by a user message from the Board (`!agent` / `!team`).
+    UserBoard,
+    /// Started from idle by a direct user message in the child's own side-chat tab.
+    UserDirect,
+}
+
+/// Determines who initiated `run_id` from the durable journal entries of that run.
+pub(super) fn run_origin(
+    entries: &[store::SeqEntry],
+    run_id: &str,
+    parent_session_id: &str,
+) -> RunOrigin {
+    let mut first_run_seen = false;
+    let mut is_first_run = false;
+    let mut in_run = false;
+    let mut first_user_sub_id: Option<&str> = None;
+
+    for seq in entries {
+        match &*seq.entry {
+            Entry::RunStart { run_id: id, .. } => {
+                if !first_run_seen {
+                    first_run_seen = true;
+                    if id == run_id {
+                        is_first_run = true;
+                    }
+                }
+                if id == run_id {
+                    in_run = true;
+                }
+            }
+            Entry::RunEnd { run_id: id, .. } if in_run && id == run_id => break,
+            Entry::Message {
+                message: AgentMessage::Llm(Message::User(_)),
+                submission_id: Some(sub_id),
+                ..
+            } if in_run => {
+                first_user_sub_id = Some(sub_id.as_str());
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let Some(sub_id) = first_user_sub_id else {
+        return RunOrigin::Parent;
+    };
+    let provenance = entries.iter().find_map(|seq| match &*seq.entry {
+        Entry::Submission {
+            submission_id,
+            provenance,
+            ..
+        } if submission_id == sub_id => Some(provenance.as_ref()),
+        _ => None,
+    });
+    match provenance {
+        Some(Some(crate::coordination::SubmissionProvenance::Agent { session_id, .. })) => {
+            if is_first_run || session_id == parent_session_id {
+                RunOrigin::Parent
+            } else {
+                RunOrigin::Peer
+            }
+        }
+        Some(Some(crate::coordination::SubmissionProvenance::User {
+            coordination_id: Some(_),
+            ..
+        })) => RunOrigin::UserBoard,
+        Some(Some(crate::coordination::SubmissionProvenance::User {
+            coordination_id: None,
+            ..
+        })) => RunOrigin::UserDirect,
+        Some(None) => {
+            if is_first_run {
+                RunOrigin::Parent
+            } else {
+                RunOrigin::UserDirect
+            }
+        }
+        _ => RunOrigin::Parent,
+    }
+}
+
 impl SessionHooks {
     pub(super) fn child_state(&self) -> Option<&ChildState> {
         self.child.as_ref()
@@ -300,6 +404,7 @@ impl SessionHooks {
                     yield_failures: child.output.as_ref().map_or(0, |output| output.failures()),
                     usage,
                     tools: Vec::new(),
+                    waiting: false,
                 },
             );
         }
@@ -314,7 +419,7 @@ impl SessionHooks {
         };
         let tools = self.relay_live(&event, |live| {
             live.tool_calls.push(call);
-            tool_names(live)
+            tool_activities(live)
         });
         self.publish_child_tools(tools);
     }
@@ -336,7 +441,7 @@ impl SessionHooks {
         };
         let tools = self.relay_live(&event, |live| {
             live.tool_calls.retain(|call| call.id != call_id);
-            tool_names(live)
+            tool_activities(live)
         });
         self.publish_child_tools(tools);
     }
@@ -506,9 +611,15 @@ impl SessionHooks {
     /// Forgets nested calls under `root` still pending once their calling tool is done:
     /// a crashed nested runner or a suppressed emit never sends their end.
     pub(super) fn forget_nested(&self, root: &str) {
-        self.live()
-            .nested
-            .retain(|pending| pending.parent_call_id != root);
+        let tools = {
+            let mut live = self.live();
+            let before = live.nested.len();
+            live.nested.retain(|pending| pending.parent_call_id != root);
+            (live.nested.len() != before).then(|| tool_activities(&live))
+        };
+        if let Some(tools) = tools {
+            self.publish_child_tools(tools);
+        }
     }
 
     /// Keep live state and its event on the same side of an attach snapshot.
@@ -527,9 +638,191 @@ impl SessionHooks {
 
     /// Show a child's executing tools on its parent's job row, so hosts see them without
     /// subscribing to the child.
-    pub(super) fn publish_child_tools(&self, tools: Vec<String>) {
-        if let Some(parent) = self.parent_registry() {
-            parent.child_tools(&self.session_id, tools);
+    pub(super) fn publish_child_tools(&self, tools: Vec<ToolActivity>) {
+        if let Some(child) = &self.child
+            && let Some(parent) = self.parent_registry()
+        {
+            parent.child_tools(&self.session_id, tools, child.budget.limit);
+        }
+    }
+
+    /// Commits pending passive quiet messages right before a real LLM request, preserving
+    /// each submission's `submission_id` without ever triggering a turn on its own.
+    async fn commit_quiet(&self) -> Result<bool, Error> {
+        if self.shutting_down() {
+            return Ok(false);
+        }
+        let messages = self.reserve_quiet();
+        if messages.is_empty() {
+            return Ok(false);
+        }
+        self.commit_queued_messages(messages, |mut restored| {
+            let mut quiet = self.quiet.lock().unwrap_or_else(PoisonError::into_inner);
+            restored.append(&mut *quiet);
+            *quiet = restored;
+        })
+        .await?;
+        Ok(true)
+    }
+
+    pub(super) fn self_sender(
+        &self,
+        log: Option<&super::coordination_log::CoordinationLog>,
+    ) -> crate::coordination::Sender {
+        let participant = log.and_then(|log| log.participant(&self.session_id));
+        let label = participant
+            .as_ref()
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| {
+                if self.child.is_none() {
+                    "main".to_owned()
+                } else {
+                    self.session_id.clone()
+                }
+            });
+        crate::coordination::Sender::Agent {
+            session_id: self.session_id.clone(),
+            job_id: participant.and_then(|p| p.job_id),
+            label,
+        }
+    }
+
+    pub(super) fn child_label(
+        &self,
+        log: Option<&super::coordination_log::CoordinationLog>,
+        fallback: &str,
+    ) -> String {
+        if let Some(p) = log.and_then(|log| log.participant(&self.session_id)) {
+            return p.label;
+        }
+        if let Some(child) = &self.child {
+            if let Some(team) = &child.link.team {
+                return team.member.clone();
+            }
+            if let Some(name) = &child.link.name {
+                return name.clone();
+            }
+        }
+        fallback.to_owned()
+    }
+
+    pub(super) fn record_child_result(
+        &self,
+        log: &super::coordination_log::CoordinationLog,
+        from: crate::coordination::Sender,
+        ref_id: String,
+        text: String,
+        recipient: Option<crate::coordination::RecipientDelivery>,
+    ) {
+        if log.has_message_with_ref(crate::coordination::MessageKind::Result, &ref_id) {
+            return;
+        }
+        log.append_message(super::coordination_log::NewCoordinationMessage {
+            scope: crate::coordination::RoomScope::Board,
+            from,
+            kind: crate::coordination::MessageKind::Result,
+            wake: Vec::new(),
+            text,
+            ref_id: Some(ref_id),
+            recipients: recipient.into_iter().collect(),
+        });
+    }
+
+    async fn settle_child_run(&self, run_id: &str) {
+        let Some(child) = &self.child else {
+            return;
+        };
+        let (origin, message) = {
+            let view = self.journal.view();
+            let origin = run_origin(&view.entries, run_id, &child.link.parent_session_id);
+            let message = crate::jobs::child::run_message(
+                &view.entries,
+                run_id,
+                child.link.spec.output.as_ref(),
+            );
+            (origin, message)
+        };
+        let (idle_error, idle_stopped) = match &message {
+            Some(msg) => (msg.is_error, msg.stopped),
+            None => (false, false),
+        };
+        let mut parent_updated = false;
+        if let Some(message) = message {
+            let result_text = message.text.clone();
+            match origin {
+                RunOrigin::Parent => {
+                    if let Some(parent) = self
+                        .inherited
+                        .sessions
+                        .registry(&child.link.parent_session_id)
+                    {
+                        match parent.child_message(&self.session_id, message, true).await {
+                            Ok(Some(msg_ref)) => {
+                                parent_updated = true;
+                                if let Some(log) = self.coordination_log() {
+                                    let ref_id = msg_ref.to_string();
+                                    let job_id = msg_ref.job.to_string();
+                                    let label = self.child_label(Some(&log), &job_id);
+                                    let parent_label =
+                                        log.label_of(&child.link.parent_session_id, "parent");
+                                    self.record_child_result(
+                                        &log,
+                                        crate::coordination::Sender::Agent {
+                                            session_id: self.session_id.clone(),
+                                            job_id: Some(job_id),
+                                            label,
+                                        },
+                                        ref_id.clone(),
+                                        result_text,
+                                        Some(crate::coordination::RecipientDelivery {
+                                            session_id: child.link.parent_session_id.clone(),
+                                            label: parent_label,
+                                            submission_id: None,
+                                            message_ref: Some(ref_id),
+                                            status: crate::coordination::RecipientStatus::Queued,
+                                        }),
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                warn!(%error, "child result delivery failed");
+                            }
+                        }
+                    }
+                }
+                RunOrigin::UserBoard => {
+                    // User-initiated Board follow-up: surface the reply on the Board
+                    // (`agent -> you`) without waking `main`.
+                    if let Some(log) = self.coordination_log() {
+                        let job_id = log.participant(&self.session_id).and_then(|p| p.job_id);
+                        let label = self.child_label(Some(&log), &self.session_id);
+                        self.record_child_result(
+                            &log,
+                            crate::coordination::Sender::Agent {
+                                session_id: self.session_id.clone(),
+                                job_id,
+                                label,
+                            },
+                            format!("user-run:{run_id}"),
+                            result_text,
+                            None,
+                        );
+                    }
+                }
+                RunOrigin::Peer | RunOrigin::UserDirect => {
+                    // Peer-woken runs stay inside the team; direct side-chat runs stay
+                    // in the agent's chat tab. Neither wakes `main`.
+                }
+            }
+        }
+        if !parent_updated
+            && let Some(parent) = self
+                .inherited
+                .sessions
+                .registry(&child.link.parent_session_id)
+        {
+            parent.child_idle(&self.session_id, idle_error, idle_stopped);
         }
     }
 
@@ -631,28 +924,20 @@ impl SessionHooks {
                     .await
                     .map(drop);
                 drop(order);
-                if closed.is_ok()
-                    && let Some(child) = &self.child
-                    && let Some(parent) = self
-                        .inherited
-                        .sessions
-                        .registry(&child.link.parent_session_id)
-                {
-                    let message = crate::jobs::child::run_message(
-                        &self.journal.view().entries,
-                        &run_id,
-                        child.link.spec.output.as_ref(),
-                    );
-                    if let Some(message) = message
-                        && let Err(error) =
-                            parent.child_message(&self.session_id, message, true).await
-                    {
-                        warn!(%error, "child result delivery failed");
-                    }
+                if closed.is_ok() {
+                    self.settle_child_run(&run_id).await;
                 }
             }
         }
         if closed.is_err() {
+            if let Some(child) = &self.child
+                && let Some(parent) = self
+                    .inherited
+                    .sessions
+                    .registry(&child.link.parent_session_id)
+            {
+                parent.child_idle(&self.session_id, true, false);
+            }
             self.set_auto_paused(true);
         }
         // A change made during the run's last request becomes effective now.
@@ -672,11 +957,12 @@ impl SessionHooks {
     }
 }
 
-/// Executing tool names in start order.
-fn tool_names(live: &LiveRun) -> Vec<String> {
+/// Executing top-level and nested tool activities in start order.
+fn tool_activities(live: &LiveRun) -> Vec<ToolActivity> {
     live.tool_calls
         .iter()
-        .map(|call| call.name.clone())
+        .chain(live.nested.iter().map(|pending| &pending.call))
+        .map(|call| tool_activity(&call.name, &call.arguments))
         .collect()
 }
 
@@ -747,7 +1033,11 @@ impl LoopHooks for SessionHooks {
             .announce()
             .await
             .map_err(|error| HookError(error.to_string()))?;
-        if compacted || announced {
+        let quiet = self
+            .commit_quiet()
+            .await
+            .map_err(|error| HookError(error.to_string()))?;
+        if compacted || announced || quiet {
             Ok(Some(self.projected_messages()))
         } else {
             Ok(None)
@@ -930,10 +1220,11 @@ impl LoopHooks for SessionHooks {
         Ok(messages)
     }
 
-    /// Finished job results, mail and quiet host messages reach each steering drain
-    /// point without setting the steer signal; mail also wakes `wait`.
+    /// Finished job results and teammate mail reach each steering drain point without
+    /// setting the steer signal; mail also wakes `wait`. Quiet host messages are passive:
+    /// they piggyback in `prepare_request` only when a turn is already going to run.
     async fn steering(&self) -> Vec<QueuedMessage> {
-        self.reserve_delivery()
+        self.reserve_active_delivery()
     }
 }
 
@@ -1079,16 +1370,18 @@ impl Persist for SessionHooks {
                     thought_signature: None,
                 };
                 if let Some(root) = parent_call_id {
-                    self.relay_live(event, |live| {
+                    let tools = self.relay_live(event, |live| {
                         live.nested.push(PendingNestedCall {
                             parent_call_id: root.clone(),
                             call,
                         });
+                        tool_activities(live)
                     });
+                    self.publish_child_tools(tools);
                 } else {
                     let tools = self.relay_live(event, |live| {
                         live.tool_calls.push(call);
-                        tool_names(live)
+                        tool_activities(live)
                     });
                     self.publish_child_tools(tools);
                 }
@@ -1103,13 +1396,17 @@ impl Persist for SessionHooks {
                 duration_ms,
             } => {
                 // As with message streaming, an attach in the append window receives the entry.
-                let pending = self
-                    .live()
-                    .nested
-                    .extract_if(.., |pending| {
-                        &pending.parent_call_id == root && &pending.call.id == call_id
-                    })
-                    .next();
+                let (pending, tools) = {
+                    let mut live = self.live();
+                    let pending = live
+                        .nested
+                        .extract_if(.., |pending| {
+                            &pending.parent_call_id == root && &pending.call.id == call_id
+                        })
+                        .next();
+                    (pending, tool_activities(&live))
+                };
+                self.publish_child_tools(tools);
                 let arguments = pending.map_or_else(JsonMap::new, |pending| {
                     bounded_arguments(pending.call.arguments)
                 });
@@ -1148,7 +1445,7 @@ impl Persist for SessionHooks {
             } => {
                 let tools = self.relay_live(event, |live| {
                     live.tool_calls.retain(|call| &call.id != call_id);
-                    tool_names(live)
+                    tool_activities(live)
                 });
                 self.publish_child_tools(tools);
                 return Ok(());

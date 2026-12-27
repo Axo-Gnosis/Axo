@@ -526,6 +526,18 @@ enum FakeRunMode {
         started: Arc<Notify>,
         save_dispatched: bool,
     },
+    /// Signals `started`, waits for `release` or cancel, then replies.
+    GateThenReply {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    /// Replies with `"board follow-up done"`.
+    BoardReply,
+    /// Signals `waiting`, executes `wait`, stores wait text in `seen_wait_text`, and finishes.
+    WaitForMail {
+        waiting: Arc<Notify>,
+        seen_wait_text: Arc<Mutex<Option<String>>>,
+    },
 }
 
 struct FakeDriverFactory {
@@ -779,6 +791,90 @@ impl SessionDriver for FakeDriver {
                 }
                 run.commit_round(reply, Vec::new(), checkpoint).await?;
                 self.cx.set_context_usage(12_345, 128_000);
+                Ok(RunOutcome::Done)
+            }
+            FakeRunMode::GateThenReply { started, release } => {
+                run.commit_user_messages(input).await?;
+                started.notify_one();
+                tokio::select! {
+                    () = release.notified() => {}
+                    () = cancel.token().cancelled() => {
+                        return Ok(RunOutcome::Aborted(
+                            cancel.reason().unwrap_or(CancelReason::User),
+                        ));
+                    }
+                }
+                let reply = self.assistant(
+                    vec![AssistantBlock::Text {
+                        text: "gated reply done".into(),
+                        text_signature: None,
+                    }],
+                    StopReason::Stop,
+                );
+                run.commit_round(reply, Vec::new(), None).await?;
+                Ok(RunOutcome::Done)
+            }
+            FakeRunMode::BoardReply => {
+                run.commit_user_messages(input).await?;
+                let reply = self.assistant(
+                    vec![AssistantBlock::Text {
+                        text: "board follow-up done".into(),
+                        text_signature: None,
+                    }],
+                    StopReason::Stop,
+                );
+                run.commit_round(reply, Vec::new(), None).await?;
+                Ok(RunOutcome::Done)
+            }
+            FakeRunMode::WaitForMail {
+                waiting,
+                seen_wait_text,
+            } => {
+                run.commit_user_messages(input).await?;
+                waiting.notify_one();
+                let out = run
+                    .execute_tool(
+                        "w1".into(),
+                        "wait".into(),
+                        JsonMap::new(),
+                        cancel.token().clone(),
+                    )
+                    .await?;
+                let text: String = out
+                    .output
+                    .content
+                    .iter()
+                    .filter_map(UserBlock::as_text)
+                    .collect();
+                *seen_wait_text.lock().unwrap() = Some(text);
+                let call = self.assistant(
+                    vec![AssistantBlock::ToolCall(ToolCall {
+                        id: "w1".into(),
+                        name: "wait".into(),
+                        arguments: JsonMap::new(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    StopReason::ToolUse,
+                );
+                let result = ToolResultMessage {
+                    tool_call_id: "w1".into(),
+                    tool_name: "wait".into(),
+                    content: out.output.content,
+                    details: out.output.details,
+                    is_error: out.output.is_error,
+                    timestamp: now_ms(),
+                    duration_ms: None,
+                };
+                run.commit_round(call, vec![result], None).await?;
+                let done = self.assistant(
+                    vec![AssistantBlock::Text {
+                        text: "waited inline".into(),
+                        text_signature: None,
+                    }],
+                    StopReason::Stop,
+                );
+                run.commit_round(done, Vec::new(), None).await?;
                 Ok(RunOutcome::Done)
             }
             FakeRunMode::AsyncBashThenWait => {
@@ -3571,4 +3667,214 @@ async fn mid_transcript_fork_across_round_trip_restores_current_backend_on_reope
     assert_eq!(reopened_b.backend(), expected_driver);
     reopened_b.shutdown().await;
     session2.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_steering_driver_degrades_broadcast_and_delivers_inline_wait_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut factory = FakeDriverFactory::new("nonsteer");
+    factory.caps.can_steer_mid_turn = false;
+    *factory.state.mode.lock().unwrap() = FakeRunMode::GateThenReply {
+        started: started.clone(),
+        release: release.clone(),
+    };
+    let factory = Arc::new(factory);
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"b"}]),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("ack")); 6],
+    )
+    .await;
+    host.axo.drivers().register(factory.clone()).unwrap();
+
+    let parent = host.axo.create_session(options(dir.path())).await.unwrap();
+    let child = within(parent.spawn(axo::SpawnRequest {
+        task: "hold".into(),
+        model: Some("nonsteer/alpha".into()),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    within(started.notified()).await;
+
+    // Broadcast to a running !can_steer_mid_turn child degrades to QueuedAfterTurn.
+    let receipt = within(parent.broadcast("board update", None))
+        .await
+        .unwrap();
+    let delivery = receipt
+        .deliveries
+        .iter()
+        .find(|d| d.session_id == child.session.id())
+        .expect("nonsteer child in broadcast deliveries");
+    assert_eq!(delivery.status, axo::RecipientStatus::QueuedAfterTurn);
+
+    // Switch to immediate reply so the degraded QueuedAfterTurn broadcast turn finishes cleanly.
+    *factory.state.mode.lock().unwrap() = FakeRunMode::BoardReply;
+    release.notify_one();
+    common::runs_ended(&child.session, 2).await;
+    common::until(|| !child.session.is_running()).await;
+    let snap = parent.coordination_snapshot(None).unwrap();
+    assert!(
+        snap.messages
+            .iter()
+            .any(|m| m.kind == axo::MessageKind::Result && m.text == "board follow-up done"),
+        "degraded Board follow-up result should land on the Board"
+    );
+
+    // Team member on !can_steer_mid_turn blocked in wait receives Mail inline.
+    let waiting = Arc::new(Notify::new());
+    let seen_wait_text = Arc::new(Mutex::new(None));
+    *factory.state.mode.lock().unwrap() = FakeRunMode::WaitForMail {
+        waiting: waiting.clone(),
+        seen_wait_text: seen_wait_text.clone(),
+    };
+    host.api.lane(
+        "b",
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "s1",
+                "send",
+                json!({"to":"team","message":"hello inline","wake":["a"]}),
+            )])),
+            ScriptedTurn::Reply(reply_text("b sent")),
+        ],
+    );
+
+    let mut team_opts = options(dir.path());
+    team_opts.host.definitions.agents = vec![
+        axo::AgentSpec {
+            name: "alpha".into(),
+            description: "Alpha".into(),
+            model: Some("nonsteer/alpha".into()),
+            ..Default::default()
+        },
+        axo::AgentSpec {
+            name: "beta".into(),
+            description: "Beta".into(),
+            model: Some("test/b".into()),
+            ..Default::default()
+        },
+    ];
+    let team_parent = host.axo.create_session(team_opts).await.unwrap();
+    let _team = common::spawn_team(
+        &team_parent,
+        &[("a", "alpha", "wait"), ("b", "beta", "mail a")],
+    )
+    .await;
+    within(waiting.notified()).await;
+    common::entry(
+        &team_parent,
+        |e| matches!(e, Entry::JobEnd { job_id, text, .. } if job_id == "agent_1" && text == "waited inline"),
+    )
+    .await;
+    let wait_text = seen_wait_text.lock().unwrap().clone().expect("wait output");
+    assert!(wait_text.contains("hello inline"), "{wait_text}");
+    assert!(
+        !wait_text.contains("New messages arrived; they follow this result."),
+        "{wait_text}"
+    );
+    team_parent.shutdown().await;
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn driven_child_broadcast_skips_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"}]),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("ready"))],
+    )
+    .await;
+    let opts = options(dir.path());
+    let cwd = opts.cwd.clone();
+    let parent = host.axo.create_session(opts).await.unwrap();
+    within(parent.prompt("init")).await.unwrap();
+    let parent_path = parent.path().to_path_buf();
+    let parent_id = parent.id().to_owned();
+
+    // Write a SessionBackend::Driven child journal and attach it via Entry::ChildStart on parent.
+    let child_path = parent_path.parent().unwrap().join("driven-child.jsonl");
+    let mut child_header = axo::Header::new(cwd.clone(), None, None);
+    child_header.backend = SessionBackend::Driven;
+    child_header.spawn = Some(axo::SpawnLink {
+        root_session_id: parent_id.clone(),
+        parent_session_id: parent_id.clone(),
+        call_id: None,
+        depth: 1,
+        agent: None,
+        name: None,
+        model: None,
+        spec: Default::default(),
+        limits: Default::default(),
+        bash: Default::default(),
+        writes: None,
+        team: None,
+    });
+    let child_id = child_header.id.clone();
+    let child_info = Entry::SessionInfo {
+        base: axo::EntryBase::new(EntryId("info".into()), None),
+        name: Some("driven-child".into()),
+        icon: None,
+        source: None,
+    };
+    let mut child_bytes = serde_json::to_vec(&child_header).unwrap();
+    child_bytes.push(b'\n');
+    serde_json::to_writer(&mut child_bytes, &child_info).unwrap();
+    child_bytes.push(b'\n');
+    std::fs::write(&child_path, child_bytes).unwrap();
+
+    parent.shutdown().await;
+    drop(parent);
+
+    let start_entry = Entry::ChildStart {
+        base: axo::EntryBase::new(EntryId("child-start".into()), None),
+        session_id: parent_id.clone(),
+        job_id: "agent_1".into(),
+        call_id: None,
+        child_session_id: child_id.clone(),
+        child_path: child_path.clone(),
+        agent: None,
+        model: "driven".into(),
+        team: None,
+    };
+    let mut root_text = std::fs::read_to_string(&parent_path).unwrap();
+    root_text.push_str(&serde_json::to_string(&start_entry).unwrap());
+    root_text.push('\n');
+    std::fs::write(&parent_path, root_text).unwrap();
+
+    let parent = host
+        .axo
+        .open_session(&parent_path, options(dir.path()))
+        .await
+        .unwrap();
+
+    let direct = within(parent.broadcast("hi driven", Some(vec![child_id.clone()])))
+        .await
+        .unwrap();
+    assert_eq!(
+        direct.deliveries[0].status,
+        axo::RecipientStatus::SkippedUnsupported
+    );
+
+    let board = within(parent.broadcast("board to driven", None))
+        .await
+        .unwrap();
+    let delivery = board
+        .deliveries
+        .iter()
+        .find(|d| d.session_id == child_id)
+        .expect("driven child in broadcast deliveries");
+    assert_eq!(
+        delivery.status,
+        axo::RecipientStatus::SkippedUnsupported,
+        "Driven child must be SkippedUnsupported in broadcast, got {:?}",
+        delivery.status
+    );
+
+    parent.shutdown().await;
 }

@@ -4,6 +4,7 @@ pub(crate) mod changes;
 pub(crate) mod children;
 mod codemode;
 pub(crate) mod coordination;
+pub(crate) mod coordination_log;
 pub(crate) mod delivery;
 pub(crate) mod driver;
 pub(crate) mod events;
@@ -52,6 +53,7 @@ pub use self::changes::{
     SquashedTreeChange, StoredBlob,
 };
 use self::children::{ChildState, SessionTable};
+pub use self::coordination_log::{load_coordination, load_coordination_history};
 use self::delivery::ActivityState;
 pub use self::delivery::{
     Activity, HostDelivery, HostMessage, PromptRequest, PromptResult, QueuedInput,
@@ -91,8 +93,8 @@ use self::setup::SetupState;
 pub use self::setup::{RequestSetup, SetupSnapshot};
 pub use self::side::{LiveSide, SideRequest, SideResult, SideUpdate};
 pub use self::spawn::{
-    ChildHandle, InlineSpec, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest,
-    SpawnTeam, TeamHandle, TeamMemberRequest, TeamRequest,
+    ChildHandle, SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest, SpawnTeam,
+    TeamHandle, TeamMemberRequest, TeamRequest,
 };
 pub(crate) use self::start::{DriverLaunch, Inherited, SessionSetup};
 pub(crate) use self::surface::TOOL_CATALOG;
@@ -258,9 +260,13 @@ pub(crate) struct SessionHooks {
     /// Latest context usage reported by an external driver (or seeded from journal).
     pub(super) driver_context: Mutex<Option<ContextUsage>>,
     child: Option<ChildState>,
+    pub(super) root_session_id: String,
+    pub(super) coordination: Option<Arc<coordination_log::CoordinationLog>>,
     /// The header id and lazily created session file.
     session_id: String,
     path: PathBuf,
+    /// Shared `local://` directory (anchored at the root session's sidecar dir).
+    pub(super) local_dir: PathBuf,
     /// Pre-canonicalized session file key used by `SessionTable` so `Drop` performs no I/O.
     canonical_path: PathBuf,
     /// Shared tool state, restored as the selected branch changes.
@@ -514,6 +520,12 @@ impl SessionHooks {
             .registry(&child.link.parent_session_id)
     }
 
+    pub(super) fn coordination_log(&self) -> Option<Arc<coordination_log::CoordinationLog>> {
+        self.coordination
+            .clone()
+            .or_else(|| self.inherited.sessions.coordination(&self.root_session_id))
+    }
+
     /// Own usage plus every child row's tree total.
     fn tree_usage(&self) -> Usage {
         let mut usage = self
@@ -603,6 +615,31 @@ impl SessionHooks {
             ) || seq.entry.yield_result().is_some()
         }) {
             self.sync_pending_result();
+        }
+        if let Some(log) = self.coordination_log() {
+            let mut at_ms = None;
+            for seq in appended {
+                if let Entry::Message {
+                    submission_id: Some(id),
+                    ..
+                } = &*seq.entry
+                {
+                    let ts = *at_ms.get_or_insert_with(axo_ai::now_ms);
+                    log.update_receipt_by_submission(
+                        id,
+                        crate::coordination::RecipientStatus::Delivered { at_ms: ts },
+                    );
+                }
+                if let Some((_, delivered_jobs)) = seq.entry.job_receipts() {
+                    for job_ref in delivered_jobs {
+                        let ts = *at_ms.get_or_insert_with(axo_ai::now_ms);
+                        log.update_receipt_by_job_ref(
+                            job_ref,
+                            crate::coordination::RecipientStatus::Delivered { at_ms: ts },
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -695,6 +732,7 @@ const LOCAL_DIR: &str = "local";
 /// Where `send` routes parent and teammate messages from a session.
 #[derive(Clone)]
 pub(crate) struct AgentRoutes {
+    pub(crate) root_session_id: String,
     pub(crate) session_id: String,
     /// `None` for root sessions and forks.
     pub(crate) parent: Option<String>,
@@ -706,14 +744,19 @@ pub(crate) struct LiveSchemes {
     pub(crate) sessions: Arc<SessionTable>,
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) deferred: Arc<tools::deferred::Deferred>,
+    pub(crate) root_session_id: String,
+    /// `Some((owner_session_id, team_id))` for team members; `None` for spawners/root.
+    pub(crate) board_team: Option<(String, String)>,
 }
 
 /// Builds the session's file-backed schemes, plus the process, agent and tool schemes
 /// when live state is supplied. Children reuse their parent's docs flag.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn session_schemes(
     docs_dir: Option<&Path>,
     name: &str,
     cx: SchemeContext,
+    local_dir: PathBuf,
     host: &[Arc<dyn Scheme>],
     live: Option<LiveSchemes>,
     definitions: Arc<LiveDefinitions>,
@@ -722,7 +765,7 @@ pub(crate) fn session_schemes(
     let mut diagnostics = Vec::new();
     let mut builtins: Vec<Arc<dyn Scheme>> = vec![
         Arc::new(SkillScheme::new(definitions.clone())),
-        Arc::new(DirScheme::local(cx.session_dir.join(LOCAL_DIR))),
+        Arc::new(DirScheme::local(local_dir)),
     ];
     let docs = docs_dir.is_some_and(|docs_dir| {
         let ready = match docs {
@@ -746,12 +789,17 @@ pub(crate) fn session_schemes(
     if let Some(live) = live {
         builtins.push(Arc::new(ProcScheme::new(
             live.jobs,
-            live.sessions,
+            live.sessions.clone(),
             live.store,
         )));
         builtins.push(Arc::new(AgentScheme::new(definitions)));
         builtins.push(Arc::new(crate::schemes::tool::ToolScheme::new(
             live.deferred,
+        )));
+        builtins.push(Arc::new(crate::schemes::board::BoardScheme::new(
+            live.root_session_id,
+            live.board_team,
+            live.sessions,
         )));
     }
     let artifacts = Arc::new(Artifacts::new(cx.session_dir.join(ARTIFACTS_DIR)));
@@ -919,16 +967,16 @@ impl Session {
         self.hooks.tools.runner.jobs.list()
     }
 
-    /// Stops job `id` (`bg_N` or `agent_N`), reporting whether it was running.
+    /// Stops job `id` (`bg_N` or `agent_N`) or every running member of `team_N`,
+    /// reporting whether anything was running.
     #[ext]
     pub fn kill_job(&self, id: &str) -> crate::coordination::KillReceipt {
-        let stopping = JobId::parse(id).is_some_and(|id| {
-            self.hooks
-                .tools
-                .runner
-                .jobs
-                .kill(id, crate::jobs::Killer::Host)
-        });
+        let jobs = &self.hooks.tools.runner.jobs;
+        let stopping = if let Some(job_id) = JobId::parse(id) {
+            jobs.kill(job_id, crate::jobs::Killer::Host)
+        } else {
+            jobs.kill_team(id).is_some_and(|stopped| stopped > 0)
+        };
         crate::coordination::KillReceipt {
             id: id.to_owned(),
             stopping,
@@ -1375,9 +1423,6 @@ impl Drop for Session {
             .map(|child| child.session_id)
             .collect();
         self.inherited.sessions.remove(&ids);
-        self.inherited
-            .sessions
-            .unregister(self.id(), &self.hooks.tools.runner.jobs);
         self.inherited
             .sessions
             .unregister_open(&self.hooks.canonical_path, &self.hooks);

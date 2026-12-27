@@ -100,6 +100,9 @@ pub struct Header {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnLink {
+    /// The root session's header id; empty in legacy headers (fall back to `parent_session_id`).
+    #[serde(default)]
+    pub root_session_id: String,
     /// The parent's header id.
     pub parent_session_id: String,
     /// The parent's tool call that spawned it; `None` for host spawns.
@@ -110,6 +113,9 @@ pub struct SpawnLink {
     /// The catalog agent; `None` for inline specs and plain delegates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Short display name for a solo subagent; `None` for teams or legacy headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The selector that chose the model; `None` when the parent's live model was inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -122,7 +128,7 @@ pub struct SpawnLink {
     #[serde(default, skip_serializing_if = "BashAccess::is_full")]
     pub bash: BashAccess,
     /// The parent's effective write scope at spawn; a ceiling every descendant inherits.
-    /// `local://` means the child's own.
+    /// `local://` resolves to the shared session-tree local directory (isolated on fork).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -133,6 +139,19 @@ pub struct SpawnLink {
     /// The member's team; `None` outside teams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<TeamLink>,
+}
+
+#[axo_macros::expose]
+impl SpawnLink {
+    /// The root session's header id, falling back to `parent_session_id` for legacy headers.
+    #[ext(skip = "derivable from the value in TypeScript")]
+    pub fn root_id(&self) -> &str {
+        if self.root_session_id.is_empty() {
+            &self.parent_session_id
+        } else {
+            &self.root_session_id
+        }
+    }
 }
 
 /// A present scope must contain at least one layer.

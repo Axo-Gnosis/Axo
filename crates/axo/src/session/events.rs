@@ -15,6 +15,7 @@ use super::side::{LiveSide, SideUpdate};
 use super::{
     Activity, MaintenanceKind, PendingResult, QueuedInput, Session, SetupSnapshot, entries_usage,
 };
+use crate::coordination::{CoordinationEvent, CoordinationPage, CoordinationSnapshot};
 use crate::jobs::JobInfo;
 use crate::store::{ChangeCause, SeqEntry};
 use crate::tools::AskBlock;
@@ -281,6 +282,30 @@ impl Session {
     #[ext(skip = "live receiver; the bridge serves session.subscribe")]
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<SessionEvent>> {
         self.hooks.events.subscribe()
+    }
+
+    /// Snapshot of the session tree's coordination board and participants (resolved through root).
+    #[ext]
+    pub fn coordination_snapshot(&self, limit: Option<usize>) -> Option<CoordinationSnapshot> {
+        self.hooks.coordination_log().map(|log| log.snapshot(limit))
+    }
+
+    /// Paginated history of the unified coordination feed (resolved through root).
+    #[ext]
+    pub fn coordination_history(
+        &self,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Option<CoordinationPage> {
+        self.hooks
+            .coordination_log()
+            .map(|log| log.history(before_seq, limit))
+    }
+
+    /// Live coordination events for this session tree (resolved through root).
+    #[ext(skip = "live receiver; bridge serves coordination events")]
+    pub fn subscribe_coordination(&self) -> Option<broadcast::Receiver<Arc<CoordinationEvent>>> {
+        self.hooks.coordination_log().map(|log| log.subscribe())
     }
 
     /// The entries after `from` (all with `None`), the live state and an event receiver,

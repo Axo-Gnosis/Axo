@@ -85,7 +85,7 @@ pub enum WriteRoot {
     /// An absolute directory.
     Path(PathBuf),
     /// A registered scheme URL prefix `scheme://path` without a trailing `/`.
-    /// `local://` stays symbolic: in a child it means the child's own local dir.
+    /// `local://` stays symbolic: it resolves to the session tree's shared local dir (isolated on fork).
     Url(String),
 }
 
@@ -222,25 +222,22 @@ impl SessionTools {
         path: &str,
         limit: Option<u64>,
     ) -> Result<FileRead, ToolError> {
-        self.read_file_as(cancel, path, limit, Some(|bytes, _| Ok(bytes)))
+        self.read_file_as(cancel, path, limit, |bytes, _| Ok(bytes), true)
             .await
     }
 
-    /// Without a file converter, reject nonvirtual targets before reading or recording them.
+    /// Reads a file or virtual target, optionally recording disk reads in `FileLedger`.
     pub(super) async fn read_file_as<T: AsRef<[u8]>>(
         &self,
         cancel: &CancellationToken,
         request: &str,
         limit: Option<u64>,
-        convert: Option<FileConverter<T>>,
+        convert: FileConverter<T>,
+        record_ledger: bool,
     ) -> Result<FileRead<T>, ToolError> {
         let read = async {
             let (located, handler) = self.locate_handler(request).await?;
-            let target = if convert.is_some() {
-                located.existing()
-            } else {
-                located
-            };
+            let target = located.existing();
             match (target, handler) {
                 (Located::Virtual { url }, Some(handler)) => {
                     let text = handler.read(&url, self.schemes.context()).await?;
@@ -255,8 +252,6 @@ impl SessionTools {
                     Ok(FileRead::Virtual { url, text })
                 }
                 (Located::File { url, path, .. }, None) => {
-                    let convert =
-                        convert.ok_or_else(|| ToolError("Expected a virtual URL".into()))?;
                     let label = url.map(|url| url.to_string());
                     let _guard = lock_file(&path).await;
                     let shown = super::shown(&path, label.as_deref());
@@ -298,7 +293,14 @@ impl SessionTools {
                     };
                     let bytes = convert(bytes, request)?;
                     check_cancel(cancel)?;
-                    let record = self.record_read_bytes(&path, bytes.as_ref(), stat).await;
+                    let record = if record_ledger {
+                        self.record_read_bytes(&path, bytes.as_ref(), stat).await
+                    } else {
+                        FileRecord {
+                            ledger: None,
+                            change: None,
+                        }
+                    };
                     Ok(FileRead::File {
                         path,
                         label,

@@ -581,13 +581,7 @@ impl DriverRun {
     pub fn peek_mid_turn(&self) -> PendingMidTurn {
         let steers = self.hooks.queue.peek_steering();
         let has_setup_change = self.hooks.has_pending_setup();
-        let has_deliveries = self.hooks.tools.runner.jobs.has_pending()
-            || !self
-                .hooks
-                .quiet
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
+        let has_deliveries = self.hooks.tools.runner.jobs.has_pending();
         let mode_notice = self.hooks.pending_mode_notice_text();
         PendingMidTurn {
             steers,

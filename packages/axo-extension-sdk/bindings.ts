@@ -825,8 +825,10 @@ export type ChildProgress_Deserialize = {
 	wrappingUp: boolean,
 	yieldFailures: number,
 	usage: Usage_Deserialize,
-	/**  Tools executing now, in start order; parallel calls list each. */
-	tools: string[],
+	/**  Tools executing now, in start order; parallel and nested calls list each. */
+	tools: ToolActivity_Deserialize[],
+	/**  True while at least one executing tool is `wait`. */
+	waiting: boolean,
 };
 
 export type ChildProgress_Serialize = {
@@ -835,8 +837,10 @@ export type ChildProgress_Serialize = {
 	wrappingUp: boolean,
 	yieldFailures: number,
 	usage: Usage_Serialize,
-	/**  Tools executing now, in start order; parallel calls list each. */
-	tools: string[],
+	/**  Tools executing now, in start order; parallel and nested calls list each. */
+	tools: ToolActivity_Serialize[],
+	/**  True while at least one executing tool is `wait`. */
+	waiting: boolean,
 };
 
 /**  Pick one option, or several with `multi`; the host always offers a free-text `other`. */
@@ -1255,6 +1259,64 @@ export type ContextUsage_Serialize = {
 	window: number,
 	trigger?: number,
 	reserve?: number,
+};
+
+export type CoordinationMessage = CoordinationMessage_Serialize | CoordinationMessage_Deserialize;
+
+export type CoordinationMessage_Deserialize = {
+	seq: number,
+	id: string,
+	atMs: number,
+	scope: RoomScope_Deserialize,
+	from: Sender_Deserialize,
+	kind: MessageKind,
+	wake?: string[],
+	text: string,
+	textTruncated?: boolean,
+	refId?: string | null,
+	recipients?: RecipientDelivery_Deserialize[],
+};
+
+export type CoordinationMessage_Serialize = {
+	seq: number,
+	id: string,
+	atMs: number,
+	scope: RoomScope_Serialize,
+	from: Sender_Serialize,
+	kind: MessageKind,
+	wake?: string[],
+	text: string,
+	textTruncated?: boolean,
+	refId?: string,
+	recipients?: RecipientDelivery_Serialize[],
+};
+
+export type CoordinationPage = CoordinationPage_Serialize | CoordinationPage_Deserialize;
+
+export type CoordinationPage_Deserialize = {
+	messages: CoordinationMessage_Deserialize[],
+	hasMore: boolean,
+};
+
+export type CoordinationPage_Serialize = {
+	messages: CoordinationMessage_Serialize[],
+	hasMore: boolean,
+};
+
+export type CoordinationSnapshot = CoordinationSnapshot_Serialize | CoordinationSnapshot_Deserialize;
+
+export type CoordinationSnapshot_Deserialize = {
+	rootSessionId: string,
+	participants: ParticipantRecord_Deserialize[],
+	messages: CoordinationMessage_Deserialize[],
+	hasMore?: boolean,
+};
+
+export type CoordinationSnapshot_Serialize = {
+	rootSessionId: string,
+	participants: ParticipantRecord_Serialize[],
+	messages: CoordinationMessage_Serialize[],
+	hasMore: boolean,
 };
 
 /**  Prices in USD per million tokens. */
@@ -2819,28 +2881,6 @@ export type HostValidToolNameArgs = {
 
 export type HostValidToolNameResult = boolean;
 
-export type InlineSpec = InlineSpec_Serialize | InlineSpec_Deserialize;
-
-export type InlineSpec_Deserialize = {
-	/**  The agent body (after axo's fixed delegation framing). */
-	prompt: string,
-	/**  A subset of this session's tools; `None` keeps them all. */
-	tools?: string[] | null,
-	model?: string | null,
-	/**  JSON Schema of the result. */
-	output?: Value | null,
-};
-
-export type InlineSpec_Serialize = {
-	/**  The agent body (after axo's fixed delegation framing). */
-	prompt: string,
-	/**  A subset of this session's tools; `None` keeps them all. */
-	tools: string[] | null,
-	model: string | null,
-	/**  JSON Schema of the result. */
-	output: Value | null,
-};
-
 export type InputKind = "text" | "image";
 
 export type InvokeErrorCode = ErrorCode | DispatchCode;
@@ -2895,7 +2935,9 @@ unreadMail: number;
  *  The child's whole-subtree usage: its own journal (maintenance included) plus
  *  every descendant's.
  */
-treeUsage: Usage_Deserialize };
+treeUsage: Usage_Deserialize; 
+/**  True when the child's latest finished run was stopped/killed rather than completed or errored. */
+stopped?: boolean };
 
 export type JobKind_Serialize = { type: "command"; 
 /**  The display label supplied by the tool. */
@@ -2916,7 +2958,9 @@ unreadMail: number;
  *  The child's whole-subtree usage: its own journal (maintenance included) plus
  *  every descendant's.
  */
-treeUsage: Usage_Serialize };
+treeUsage: Usage_Serialize; 
+/**  True when the child's latest finished run was stopped/killed rather than completed or errored. */
+stopped: boolean };
 
 export type JobMessageInfo = JobMessageInfo_Serialize | JobMessageInfo_Deserialize;
 
@@ -3251,6 +3295,8 @@ export type Message = Message_Serialize | Message_Deserialize;
 export type MessageContent<T> = string | T[];
 
 export type MessageDelivery = "held" | "writing" | "pending" | "reserved" | "delivered";
+
+export type MessageKind = "broadcast" | "task" | "message" | "steer" | "followUp" | "note" | "result";
 
 /**  Where a finished message came from. */
 export type MessageOrigin = MessageOrigin_Serialize | MessageOrigin_Deserialize;
@@ -3789,6 +3835,28 @@ export type OutputProgress = {
 
 /**  Origin of replayed bytes; logs without a stream index are `Merged`. */
 export type OutputStream = "stdout" | "stderr" | "merged";
+
+export type ParticipantRecord = ParticipantRecord_Serialize | ParticipantRecord_Deserialize;
+
+export type ParticipantRecord_Deserialize = {
+	sessionId: string,
+	parentSessionId?: string | null,
+	jobId?: string | null,
+	label: string,
+	agent?: string | null,
+	model?: string | null,
+	team?: TeamSummary_Deserialize | null,
+};
+
+export type ParticipantRecord_Serialize = {
+	sessionId: string,
+	parentSessionId?: string,
+	jobId?: string,
+	label: string,
+	agent?: string,
+	model?: string,
+	team?: TeamSummary_Serialize,
+};
 
 /**  A tool call made by another tool, still executing in this session. */
 export type PendingNestedCall = PendingNestedCall_Serialize | PendingNestedCall_Deserialize;
@@ -4384,6 +4452,26 @@ export type ReasoningReplay_Serialize =
  */
 { type: "providerOwned"; value: Value };
 
+export type RecipientDelivery = RecipientDelivery_Serialize | RecipientDelivery_Deserialize;
+
+export type RecipientDelivery_Deserialize = {
+	sessionId: string,
+	label: string,
+	submissionId?: string | null,
+	messageRef?: string | null,
+	status: RecipientStatus,
+};
+
+export type RecipientDelivery_Serialize = {
+	sessionId: string,
+	label: string,
+	submissionId?: string,
+	messageRef?: string,
+	status: RecipientStatus,
+};
+
+export type RecipientStatus = { kind: "queued" } | { kind: "queuedAfterTurn" } | { kind: "delivered"; atMs: number } | { kind: "skippedIdle" } | { kind: "skippedStopped" } | { kind: "skippedUnsupported" } | { kind: "dropped" };
+
 /**  The persona and mode an assistant reply ran under. */
 export type ReplySetup = ReplySetup_Serialize | ReplySetup_Deserialize;
 
@@ -4604,6 +4692,15 @@ export type RetrySettings_Serialize = {
 	maxDelayMs: number,
 };
 
+/**  Scope of a coordination room. */
+export type RoomScope = RoomScope_Serialize | RoomScope_Deserialize;
+
+/**  Scope of a coordination room. */
+export type RoomScope_Deserialize = { kind: "board" } | { kind: "team"; ownerSessionId: string; teamId: string; name?: string | null };
+
+/**  Scope of a coordination room. */
+export type RoomScope_Serialize = { kind: "board" } | { kind: "team"; ownerSessionId: string; teamId: string; name?: string };
+
 export type RosterEntry = RosterEntry_Serialize | RosterEntry_Deserialize;
 
 export type RosterEntry_Deserialize = {
@@ -4663,16 +4760,33 @@ export type SelectionSkip_Serialize = { kind: "model"; requested: RequestedTarge
 /**  This backend cannot switch the service tier. */
 { kind: "tier" };
 
-export type SendIdentity = { type: "submission"; id: string } | { type: "message"; id: string };
+export type SendKind = "steer" | "followUp" | "mail";
 
-export type SendKind = "note" | "steer" | "followUp" | "mail";
+export type SendReceipt = SendReceipt_Serialize | SendReceipt_Deserialize;
 
-export type SendReceipt = {
+export type SendReceipt_Deserialize = {
 	to: string,
-	kind: SendKind,
-	sessionId: string,
-	receipt: SendIdentity,
+	scope: RoomScope_Deserialize,
+	messageId: string,
+	seq?: number | null,
+	held?: boolean,
+	deliveries: RecipientDelivery_Deserialize[],
 };
+
+export type SendReceipt_Serialize = {
+	to: string,
+	scope: RoomScope_Serialize,
+	messageId: string,
+	seq?: number,
+	held?: boolean,
+	deliveries: RecipientDelivery_Serialize[],
+};
+
+export type Sender = Sender_Serialize | Sender_Deserialize;
+
+export type Sender_Deserialize = { kind: "user" } | { kind: "agent"; sessionId: string; jobId?: string | null; label: string };
+
+export type Sender_Serialize = { kind: "user" } | { kind: "agent"; sessionId: string; jobId?: string; label: string };
 
 /**  An entry with its position: the 0-based line index after the header. */
 export type SeqEntry = SeqEntry_Serialize | SeqEntry_Deserialize;
@@ -4795,6 +4909,24 @@ export type SessionBackgroundArgs = {
 
 export type SessionBackgroundResult = boolean;
 
+export type SessionBroadcastArgs = SessionBroadcastArgs_Serialize | SessionBroadcastArgs_Deserialize;
+
+export type SessionBroadcastArgs_Deserialize = {
+	text: string,
+	wake?: string[] | null,
+};
+
+export type SessionBroadcastArgs_Serialize = {
+	text: string,
+	wake: string[] | null,
+};
+
+export type SessionBroadcastResult = SessionBroadcastResult_Serialize | SessionBroadcastResult_Deserialize;
+
+export type SessionBroadcastResult_Deserialize = SendReceipt_Deserialize;
+
+export type SessionBroadcastResult_Serialize = SendReceipt_Serialize;
+
 export type SessionCallToolArgs = {
 	name: string,
 	arguments: { [key in string]: Value },
@@ -4909,6 +5041,40 @@ export type SessionContextUsageResult = SessionContextUsageResult_Serialize | Se
 export type SessionContextUsageResult_Deserialize = ContextUsage_Deserialize | null;
 
 export type SessionContextUsageResult_Serialize = ContextUsage_Serialize | null;
+
+export type SessionCoordinationHistoryArgs = SessionCoordinationHistoryArgs_Serialize | SessionCoordinationHistoryArgs_Deserialize;
+
+export type SessionCoordinationHistoryArgs_Deserialize = {
+	beforeSeq?: number | null,
+	limit: number,
+};
+
+export type SessionCoordinationHistoryArgs_Serialize = {
+	beforeSeq: number | null,
+	limit: number,
+};
+
+export type SessionCoordinationHistoryResult = SessionCoordinationHistoryResult_Serialize | SessionCoordinationHistoryResult_Deserialize;
+
+export type SessionCoordinationHistoryResult_Deserialize = CoordinationPage_Deserialize | null;
+
+export type SessionCoordinationHistoryResult_Serialize = CoordinationPage_Serialize | null;
+
+export type SessionCoordinationSnapshotArgs = SessionCoordinationSnapshotArgs_Serialize | SessionCoordinationSnapshotArgs_Deserialize;
+
+export type SessionCoordinationSnapshotArgs_Deserialize = {
+	limit?: number | null,
+};
+
+export type SessionCoordinationSnapshotArgs_Serialize = {
+	limit: number | null,
+};
+
+export type SessionCoordinationSnapshotResult = SessionCoordinationSnapshotResult_Serialize | SessionCoordinationSnapshotResult_Deserialize;
+
+export type SessionCoordinationSnapshotResult_Deserialize = CoordinationSnapshot_Deserialize | null;
+
+export type SessionCoordinationSnapshotResult_Serialize = CoordinationSnapshot_Serialize | null;
 
 export type SessionCustomArgs = {
 	customType: string,
@@ -5374,6 +5540,10 @@ export type SessionPostArgs = {
 	message: HostMessage,
 };
 
+export type SessionPromoteArgs = {
+	submissionId: string,
+};
+
 export type SessionPromptArgs = SessionPromptArgs_Serialize | SessionPromptArgs_Deserialize;
 
 export type SessionPromptArgs_Deserialize = {
@@ -5467,13 +5637,27 @@ export type SessionSelectModelArgs = {
 	selector: string,
 };
 
-export type SessionSendArgs = {
+export type SessionSendArgs = SessionSendArgs_Serialize | SessionSendArgs_Deserialize;
+
+export type SessionSendArgs_Deserialize = {
 	to: string,
 	message: string,
 	steer: boolean,
+	wake?: string[] | null,
 };
 
-export type SessionSendResult = SendReceipt;
+export type SessionSendArgs_Serialize = {
+	to: string,
+	message: string,
+	steer: boolean,
+	wake: string[] | null,
+};
+
+export type SessionSendResult = SessionSendResult_Serialize | SessionSendResult_Deserialize;
+
+export type SessionSendResult_Deserialize = SendReceipt_Deserialize;
+
+export type SessionSendResult_Serialize = SendReceipt_Serialize;
 
 export type SessionServiceTierResult = SessionServiceTierResult_Serialize | SessionServiceTierResult_Deserialize;
 
@@ -5591,7 +5775,11 @@ export type SessionSpawnLinkResult_Deserialize = SpawnLink_Deserialize | null;
 
 export type SessionSpawnLinkResult_Serialize = SpawnLink_Serialize | null;
 
-export type SessionSpawnResult = SpawnReceipt;
+export type SessionSpawnResult = SessionSpawnResult_Serialize | SessionSpawnResult_Deserialize;
+
+export type SessionSpawnResult_Deserialize = SpawnReceipt_Deserialize;
+
+export type SessionSpawnResult_Serialize = SpawnReceipt_Serialize;
 
 export type SessionSpawnTeamArgs = SessionSpawnTeamArgs_Serialize | SessionSpawnTeamArgs_Deserialize;
 
@@ -5603,7 +5791,11 @@ export type SessionSpawnTeamArgs_Serialize = {
 	request: TeamRequest_Serialize,
 };
 
-export type SessionSpawnTeamResult = SpawnReceipt;
+export type SessionSpawnTeamResult = SessionSpawnTeamResult_Serialize | SessionSpawnTeamResult_Deserialize;
+
+export type SessionSpawnTeamResult_Deserialize = SpawnReceipt_Deserialize;
+
+export type SessionSpawnTeamResult_Serialize = SpawnReceipt_Serialize;
 
 export type SessionSquashChangesArgs = SessionSquashChangesArgs_Serialize | SessionSquashChangesArgs_Deserialize;
 
@@ -6183,6 +6375,8 @@ export type SpawnLink = SpawnLink_Serialize | SpawnLink_Deserialize;
 
 /**  How a child session was spawned; stored in its header. */
 export type SpawnLink_Deserialize = {
+	/**  The root session's header id; empty in legacy headers (fall back to `parent_session_id`). */
+	rootSessionId?: string,
 	/**  The parent's header id. */
 	parentSessionId: string,
 	/**  The parent's tool call that spawned it; `None` for host spawns. */
@@ -6191,6 +6385,8 @@ export type SpawnLink_Deserialize = {
 	depth: number,
 	/**  The catalog agent; `None` for inline specs and plain delegates. */
 	agent?: string | null,
+	/**  Short display name for a solo subagent; `None` for teams or legacy headers. */
+	name?: string | null,
 	/**  The selector that chose the model; `None` when the parent's live model was inherited. */
 	model?: string | null,
 	/**  The spec the child runs, after defaults and spawn hooks; reopening reuses it. */
@@ -6201,7 +6397,7 @@ export type SpawnLink_Deserialize = {
 	bash?: BashAccess,
 	/**
 	 *  The parent's effective write scope at spawn; a ceiling every descendant inherits.
-	 *  `local://` means the child's own.
+	 *  `local://` resolves to the shared session-tree local directory (isolated on fork).
 	 */
 	writes?: WriteCeilingInput,
 	/**  The member's team; `None` outside teams. */
@@ -6210,6 +6406,8 @@ export type SpawnLink_Deserialize = {
 
 /**  How a child session was spawned; stored in its header. */
 export type SpawnLink_Serialize = {
+	/**  The root session's header id; empty in legacy headers (fall back to `parent_session_id`). */
+	rootSessionId: string,
 	/**  The parent's header id. */
 	parentSessionId: string,
 	/**  The parent's tool call that spawned it; `None` for host spawns. */
@@ -6218,6 +6416,8 @@ export type SpawnLink_Serialize = {
 	depth: number,
 	/**  The catalog agent; `None` for inline specs and plain delegates. */
 	agent?: string,
+	/**  Short display name for a solo subagent; `None` for teams or legacy headers. */
+	name?: string,
 	/**  The selector that chose the model; `None` when the parent's live model was inherited. */
 	model?: string,
 	/**  The spec the child runs, after defaults and spawn hooks; reopening reuses it. */
@@ -6237,7 +6437,11 @@ export type SpawnOrigin =
 /**  The model's `spawn` tool call. */
 { type: "tool"; callId: string };
 
-export type SpawnReceipt = ({ job: string }) & { jobs?: never; team?: never } | ({ team: string; jobs: { [key in string]: string } }) & { job?: never };
+export type SpawnReceipt = SpawnReceipt_Serialize | SpawnReceipt_Deserialize;
+
+export type SpawnReceipt_Deserialize = ({ job: string; name?: string | null }) & { jobs?: never; team?: never } | ({ team: string; jobs: { [key in string]: string } }) & { job?: never; name?: never };
+
+export type SpawnReceipt_Serialize = ({ job: string; name?: string }) & { jobs?: never; team?: never } | ({ team: string; jobs: { [key in string]: string } }) & { job?: never; name?: never };
 
 export type SpawnReply = SpawnReply_Serialize | SpawnReply_Deserialize;
 
@@ -6248,10 +6452,14 @@ export type SpawnReply_Serialize = ({ block: string }) & { replace?: never } | (
 export type SpawnRequest = SpawnRequest_Serialize | SpawnRequest_Deserialize;
 
 export type SpawnRequest_Deserialize = {
-	/**  A catalog name or `agent://<name>`. With `spec` also `None`, the child is a plain delegate of this session. */
+	/**  Short one-word display name for this solo subagent; a friendly word is picked when omitted. */
+	name?: string | null,
+	/**  A catalog name or `agent://<name>`. Omit to delegate to a copy of this session. */
 	agent?: string | null,
-	/**  An inline agent, exclusive with `agent`; it can only narrow this session. */
-	spec?: InlineSpec_Deserialize | null,
+	/**  Role or standing instructions for this subagent; appended to the catalog agent's body when `agent` is also set. */
+	instructions?: string | null,
+	/**  Subset of available tools to expose; narrows the catalog agent's tools when `agent` is also set. */
+	tools?: string[] | null,
 	/**  The child's first prompt. */
 	task?: PromptInput_Deserialize,
 	/**  A model selector; wins over every other model source. */
@@ -6261,10 +6469,14 @@ export type SpawnRequest_Deserialize = {
 };
 
 export type SpawnRequest_Serialize = {
-	/**  A catalog name or `agent://<name>`. With `spec` also `None`, the child is a plain delegate of this session. */
+	/**  Short one-word display name for this solo subagent; a friendly word is picked when omitted. */
+	name: string | null,
+	/**  A catalog name or `agent://<name>`. Omit to delegate to a copy of this session. */
 	agent: string | null,
-	/**  An inline agent, exclusive with `agent`; it can only narrow this session. */
-	spec: InlineSpec_Serialize | null,
+	/**  Role or standing instructions for this subagent; appended to the catalog agent's body when `agent` is also set. */
+	instructions: string | null,
+	/**  Subset of available tools to expose; narrows the catalog agent's tools when `agent` is also set. */
+	tools: string[] | null,
 	/**  The child's first prompt. */
 	task: PromptInput_Serialize,
 	/**  A model selector; wins over every other model source. */
@@ -6449,24 +6661,28 @@ export type SubmissionKind = "prompt" | "steer" | "follow_up" |
  */
 "mail";
 
-/**  Who originated a non-user submission, independent of roster names. */
+/**  Who originated a submission, independent of roster names. */
 export type SubmissionProvenance = SubmissionProvenance_Serialize | SubmissionProvenance_Deserialize;
 
-/**  Who originated a non-user submission, independent of roster names. */
+/**  Who originated a submission, independent of roster names. */
 export type SubmissionProvenance_Deserialize = 
+/**  A user submission, optionally linked to a coordination message and room. */
+{ kind: "user"; coordinationId?: string | null; room?: RoomScope_Deserialize | null } | 
 /**  An inter-agent routed submission (`send` or `mail`). */
 { kind: "agent"; sessionId: string; route: SendKind; name?: string | null; 
 /**  Tool call id in `session_id` that sent this message (`None` for host `Session::send`). */
-callId?: string | null } | 
+callId?: string | null; coordinationId?: string | null; room?: RoomScope_Deserialize | null } | 
 /**  A submission sent by an extension through `Session::invoke`. */
 { kind: "extension"; id: string };
 
-/**  Who originated a non-user submission, independent of roster names. */
+/**  Who originated a submission, independent of roster names. */
 export type SubmissionProvenance_Serialize = 
+/**  A user submission, optionally linked to a coordination message and room. */
+{ kind: "user"; coordinationId?: string; room?: RoomScope_Serialize } | 
 /**  An inter-agent routed submission (`send` or `mail`). */
 { kind: "agent"; sessionId: string; route: SendKind; name?: string; 
 /**  Tool call id in `session_id` that sent this message (`None` for host `Session::send`). */
-callId?: string } | 
+callId?: string; coordinationId?: string; room?: RoomScope_Serialize } | 
 /**  A submission sent by an extension through `Session::invoke`. */
 { kind: "extension"; id: string };
 
@@ -6553,21 +6769,35 @@ export type TeamMember = TeamMember_Serialize | TeamMember_Deserialize;
 export type TeamMemberRequest = TeamMemberRequest_Serialize | TeamMemberRequest_Deserialize;
 
 export type TeamMemberRequest_Deserialize = {
-	name: string,
-	/**  A catalog name or `agent://<name>`; with `spec` also `None`, a plain delegate. */
+	name?: string,
+	/**  A catalog name or `agent://<name>`; omit to delegate to a copy of this session. */
 	agent?: string | null,
-	spec?: InlineSpec_Deserialize | null,
-	/**  Standing instructions for this member. */
-	brief?: string | null,
+	/**  Role or standing instructions for this member; appended to the catalog agent's body when `agent` is also set. */
+	instructions?: string | null,
+	/**  Subset of available tools to expose; narrows the catalog agent's tools when `agent` is also set. */
+	tools?: string[] | null,
+	/**  A model selector; wins over every other model source. */
+	model?: string | null,
+	/**  JSON Schema of the result; overrides the agent's own `output`. */
+	output?: Value | null,
+	/**  This member's specific assignment (optional when `TeamRequest::task` is set). */
+	task?: PromptInput_Deserialize | null,
 };
 
 export type TeamMemberRequest_Serialize = {
 	name: string,
-	/**  A catalog name or `agent://<name>`; with `spec` also `None`, a plain delegate. */
+	/**  A catalog name or `agent://<name>`; omit to delegate to a copy of this session. */
 	agent: string | null,
-	spec: InlineSpec_Serialize | null,
-	/**  Standing instructions for this member. */
-	brief: string | null,
+	/**  Role or standing instructions for this member; appended to the catalog agent's body when `agent` is also set. */
+	instructions: string | null,
+	/**  Subset of available tools to expose; narrows the catalog agent's tools when `agent` is also set. */
+	tools: string[] | null,
+	/**  A model selector; wins over every other model source. */
+	model: string | null,
+	/**  JSON Schema of the result; overrides the agent's own `output`. */
+	output: Value | null,
+	/**  This member's specific assignment (optional when `TeamRequest::task` is set). */
+	task: PromptInput_Serialize | null,
 };
 
 /**  One agent's role in a team. */
@@ -6620,9 +6850,9 @@ export type TeamRequest_Deserialize = {
 	team?: string | null,
 	/**  An ad-hoc roster, in order; exclusive with `team`. */
 	members?: TeamMemberRequest_Deserialize[],
-	/**  An ad-hoc team's shared instructions; a catalog team uses its file body. */
-	charter?: string | null,
-	/**  Each member's first prompt, by roster name; every member needs one. */
+	/**  Shared task given to every member; combined with per-member `member.task` or `tasks[name]` when both are set. */
+	task?: PromptInput_Deserialize | null,
+	/**  Per-member first prompts by roster name (useful for catalog teams). */
 	tasks?: { [key in string]: PromptInput_Deserialize },
 };
 
@@ -6631,9 +6861,9 @@ export type TeamRequest_Serialize = {
 	team: string | null,
 	/**  An ad-hoc roster, in order; exclusive with `team`. */
 	members: TeamMemberRequest_Serialize[],
-	/**  An ad-hoc team's shared instructions; a catalog team uses its file body. */
-	charter: string | null,
-	/**  Each member's first prompt, by roster name; every member needs one. */
+	/**  Shared task given to every member; combined with per-member `member.task` or `tasks[name]` when both are set. */
+	task: PromptInput_Serialize | null,
+	/**  Per-member first prompts by roster name (useful for catalog teams). */
 	tasks: { [key in string]: PromptInput_Serialize },
 };
 
@@ -6666,6 +6896,22 @@ export type TeamSpec_Serialize = {
 	body: string,
 	/**  The definition file. */
 	path: string | null,
+};
+
+export type TeamSummary = TeamSummary_Serialize | TeamSummary_Deserialize;
+
+export type TeamSummary_Deserialize = {
+	ownerSessionId: string,
+	teamId: string,
+	name?: string | null,
+	member: string,
+};
+
+export type TeamSummary_Serialize = {
+	ownerSessionId: string,
+	teamId: string,
+	name?: string,
+	member: string,
 };
 
 export type TextQuestion = TextQuestion_Serialize | TextQuestion_Deserialize;
@@ -6703,6 +6949,18 @@ export type ThinkingTokenBudgetField = "thinking_token_budget" | "thinking_budge
 export type ThinkingVar = "thinking.enabled" | "thinking.effort" | "thinking.budget";
 
 export type TierOnModelChange = "reset" | "keep";
+
+export type ToolActivity = ToolActivity_Serialize | ToolActivity_Deserialize;
+
+export type ToolActivity_Deserialize = {
+	name: string,
+	target?: string | null,
+};
+
+export type ToolActivity_Serialize = {
+	name: string,
+	target?: string,
+};
 
 export type ToolCall = ToolCall_Serialize | ToolCall_Deserialize;
 
@@ -7238,7 +7496,7 @@ export type WriteRoot =
 { type: "path"; value: string } | 
 /**
  *  A registered scheme URL prefix `scheme://path` without a trailing `/`.
- *  `local://` stays symbolic: in a child it means the child's own local dir.
+ *  `local://` stays symbolic: it resolves to the session tree's shared local dir (isolated on fork).
  */
 { type: "url"; value: string };
 
@@ -7409,7 +7667,8 @@ export interface Session {
    */
   jobs(signal?: AbortSignal): Promise<SessionJobsResult_Serialize>;
   /**
-   * Stops job `id` (`bg_N` or `agent_N`), reporting whether it was running.
+   * Stops job `id` (`bg_N` or `agent_N`) or every running member of `team_N`,
+   * reporting whether anything was running.
    */
   killJob(id: SessionKillJobArgs["id"], signal?: AbortSignal): Promise<SessionKillJobResult>;
   // withheld: commandOutput — live reader; the wire method reads one page
@@ -7542,6 +7801,15 @@ export interface Session {
    */
   treeUsage(signal?: AbortSignal): Promise<SessionTreeUsageResult_Serialize>;
   // withheld: subscribe — live receiver; the bridge serves session.subscribe
+  /**
+   * Snapshot of the session tree's coordination board and participants (resolved through root).
+   */
+  coordinationSnapshot(limit?: SessionCoordinationSnapshotArgs_Deserialize["limit"], signal?: AbortSignal): Promise<SessionCoordinationSnapshotResult_Serialize>;
+  /**
+   * Paginated history of the unified coordination feed (resolved through root).
+   */
+  coordinationHistory(beforeSeq: SessionCoordinationHistoryArgs_Deserialize["beforeSeq"], limit: SessionCoordinationHistoryArgs_Deserialize["limit"], signal?: AbortSignal): Promise<SessionCoordinationHistoryResult_Serialize>;
+  // withheld: subscribeCoordination — live receiver; bridge serves coordination events
   // withheld: attach — returns a live receiver; use entries, live and subscribe
   // withheld: setCommands — replaces the host's own registrations; extensions register through their manifest
   // withheld: setSection — edits the host's own registrations; extensions register through their manifest
@@ -7563,6 +7831,13 @@ export interface Session {
    * the host to edit and resubmit. `Error::NotQueued` once it was delivered or withdrawn.
    */
   withdraw(submissionId: SessionWithdrawArgs["submissionId"], signal?: AbortSignal): Promise<SessionWithdrawResult_Serialize>;
+  /**
+   * Promotes a queued follow-up to a steer in place, preserving its original parts,
+   * keywords, host metadata, and provenance (so promoting an agent or Board message does not
+   * turn it into a new user side-chat). Returns `Error::NotQueued` if already delivered or
+   * withdrawn; no-ops if the submission is already queued as a steer.
+   */
+  promote(submissionId: SessionPromoteArgs["submissionId"], signal?: AbortSignal): Promise<void>;
   // withheld: post — namespaced per caller; see the wire method
   /**
    * Lifts the pause a Stop or a failed run left and, on an idle session, starts a run
@@ -7601,11 +7876,11 @@ export interface Session {
   /**
    * Spawns one child and returns its receipt.
    */
-  spawn(request: SessionSpawnArgs_Deserialize["request"], signal?: AbortSignal): Promise<SessionSpawnResult>;
+  spawn(request: SessionSpawnArgs_Deserialize["request"], signal?: AbortSignal): Promise<SessionSpawnResult_Serialize>;
   /**
    * Spawns a team and returns its receipt.
    */
-  spawnTeam(request: SessionSpawnTeamArgs_Deserialize["request"], signal?: AbortSignal): Promise<SessionSpawnTeamResult>;
+  spawnTeam(request: SessionSpawnTeamArgs_Deserialize["request"], signal?: AbortSignal): Promise<SessionSpawnTeamResult_Serialize>;
   /**
    * Parses a slash command; returns null for ordinary input.
    */
@@ -7716,10 +7991,21 @@ export interface Session {
   // withheld: spawn — returns live child sessions; the wire method returns the receipt
   // withheld: spawnTeam — returns live child sessions; the wire method returns the receipt
   /**
-   * Routes exactly like the model's `send`: owned child id, teammate name, or `parent`.
-   * The receipt identifies the saved submission or parent result message.
+   * Routes like the model's `send`: owned child id, teammate name, `parent`,
+   * team channel (`team_N` / `team`), or session Board (`all`).
+   * The receipt identifies the saved submission(s) or parent result message.
    */
-  send(to: SessionSendArgs["to"], message: SessionSendArgs["message"], steer: SessionSendArgs["steer"], signal?: AbortSignal): Promise<SessionSendResult>;
+  send(to: SessionSendArgs_Deserialize["to"], message: SessionSendArgs_Deserialize["message"], steer: SessionSendArgs_Deserialize["steer"], wake?: SessionSendArgs_Deserialize["wake"], signal?: AbortSignal): Promise<SessionSendResult_Serialize>;
+  /**
+   * Posts a user message to the session Board (or a targeted team/agents).
+   * 
+   * - When `wake` is `None`, empty, or contains `"all"`: steers all currently active
+   *   descendants and posts a delivery summary to root `main`.
+   * - Otherwise, each entry in `wake` may be a team selector (`"team:{owner}:{team_id}"` or
+   *   `"team_N"`), a session ID, or a unique participant label. Targeted agents are steered if
+   *   active or revived if idle; root `main` receives a quiet FYI note unless explicitly listed.
+   */
+  broadcast(text: SessionBroadcastArgs_Deserialize["text"], wake?: SessionBroadcastArgs_Deserialize["wake"], signal?: AbortSignal): Promise<SessionBroadcastResult_Serialize>;
   /**
    * Asks the model one thing about this session without adding to its conversation.
    * Works while a run is active and never interrupts it. Dropping the future, `shutdown`

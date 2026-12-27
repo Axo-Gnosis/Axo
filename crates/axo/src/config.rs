@@ -199,7 +199,7 @@ impl Default for SubagentSettings {
         Self {
             max_depth: 1,
             max_concurrent: 8,
-            max_turns: 50,
+            max_turns: 200,
             default_model: None,
             models: IndexMap::new(),
             context_files: Some(ContextFiles::Nested),

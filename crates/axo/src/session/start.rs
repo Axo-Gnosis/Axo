@@ -82,6 +82,8 @@ pub(crate) struct Inherited {
     pub(crate) run_slots: Arc<tokio::sync::Semaphore>,
     /// Some for children: the parent's docs flag; skips docs materialization.
     pub(crate) docs: Option<bool>,
+    /// Shared `local://` scratch directory inherited from the root session; `None` for roots.
+    pub(crate) local_dir: Option<PathBuf>,
 }
 
 /// How a newly attached external driver conversation should be initialized.
@@ -241,10 +243,38 @@ impl Session {
         let own_usage = entries_usage(&entries);
         let mut tree_usage = own_usage.clone();
         tree_usage += &jobs.children_tree_usage();
-        inherited
-            .sessions
-            .register(session_id.clone(), Arc::downgrade(&jobs));
+        let root_session_id = link
+            .as_ref()
+            .map(|link| link.root_id().to_owned())
+            .unwrap_or_else(|| session_id.clone());
+        let coordination = if link.is_none() {
+            let log = Arc::new(super::coordination_log::CoordinationLog::open(
+                session_id.clone(),
+                &path,
+            ));
+            log.ensure_participant(crate::coordination::ParticipantRecord {
+                session_id: session_id.clone(),
+                parent_session_id: None,
+                job_id: None,
+                label: "main".to_owned(),
+                agent: root_agent.map(|a| a.name.clone()),
+                model: model.as_ref().map(ActiveModel::selector),
+                team: None,
+            });
+            Some(log)
+        } else {
+            inherited.sessions.coordination(&root_session_id)
+        };
         let deferred = Arc::new(tools::deferred::Deferred::default());
+        let board_team = link.as_ref().and_then(|l| {
+            l.team
+                .as_ref()
+                .map(|t| (l.parent_session_id.clone(), t.id.clone()))
+        });
+        let local_dir = inherited
+            .local_dir
+            .clone()
+            .unwrap_or_else(|| path.with_extension("").join(super::LOCAL_DIR));
         let (schemes, scheme_diagnostics, docs) = session_schemes(
             docs_dir.as_deref(),
             &inherited.harness_name,
@@ -253,12 +283,15 @@ impl Session {
                 session_dir: path.with_extension(""),
                 cwd: cwd.clone(),
             },
+            local_dir.clone(),
             &joined_schemes,
             Some(LiveSchemes {
                 jobs: jobs.clone(),
                 sessions: inherited.sessions.clone(),
                 store: inherited.store.clone(),
                 deferred: deferred.clone(),
+                root_session_id: root_session_id.clone(),
+                board_team,
             }),
             definitions.clone(),
             inherited.docs,
@@ -332,6 +365,7 @@ impl Session {
             .as_ref()
             .map(|tool| tool.clone() as Arc<dyn Tool>);
         let routes = AgentRoutes {
+            root_session_id: root_session_id.clone(),
             session_id: session_id.clone(),
             parent: link.as_ref().map(|link| link.parent_session_id.clone()),
             team: link.as_ref().and_then(|link| link.team.clone()),
@@ -350,6 +384,22 @@ impl Session {
                 settings.ask.timeout_ms.map(Duration::from_millis),
             )) as Arc<dyn Tool>
         });
+        let team_room = link.as_ref().and_then(|l| {
+            let team = l.team.as_ref()?;
+            let log = coordination.clone()?;
+            let label = team
+                .name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&team.id)
+                .to_owned();
+            let scope = crate::coordination::RoomScope::Team {
+                owner_session_id: l.parent_session_id.clone(),
+                team_id: team.id.clone(),
+                name: team.name.clone(),
+            };
+            Some((log, scope, label))
+        });
         let builtin = tools::builtin(
             &session_tools,
             Some(spawn_tool.clone()),
@@ -358,6 +408,7 @@ impl Session {
                 team,
                 member: session_id.clone(),
                 sessions: inherited.sessions.clone(),
+                room: team_room,
             }),
             ask,
             codemode,
@@ -466,6 +517,7 @@ impl Session {
             output: yield_state,
             team,
             first_slot: Mutex::new(None),
+            active_slot: Mutex::new(None),
             link,
         });
         let mut fixed_hooks: Vec<Arc<dyn ToolHooks>> = Vec::new();
@@ -535,6 +587,7 @@ impl Session {
                 )),
                 scope,
                 path,
+                local_dir,
                 canonical_path,
                 tools: session_tools.clone(),
                 questions,
@@ -587,6 +640,8 @@ impl Session {
                 host_schemes: Mutex::new(joined_schemes),
                 commands: Mutex::new(joined_commands),
                 registrations: Mutex::new(layers),
+                root_session_id,
+                coordination,
                 child,
             }
         });

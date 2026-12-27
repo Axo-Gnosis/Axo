@@ -1,16 +1,21 @@
 //! `proc://`: lists and inspects the session's background jobs, including child status,
 //! results and projected transcripts.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use axo_agent::ToolError;
+use axo_ai::now_ms;
 use serde_json::Value;
 
 use super::{Scheme, SchemeContext, SchemeUrl, Target};
 use crate::context::conversation::{ToolDetail, lowered, render_conversation};
 use crate::jobs::child::{ChildMessage, current_run_text, last_result, turns};
-use crate::jobs::{JobId, JobInfo, JobKind, JobRegistry, JobStatus, Namespace, headline};
+use crate::jobs::{
+    ChildProgress, CommandExit, JobId, JobInfo, JobKind, JobRegistry, JobStatus, Killer, Namespace,
+    Promotion, ScriptExit, ToolActivity, headline,
+};
 use crate::session::children::{ChildLog, SessionTable};
 use crate::store::SessionStore;
 
@@ -40,29 +45,63 @@ impl ProcScheme {
     }
 
     async fn status(&self, job: &JobInfo, pending: Option<String>) -> String {
-        match &job.kind {
+        let now = now_ms();
+        let JobInfo {
+            id,
+            status,
+            started_at,
+            kind,
+            ..
+        } = job;
+        match kind {
             JobKind::Command {
-                command: label,
+                command,
+                tool,
+                cwd,
                 artifact,
+                promotion,
+                ended_at,
+                exit,
                 ..
-            }
-            | JobKind::Script {
-                label, artifact, ..
             } => {
-                let title = if matches!(job.kind, JobKind::Script { .. }) {
-                    "Script"
-                } else {
-                    "Command"
-                };
-                let mut text = format!(
-                    "Job: {}\n{title}: {label}\nStatus: {}\nOutput: artifact://{artifact}",
-                    job.id,
-                    job.status.label()
-                );
-                if let Some(result) = &pending {
-                    text.push_str("\n\nResult:\n");
-                    text.push_str(result);
+                let mut text = format!("Job: {id}\nCommand: {command}");
+                if tool != "bash" {
+                    let _ = write!(text, "\nTool: {tool}");
                 }
+                let _ = write!(text, "\nCwd: {}", cwd.display());
+                format_bg_status(
+                    &mut text,
+                    *status,
+                    *started_at,
+                    *ended_at,
+                    now,
+                    *promotion,
+                    exit.as_ref().map(format_command_exit),
+                    *artifact,
+                    pending.as_deref(),
+                );
+                text
+            }
+            JobKind::Script {
+                label,
+                artifact,
+                promotion,
+                ended_at,
+                exit,
+                ..
+            } => {
+                let mut text = format!("Job: {id}\nScript: {label}");
+                format_bg_status(
+                    &mut text,
+                    *status,
+                    *started_at,
+                    *ended_at,
+                    now,
+                    *promotion,
+                    exit.as_ref().map(format_script_exit),
+                    *artifact,
+                    pending.as_deref(),
+                );
                 text
             }
             JobKind::Child {
@@ -70,22 +109,76 @@ impl ProcScheme {
                 agent,
                 model,
                 team,
+                progress,
+                unread_mail,
+                stopped,
                 ..
             } => {
+                let (queued_steers, queued_follow_ups, active_jobs) =
+                    child_live_details(&self.sessions, session_id);
                 let mut text = format!(
-                    "Job: {}\nAgent: {}",
-                    job.id,
+                    "Job: {id}\nAgent: {}",
                     agent.as_deref().unwrap_or("subagent"),
                 );
                 if let Some(team) = team {
-                    text.push_str(&format!("\nTeam: {} ({})", team.id, team.member));
+                    let _ = write!(text, "\nTeam: {} ({})", team.id, team.member);
                 }
-                text.push_str(&format!(
-                    "\nModel: {model}\nSession: {session_id}\nStatus: {}",
-                    job.status.label()
-                ));
+                let _ = write!(text, "\nModel: {model}\nSession: {session_id}");
+                let label = child_status_label(*status, *stopped);
+                if status.is_active() {
+                    let _ = write!(
+                        text,
+                        "\nStatus: {label} ({})",
+                        format_elapsed(*started_at, None, now)
+                    );
+                } else {
+                    let _ = write!(text, "\nStatus: {label}");
+                }
+                let mut printed_turns = false;
+                if let Some(progress) = progress {
+                    let ChildProgress {
+                        turns: turn_count,
+                        max_turns,
+                        wrapping_up,
+                        yield_failures,
+                        tools,
+                        waiting,
+                        ..
+                    } = progress.as_ref();
+                    if status.is_active()
+                        && let Some(active) = format_active_tools(tools, *waiting)
+                    {
+                        let _ = write!(text, "\nActive: {active}");
+                    }
+                    if *max_turns > 0 {
+                        let _ = write!(text, "\nTurns: {turn_count} / {max_turns}");
+                    } else {
+                        let _ = write!(text, "\nTurns: {turn_count}");
+                    }
+                    if *wrapping_up {
+                        text.push_str(" (wrapping up)");
+                    }
+                    if *yield_failures > 0 {
+                        let _ = write!(text, ", {yield_failures} yield failure(s)");
+                    }
+                    printed_turns = true;
+                }
+                if let Some(queued) = format_queued(queued_steers, queued_follow_ups) {
+                    let _ = write!(text, "\nQueued: {queued}");
+                }
+                if *unread_mail > 0 {
+                    let _ = write!(text, "\nUnread mail: {unread_mail}");
+                }
+                if !active_jobs.is_empty() {
+                    let summary = active_jobs
+                        .iter()
+                        .map(|(job_id, desc)| format!("{job_id} ({desc})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = write!(text, "\nBackground jobs: {summary}");
+                }
                 let log = self.child_log(job).await;
-                child_details(&mut text, job.status, log, pending);
+                child_details(&mut text, *status, !printed_turns, log, pending);
                 text
             }
         }
@@ -145,20 +238,294 @@ fn unsupported(url: &SchemeUrl) -> ToolError {
     ))
 }
 
-fn list(jobs: &[JobInfo]) -> String {
+fn child_status_label(status: JobStatus, stopped: bool) -> &'static str {
+    match status {
+        JobStatus::Failed if stopped => "stopped",
+        _ => status.label(),
+    }
+}
+
+fn format_promotion(promotion: Promotion) -> &'static str {
+    match promotion {
+        Promotion::Async => "async",
+        Promotion::Timer => "timer",
+        Promotion::Steer => "steer",
+        Promotion::Host => "host",
+    }
+}
+
+fn format_killer(killer: Killer) -> &'static str {
+    match killer {
+        Killer::Model => "model",
+        Killer::Host => "host",
+    }
+}
+
+fn format_exit_tail(timed_out: Option<f64>, killed_by: Option<Killer>, aborted: bool) -> String {
+    if let Some(after_secs) = timed_out {
+        format!("timed out after {after_secs:.0}s")
+    } else if let Some(by) = killed_by {
+        format!("killed by {}", format_killer(by))
+    } else if aborted {
+        "aborted".into()
+    } else {
+        "interrupted".into()
+    }
+}
+
+fn format_command_exit(exit: &CommandExit) -> String {
+    match exit {
+        CommandExit::Exited { code } => format!("exit {code}"),
+        CommandExit::Signaled { signal } => format!("signal {signal}"),
+        CommandExit::TimedOut { after_secs } => format_exit_tail(Some(*after_secs), None, false),
+        CommandExit::Killed { by } => format_exit_tail(None, Some(*by), false),
+        CommandExit::Aborted => format_exit_tail(None, None, true),
+        CommandExit::Interrupted => format_exit_tail(None, None, false),
+    }
+}
+
+fn format_script_exit(exit: &ScriptExit) -> String {
+    match exit {
+        ScriptExit::Returned => "returned".into(),
+        ScriptExit::Failed => "failed".into(),
+        ScriptExit::TimedOut { after_secs } => format_exit_tail(Some(*after_secs), None, false),
+        ScriptExit::Killed { by } => format_exit_tail(None, Some(*by), false),
+        ScriptExit::Aborted => format_exit_tail(None, None, true),
+        ScriptExit::Interrupted => format_exit_tail(None, None, false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_bg_status(
+    text: &mut String,
+    status: JobStatus,
+    started_at: i64,
+    ended_at: Option<i64>,
+    now: i64,
+    promotion: Option<Promotion>,
+    exit: Option<String>,
+    artifact: u64,
+    pending: Option<&str>,
+) {
+    let _ = write!(
+        text,
+        "\nStatus: {} ({})",
+        status.label(),
+        format_elapsed(started_at, ended_at, now)
+    );
+    if let Some(promotion) = promotion {
+        let _ = write!(text, "\nStarted via: {}", format_promotion(promotion));
+    }
+    if let Some(exit) = exit {
+        let _ = write!(text, "\nExit: {exit}");
+    }
+    let _ = write!(text, "\nOutput: artifact://{artifact}");
+    if let Some(result) = pending {
+        text.push_str("\n\nResult:\n");
+        text.push_str(result);
+    }
+}
+
+fn format_bg_row(
+    job: &JobInfo,
+    ended_at: Option<i64>,
+    now: i64,
+    promotion: Option<Promotion>,
+    exit: Option<String>,
+    summary: String,
+) -> String {
+    let mut meta = vec![format_elapsed(job.started_at, ended_at, now)];
+    if let Some(exit) = exit {
+        meta.push(exit);
+    } else if let Some(promotion) = promotion {
+        meta.push(format_promotion(promotion).into());
+    }
+    format!(
+        "{}  {} ({})  {summary}",
+        job.id,
+        job.status.label(),
+        meta.join(", ")
+    )
+}
+
+fn format_elapsed(started_at: i64, ended_at: Option<i64>, now: i64) -> String {
+    let ms = ended_at.unwrap_or(now).saturating_sub(started_at).max(0);
+    let secs = ms / 1000;
+    if secs < 1 {
+        return "<1s".into();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem_secs = secs % 60;
+    if mins < 60 {
+        return format!("{mins}m{rem_secs:02}s");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    format!("{hours}h{rem_mins:02}m")
+}
+
+fn format_tool_activity(activity: &ToolActivity) -> String {
+    match activity.target.as_deref() {
+        Some(target) if !target.is_empty() => format!("{} {target}", activity.name),
+        _ => activity.name.clone(),
+    }
+}
+
+fn format_active_tools(tools: &[ToolActivity], waiting: bool) -> Option<String> {
+    if !tools.is_empty() {
+        let mut parts: Vec<String> = tools.iter().take(2).map(format_tool_activity).collect();
+        if tools.len() > 2 {
+            parts.push(format!("+{} more", tools.len() - 2));
+        }
+        return Some(parts.join(", "));
+    }
+    waiting.then(|| "wait".into())
+}
+
+fn format_queued(steers: usize, follow_ups: usize) -> Option<String> {
+    let plural = |n: usize, singular: &str| {
+        if n == 1 {
+            format!("1 {singular}")
+        } else {
+            format!("{n} {singular}s")
+        }
+    };
+    match (steers > 0, follow_ups > 0) {
+        (false, false) => None,
+        (true, false) => Some(plural(steers, "steer")),
+        (false, true) => Some(plural(follow_ups, "follow-up")),
+        (true, true) => Some(format!(
+            "{}, {}",
+            plural(steers, "steer"),
+            plural(follow_ups, "follow-up")
+        )),
+    }
+}
+
+fn child_live_counts(sessions: &SessionTable, session_id: &str) -> (usize, usize, usize) {
+    let Some(live) = sessions.live(session_id) else {
+        return (0, 0, 0);
+    };
+    let (steers, follow_ups) = live.queued_counts();
+    let active_jobs = live
+        .jobs()
+        .into_iter()
+        .filter(|job| job.status.is_active())
+        .count();
+    (steers, follow_ups, active_jobs)
+}
+
+fn child_live_details(
+    sessions: &SessionTable,
+    session_id: &str,
+) -> (usize, usize, Vec<(String, String)>) {
+    let Some(live) = sessions.live(session_id) else {
+        return (0, 0, Vec::new());
+    };
+    let (steers, follow_ups) = live.queued_counts();
+    let active_jobs = live
+        .jobs()
+        .into_iter()
+        .filter(|job| job.status.is_active())
+        .map(|job| {
+            let desc = match &job.kind {
+                JobKind::Command { command, .. } => headline(command).to_owned(),
+                JobKind::Script { label, .. } => format!("script: {}", headline(label)),
+                JobKind::Child { agent, team, .. } => team
+                    .as_ref()
+                    .map(|t| t.member.clone())
+                    .or_else(|| agent.clone())
+                    .unwrap_or_else(|| "subagent".into()),
+            };
+            (job.id, desc)
+        })
+        .collect();
+    (steers, follow_ups, active_jobs)
+}
+
+/// Shared compact inline status for one child job, reused by `proc://` and `board://team`.
+pub(crate) fn format_child_inline(
+    job: &JobInfo,
+    sessions: &SessionTable,
+    now: i64,
+) -> Option<String> {
+    let JobKind::Child {
+        session_id,
+        progress,
+        unread_mail,
+        stopped,
+        ..
+    } = &job.kind
+    else {
+        return None;
+    };
+    let label = child_status_label(job.status, *stopped);
+    let (queued_steers, queued_follow_ups, active_jobs) = child_live_counts(sessions, session_id);
+    let mut details = Vec::new();
+    if job.status.is_active() {
+        if let Some(progress) = progress {
+            if let Some(active) = format_active_tools(&progress.tools, progress.waiting) {
+                details.push(active);
+            }
+            if progress.wrapping_up {
+                details.push("wrapping up".into());
+            }
+        }
+        details.push(format_elapsed(job.started_at, None, now));
+    }
+    if *unread_mail > 0 {
+        details.push(format!("{unread_mail} unread mail"));
+    }
+    if let Some(queued) = format_queued(queued_steers, queued_follow_ups) {
+        details.push(queued);
+    }
+    if active_jobs > 0 {
+        details.push(format!("{active_jobs} bg"));
+    }
+    Some(if details.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} ({})", details.join(", "))
+    })
+}
+
+fn list(jobs: &[JobInfo], sessions: &SessionTable) -> String {
     if jobs.is_empty() {
         return "No background jobs.".into();
     }
+    let now = now_ms();
     jobs.iter()
         .map(|job| match &job.kind {
-            JobKind::Command { command, .. } => {
-                format!("{}  {}  {}", job.id, job.status.label(), headline(command))
-            }
-            JobKind::Script { label, .. } => format!(
-                "{}  {}  script: {}",
-                job.id,
-                job.status.label(),
-                headline(label)
+            JobKind::Command {
+                command,
+                promotion,
+                ended_at,
+                exit,
+                ..
+            } => format_bg_row(
+                job,
+                *ended_at,
+                now,
+                *promotion,
+                exit.as_ref().map(format_command_exit),
+                headline(command).to_owned(),
+            ),
+            JobKind::Script {
+                label,
+                promotion,
+                ended_at,
+                exit,
+                ..
+            } => format_bg_row(
+                job,
+                *ended_at,
+                now,
+                *promotion,
+                exit.as_ref().map(format_script_exit),
+                format!("script: {}", headline(label)),
             ),
             JobKind::Child {
                 agent, model, team, ..
@@ -166,13 +533,13 @@ fn list(jobs: &[JobInfo]) -> String {
                 let name = team
                     .as_ref()
                     .map(|team| format!("{} of {}", team.member, team.id));
+                let inline = format_child_inline(job, sessions, now)
+                    .unwrap_or_else(|| job.status.label().to_owned());
                 format!(
-                    "{}  {}  {}  {}",
+                    "{}  {inline}  {}  {model}",
                     job.id,
-                    job.status.label(),
                     name.as_deref()
-                        .unwrap_or_else(|| agent.as_deref().unwrap_or("subagent")),
-                    model
+                        .unwrap_or_else(|| agent.as_deref().unwrap_or("subagent"))
                 )
             }
         })
@@ -206,17 +573,21 @@ fn project(
     }
 }
 
-/// Appends a child's turns and output from its log, then any pending text not already shown.
+/// Appends a child's turns (when not already printed from live progress) and output from its
+/// log, then any pending text not already shown.
 fn child_details(
     text: &mut String,
     status: JobStatus,
+    include_turns: bool,
     log: Result<ChildLog, ToolError>,
     pending: Option<String>,
 ) {
     let mut shown = None;
     match log {
         Ok(log) => {
-            text.push_str(&format!("\nTurns: {}", turns(log.entries())));
+            if include_turns {
+                let _ = write!(text, "\nTurns: {}", turns(log.entries()));
+            }
             if status == JobStatus::Running
                 && let Some(latest) = current_run_text(log.entries())
             {
@@ -225,7 +596,7 @@ fn child_details(
                 shown = Some(latest);
             } else if let Some(result) = last_result(log.entries(), log.output_schema()) {
                 text.push_str(if result.partial {
-                    "\n\nResult (partial: turn budget exhausted):\n"
+                    "\n\nResult (paused at turn limit; context intact, use `send` to continue):\n"
                 } else {
                     "\n\nResult:\n"
                 });
@@ -233,7 +604,9 @@ fn child_details(
                 shown = Some(result.text);
             }
         }
-        Err(error) => text.push_str(&format!("\nChild log unavailable: {error}")),
+        Err(error) => {
+            let _ = write!(text, "\nChild log unavailable: {error}");
+        }
     }
     if let Some(pending) = pending.filter(|pending| shown.as_ref() != Some(pending)) {
         text.push_str("\n\nPending message:\n");
@@ -257,7 +630,7 @@ impl Scheme for ProcScheme {
 
     async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<String, ToolError> {
         match parse(&url.path).ok_or_else(|| unsupported(url))? {
-            ProcPath::List => Ok(list(&self.jobs.list())),
+            ProcPath::List => Ok(list(&self.jobs.list(), &self.sessions)),
             ProcPath::Job(id) => {
                 let (job, pending) = self.job(id)?;
                 Ok(self.status(&job, pending).await)
@@ -305,6 +678,7 @@ mod tests {
             run_id: Some("run".into()),
             text: text.into(),
             is_error: false,
+            stopped: false,
             partial: false,
             note: false,
             usage: None,

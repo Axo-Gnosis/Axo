@@ -302,7 +302,10 @@ impl SessionTools {
         let sandbox = if !self.bash_access().is_full() {
             // Writes stay possible only in scratch space: /tmp, the session's `local://`
             // dir and an absolute `TMPDIR`.
-            let local = self.schemes.context().session_dir.join("local");
+            let local = match self.locate("local://").await {
+                Ok(crate::tools::Located::File { path, .. }) => path,
+                _ => self.schemes.context().session_dir.join("local"),
+            };
             tokio::fs::create_dir_all(&local)
                 .await
                 .map_err(|err| ToolError(format!("Cannot create {}: {err}", local.display())))?;

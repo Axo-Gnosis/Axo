@@ -20,6 +20,14 @@ const FREE: &[(&str, &str)] = &[
     ("valid_tool_name", "host.validToolName"),
     ("valid_extension_id", DERIVABLE),
     ("jobs_from_entries", "host.jobsFromEntries"),
+    (
+        "session::coordination_log::load_coordination",
+        "reads a root session's sidecar coordination log on disk",
+    ),
+    (
+        "session::coordination_log::load_coordination_history",
+        "pages a root session's sidecar coordination log on disk",
+    ),
     ("project", "host.project"),
     ("squash", "host.squash"),
     ("file_changes", "host.fileChanges"),

@@ -1,5 +1,6 @@
 //! Child derivation, host spawn policy, and asynchronous admission.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -18,6 +19,9 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::children::ChildSeed;
+use super::coordination::format_catchup;
+use super::coordination_log::NewCoordinationMessage;
+use super::delivery::{FirstPrompt, plain_text};
 use super::driver::{ActiveModel, SessionBackend};
 use super::modes::ENTER_MODE;
 use super::{Engine, Inherited, Layers, Registrations, Session, SessionHooks, SessionSetup};
@@ -25,9 +29,12 @@ use crate::config::{SubagentSettings, SubagentTier};
 use crate::context::agents::{AgentDef, AgentSpec, member_name_problem};
 use crate::context::definitions::FileDefinitions;
 use crate::context::modes::{BashAccess, ModeSpec, ToolLimits};
-use crate::coordination::SpawnReceipt;
+use crate::coordination::{
+    MessageKind, ParticipantRecord, RecipientDelivery, RecipientStatus, RoomScope, SendKind,
+    Sender, SpawnReceipt, SubmissionProvenance, TeamSummary,
+};
 use crate::error::Error;
-use crate::input::PromptInput;
+use crate::input::{PromptInput, PromptPart};
 use crate::jobs::JobRegistry;
 use crate::jobs::child::{ChildMessage, ChildPhase, ChildRun};
 use crate::store::{Entry, Header, Projection, RosterEntry, SpawnLink, TeamLink};
@@ -37,6 +44,45 @@ use crate::tools::call::CALL;
 use crate::tools::output::YIELD;
 
 pub(crate) const SPAWN: &str = "spawn";
+
+const SOLO_FALLBACK_NAMES: &[&str] = &[
+    "amber", "ash", "birch", "brook", "cedar", "cinder", "clover", "coral", "crane", "dune",
+    "fern", "finch", "flint", "frost", "grove", "hazel", "heron", "jade", "lark", "linden",
+    "maple", "moss", "onyx", "otter", "pine", "quartz", "reed", "robin", "sage", "slate", "spruce",
+    "wren",
+];
+
+fn deduplicate_name(base: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_owned();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn resolve_solo_name(requested: Option<&str>, taken: &HashSet<String>) -> String {
+    if let Some(raw) = requested {
+        let candidate = raw.trim().to_ascii_lowercase();
+        if !candidate.is_empty() && member_name_problem(&candidate).is_none() {
+            return deduplicate_name(&candidate, taken);
+        }
+    }
+    let start = (rand::random::<u32>() as usize) % SOLO_FALLBACK_NAMES.len();
+    for offset in 0..SOLO_FALLBACK_NAMES.len() {
+        let word = SOLO_FALLBACK_NAMES[(start + offset) % SOLO_FALLBACK_NAMES.len()];
+        if !taken.contains(word) {
+            return word.to_owned();
+        }
+    }
+    let base = SOLO_FALLBACK_NAMES[start];
+    deduplicate_name(base, taken)
+}
 
 /// Strip exactly one explicit `agent://` reference with the shared URL parser; any other selector is
 /// returned unchanged. The catalog lookup validates the entire remaining name.
@@ -50,10 +96,14 @@ fn catalog_name(selector: &str) -> &str {
 #[derive(Debug, Clone, Default, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SpawnRequest {
-    /// A catalog name or `agent://<name>`. With `spec` also `None`, the child is a plain delegate of this session.
+    /// Short one-word display name for this solo subagent; a friendly word is picked when omitted.
+    pub name: Option<String>,
+    /// A catalog name or `agent://<name>`. Omit to delegate to a copy of this session.
     pub agent: Option<String>,
-    /// An inline agent, exclusive with `agent`; it can only narrow this session.
-    pub spec: Option<InlineSpec>,
+    /// Role or standing instructions for this subagent; appended to the catalog agent's body when `agent` is also set.
+    pub instructions: Option<String>,
+    /// Subset of available tools to expose; narrows the catalog agent's tools when `agent` is also set.
+    pub tools: Option<Vec<String>>,
     /// The child's first prompt.
     pub task: PromptInput,
     /// A model selector; wins over every other model source.
@@ -69,20 +119,28 @@ pub struct TeamRequest {
     pub team: Option<String>,
     /// An ad-hoc roster, in order; exclusive with `team`.
     pub members: Vec<TeamMemberRequest>,
-    /// An ad-hoc team's shared instructions; a catalog team uses its file body.
-    pub charter: Option<String>,
-    /// Each member's first prompt, by roster name; every member needs one.
+    /// Shared task given to every member; combined with per-member `member.task` or `tasks[name]` when both are set.
+    pub task: Option<PromptInput>,
+    /// Per-member first prompts by roster name (useful for catalog teams).
     pub tasks: IndexMap<String, PromptInput>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct TeamMemberRequest {
     pub name: String,
-    /// A catalog name or `agent://<name>`; with `spec` also `None`, a plain delegate.
+    /// A catalog name or `agent://<name>`; omit to delegate to a copy of this session.
     pub agent: Option<String>,
-    pub spec: Option<InlineSpec>,
-    /// Standing instructions for this member.
-    pub brief: Option<String>,
+    /// Role or standing instructions for this member; appended to the catalog agent's body when `agent` is also set.
+    pub instructions: Option<String>,
+    /// Subset of available tools to expose; narrows the catalog agent's tools when `agent` is also set.
+    pub tools: Option<Vec<String>>,
+    /// A model selector; wins over every other model source.
+    pub model: Option<String>,
+    /// JSON Schema of the result; overrides the agent's own `output`.
+    pub output: Option<Value>,
+    /// This member's specific assignment (optional when `TeamRequest::task` is set).
+    pub task: Option<PromptInput>,
 }
 
 pub struct TeamHandle {
@@ -92,20 +150,59 @@ pub struct TeamHandle {
     pub members: Vec<(String, ChildHandle)>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, specta::Type)]
-pub struct InlineSpec {
-    /// The agent body (after axo's fixed delegation framing).
-    pub prompt: String,
-    /// A subset of this session's tools; `None` keeps them all.
-    pub tools: Option<Vec<String>>,
-    pub model: Option<String>,
-    /// JSON Schema of the result.
-    pub output: Option<Value>,
+fn prompt_has_content(input: &PromptInput) -> bool {
+    input.parts.iter().any(|part| match part {
+        PromptPart::Text { text } | PromptPart::Paste { text } => !text.trim().is_empty(),
+        PromptPart::File { .. } | PromptPart::Content { .. } | PromptPart::Saved { .. } => true,
+    })
+}
+
+fn combine_prompt(
+    shared: Option<&PromptInput>,
+    specific: Option<PromptInput>,
+) -> Option<PromptInput> {
+    let shared = shared.filter(|input| prompt_has_content(input));
+    let specific = specific.filter(prompt_has_content);
+    match (shared, specific) {
+        (Some(shared), Some(specific)) => {
+            if let ([PromptPart::Text { text: a }], [PromptPart::Text { text: b }]) =
+                (shared.parts.as_slice(), specific.parts.as_slice())
+            {
+                return Some(format!("{}\n\n{}", a.trim_end(), b.trim_start()).into());
+            }
+            let mut parts = shared.parts.clone();
+            parts.push(PromptPart::Text {
+                text: "\n\n".into(),
+            });
+            parts.extend(specific.parts);
+            Some(PromptInput { parts })
+        }
+        (Some(shared), None) => Some(shared.clone()),
+        (None, Some(specific)) => Some(specific),
+        (None, None) => None,
+    }
+}
+
+fn append_context(mut input: PromptInput, context: Option<&str>) -> PromptInput {
+    let Some(context) = context.filter(|c| !c.trim().is_empty()) else {
+        return input;
+    };
+    if let [PromptPart::Text { text }] = input.parts.as_mut_slice() {
+        text.push_str("\n\nContext:\n");
+        text.push_str(context);
+    } else {
+        input.parts.push(PromptPart::Text {
+            text: format!("\n\nContext:\n{context}"),
+        });
+    }
+    input
 }
 
 pub struct ChildHandle {
     /// The parent's row, `agent_N`.
     pub job: String,
+    /// Short display name for this child (roster name for team members, solo name otherwise).
+    pub name: String,
     pub session: Arc<Session>,
 }
 
@@ -115,6 +212,7 @@ impl ChildHandle {
     pub fn receipt(&self) -> SpawnReceipt {
         SpawnReceipt::Child {
             job: self.job.clone(),
+            name: Some(self.name.clone()),
         }
     }
 }
@@ -246,6 +344,7 @@ pub(super) fn child_seed(hooks: &SessionHooks, path: PathBuf, link: SpawnLink) -
         sessions: parent.sessions.clone(),
         run_slots: parent.run_slots.clone(),
         docs: Some(hooks.prompt.sources.docs),
+        local_dir: Some(hooks.local_dir.clone()),
     });
     ChildSeed {
         path,
@@ -271,7 +370,7 @@ impl Session {
 
     #[ext(skip = "returns live child sessions; the wire method returns the receipt")]
     pub async fn spawn_team(&self, request: TeamRequest) -> Result<TeamHandle, Error> {
-        self.hooks.spawn_team(request, None).await
+        self.hooks.spawn_team(request, None, None).await
     }
 }
 
@@ -294,6 +393,7 @@ struct Resolved {
 
 struct Launch {
     resolved: Resolved,
+    name: Option<String>,
     task: PromptInput,
     header: Header,
     team: Option<TeamLink>,
@@ -334,16 +434,13 @@ impl SessionHooks {
     fn base_spec(
         &self,
         agent: Option<&str>,
-        spec: Option<InlineSpec>,
+        instructions: Option<&str>,
+        tools: Option<Vec<String>>,
+        output: Option<Value>,
         parent_tools: &[String],
     ) -> Result<AgentSpec, Error> {
-        Ok(match (agent, spec) {
-            (Some(_), Some(_)) => {
-                return Err(Error::InvalidInput(
-                    "SpawnRequest takes agent or spec, not both".into(),
-                ));
-            }
-            (Some(selector), None) => {
+        let mut spec = match agent {
+            Some(selector) => {
                 let name = catalog_name(selector);
                 let defs = self.definitions.get();
                 let Some(definition @ AgentDef::Agent(spec)) = defs.agent_def(name) else {
@@ -354,30 +451,41 @@ impl SessionHooks {
                 }
                 spec.clone()
             }
-            (None, Some(inline)) => {
-                if let Some(tools) = &inline.tools {
-                    for tool in tools {
-                        if !parent_tools.contains(tool) {
-                            return Err(Error::InvalidInput(format!(
-                                "Tool \"{tool}\" is not available to this session"
-                            )));
-                        }
-                    }
-                }
-                validate_output(inline.output.as_ref())?;
-                AgentSpec {
-                    body: inline.prompt.trim().to_owned(),
-                    tools: Some(inline.tools.unwrap_or_else(|| parent_tools.to_vec())),
-                    model: inline.model,
-                    output: inline.output,
-                    ..Default::default()
-                }
-            }
-            (None, None) => AgentSpec {
+            None => AgentSpec {
                 tools: Some(parent_tools.to_vec()),
                 ..Default::default()
             },
-        })
+        };
+        if let Some(extra) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            if spec.body.trim().is_empty() {
+                spec.body = extra.to_owned();
+            } else {
+                spec.body = format!("{}\n\n{extra}", spec.body.trim_end());
+            }
+        }
+        if let Some(requested_tools) = tools {
+            for tool in &requested_tools {
+                if !parent_tools.contains(tool) {
+                    return Err(Error::InvalidInput(format!(
+                        "Tool \"{tool}\" is not available to this session"
+                    )));
+                }
+                if let Some(allowed) = &spec.tools
+                    && !allowed.contains(tool)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "Tool \"{tool}\" is not allowed by agent \"{}\"",
+                        spec.name
+                    )));
+                }
+            }
+            spec.tools = Some(requested_tools);
+        }
+        if let Some(output) = output {
+            validate_output(Some(&output))?;
+            spec.output = Some(output);
+        }
+        Ok(spec)
     }
 
     async fn resolve(
@@ -500,9 +608,34 @@ impl SessionHooks {
         depth: u32,
         tool: Option<ToolAdmission>,
     ) -> Result<Vec<ChildHandle>, Error> {
+        struct PreparedChild {
+            child: Arc<Session>,
+            seed: Arc<ChildSeed>,
+            model: String,
+            first: FirstPrompt,
+            task_text: String,
+            board_max_seq: Option<u64>,
+        }
+        struct ClaimedChild {
+            child: Arc<Session>,
+            seed: Arc<ChildSeed>,
+            model: String,
+            message: QueuedMessage,
+            first_sub_id: Option<String>,
+            task_text: String,
+            board_max_seq: Option<u64>,
+        }
+
+        let root_log = self.coordination_log();
+        let sender = self.self_sender(root_log.as_deref());
+        let parent_label = match &sender {
+            Sender::Agent { label, .. } => label.clone(),
+            Sender::User => "user".to_owned(),
+        };
         let mut prepared = Vec::with_capacity(children.len());
         for Launch {
             resolved,
+            name,
             task,
             mut header,
             team,
@@ -520,10 +653,12 @@ impl SessionHooks {
                 writes,
             } = resolved;
             let link = SpawnLink {
+                root_session_id: self.root_session_id.clone(),
                 parent_session_id: self.session_id.clone(),
                 call_id: tool.as_ref().map(|tool| tool.call_id.clone()),
                 depth,
                 agent,
+                name,
                 model: selector,
                 spec,
                 limits,
@@ -562,7 +697,7 @@ impl SessionHooks {
                     model: Some(model),
                     thinking: Some(thinking),
                     tier: child_tier,
-                    session_id: child_id,
+                    session_id: child_id.clone(),
                     writer,
                     entries: Vec::new(),
                     projection: Projection::default(),
@@ -571,30 +706,72 @@ impl SessionHooks {
                 })
                 .await?,
             );
-            let first = child.prepare_first(task).await?;
-            prepared.push((child, seed, expanded_model, first));
+            let task_text = plain_text(&task.parts);
+            let mut effective_task = task;
+            let board_max_seq = if let Some(log) = &root_log {
+                let (board_msgs, board_omitted) = log.unread_wave_board_messages(&child_id);
+                if let Some(last) = board_msgs.last() {
+                    let block = format_catchup(&RoomScope::Board, &board_msgs, board_omitted);
+                    effective_task.parts.push(PromptPart::Text {
+                        text: format!("\n\n{block}"),
+                    });
+                    Some(last.seq)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let parent_provenance = SubmissionProvenance::Agent {
+                session_id: self.session_id.clone(),
+                route: SendKind::FollowUp,
+                name: Some(parent_label.clone()),
+                call_id: tool.as_ref().map(|t| t.call_id.clone()),
+                coordination_id: None,
+                room: Some(RoomScope::Board),
+            };
+            let first = child
+                .prepare_first(effective_task, Some(parent_provenance))
+                .await?;
+            prepared.push(PreparedChild {
+                child,
+                seed,
+                model: expanded_model,
+                first,
+                task_text,
+                board_max_seq,
+            });
         }
         // ponytail: an I/O failure from here until the parent's child_start leaves unreachable
         // child files; add SessionStore::delete if that shows up.
         let mut claimed = Vec::with_capacity(prepared.len());
-        for (child, seed, model, first) in prepared {
-            let message = child.claim_first(first).await?;
-            claimed.push((child, seed, model, message));
+        for item in prepared {
+            let first_sub_id = item.first.submission_id().map(str::to_owned);
+            let message = item.child.claim_first(item.first).await?;
+            claimed.push(ClaimedChild {
+                child: item.child,
+                seed: item.seed,
+                model: item.model,
+                message,
+                first_sub_id,
+                task_text: item.task_text,
+                board_max_seq: item.board_max_seq,
+            });
         }
         let jobs = &self.tools.runner.jobs;
         let ids: Vec<_> = claimed
             .iter()
-            .map(|(child, seed, model, _)| {
-                let link = &seed.link;
+            .map(|item| {
+                let link = &item.seed.link;
                 jobs.reserve_child(ChildRun {
-                    session_id: child.hooks.session_id.clone(),
+                    session_id: item.child.hooks.session_id.clone(),
                     call_id: tool.as_ref().map(|tool| tool.call_id.clone()),
                     depth: link.depth,
                     // Stamped by `child_start_entry`.
                     started_at: 0,
-                    path: child.path().to_path_buf(),
+                    path: item.child.path().to_path_buf(),
                     agent: link.agent.clone(),
-                    model: model.clone(),
+                    model: item.model.clone(),
                     phase: ChildPhase::Queued,
                     // Live from creation; the session table re-pins and parks it later.
                     resident: true,
@@ -602,6 +779,7 @@ impl SessionHooks {
                     unread_mail: 0,
                     tree_usage: Default::default(),
                     team: link.team.as_ref().map(TeamLink::team_ref),
+                    last_idle_outcome: None,
                 })
             })
             .collect();
@@ -623,19 +801,64 @@ impl SessionHooks {
         }
         let is_team = claimed
             .first()
-            .is_some_and(|(_, seed, _, _)| seed.link.team.is_some());
+            .is_some_and(|item| item.seed.link.team.is_some());
         let mut handles = Vec::with_capacity(claimed.len());
         let mut first_runs = Vec::with_capacity(claimed.len());
-        for ((child, seed, _, message), id) in claimed.into_iter().zip(ids) {
-            self.inherited.sessions.insert_live(
-                child.hooks.session_id.clone(),
-                seed,
-                child.clone(),
-            );
-            first_runs.push(message);
+        for (item, id) in claimed.into_iter().zip(ids) {
+            let job_id = id.to_string();
+            let child_id = item.child.hooks.session_id.clone();
+            let label = item
+                .seed
+                .link
+                .team
+                .as_ref()
+                .map(|t| t.member.clone())
+                .or_else(|| item.seed.link.name.clone())
+                .unwrap_or_else(|| job_id.clone());
+            if let Some(log) = &root_log {
+                log.record_participant(ParticipantRecord {
+                    session_id: child_id.clone(),
+                    parent_session_id: Some(self.session_id.clone()),
+                    job_id: Some(job_id),
+                    label: label.clone(),
+                    agent: item.seed.link.agent.clone(),
+                    model: Some(item.model),
+                    team: item.seed.link.team.as_ref().map(|t| TeamSummary {
+                        owner_session_id: self.session_id.clone(),
+                        team_id: t.id.clone(),
+                        name: t.name.clone(),
+                        member: t.member.clone(),
+                    }),
+                });
+                log.append_message(NewCoordinationMessage {
+                    scope: RoomScope::Board,
+                    from: sender.clone(),
+                    kind: MessageKind::Task,
+                    wake: Vec::new(),
+                    text: item.task_text,
+                    ref_id: None,
+                    recipients: vec![RecipientDelivery {
+                        session_id: child_id.clone(),
+                        label: label.clone(),
+                        submission_id: item.first_sub_id.clone(),
+                        message_ref: None,
+                        status: RecipientStatus::Queued,
+                    }],
+                });
+                if let (Some(sub_id), Some(max_seq)) =
+                    (item.first_sub_id.as_deref(), item.board_max_seq)
+                {
+                    log.reserve_cursors(sub_id, vec![(child_id.clone(), "board".into(), max_seq)]);
+                }
+            }
+            self.inherited
+                .sessions
+                .insert_live(child_id, item.seed, item.child.clone());
+            first_runs.push(item.message);
             handles.push(ChildHandle {
                 job: id.to_string(),
-                session: child,
+                name: label,
+                session: item.child,
             });
         }
         if is_team {
@@ -678,17 +901,21 @@ impl SessionHooks {
         let depth = self.child_depth()?;
         let parent_tools = self.parent_tools();
         let SpawnRequest {
+            name,
             agent,
-            spec,
+            instructions,
+            tools,
             task,
             model,
             output,
         } = request;
-        let mut spec = self.base_spec(agent.as_deref(), spec, &parent_tools)?;
-        if let Some(output) = output {
-            validate_output(Some(&output))?;
-            spec.output = Some(output);
-        }
+        let spec = self.base_spec(
+            agent.as_deref(),
+            instructions.as_deref(),
+            tools,
+            output,
+            &parent_tools,
+        )?;
         let origin = tool
             .as_ref()
             .map_or(SpawnOrigin::Host, |tool| SpawnOrigin::Tool {
@@ -697,10 +924,16 @@ impl SessionHooks {
         let resolved = self
             .resolve(spec, model.as_deref(), &task, depth, &origin, None)
             .await?;
+        let taken = self
+            .coordination_log()
+            .map(|log| log.participant_labels())
+            .unwrap_or_default();
+        let chosen_name = resolve_solo_name(name.as_deref(), &taken);
         let mut handles = self
             .launch(
                 vec![Launch {
                     resolved,
+                    name: Some(chosen_name),
                     task,
                     header: Header::new(self.inherited.cwd.clone(), None, None),
                     team: None,
@@ -715,15 +948,21 @@ impl SessionHooks {
     pub(super) async fn spawn_team(
         &self,
         request: TeamRequest,
+        context: Option<&str>,
         tool: Option<ToolAdmission>,
     ) -> Result<TeamHandle, Error> {
         let depth = self.child_depth()?;
         let TeamRequest {
             team,
             members,
-            charter,
+            task: shared_task,
             mut tasks,
         } = request;
+        struct MemberPlan {
+            request: TeamMemberRequest,
+            /// Defined team file `brief` (unused for ad-hoc teams).
+            brief: Option<String>,
+        }
         let (members, charter, team_name) = match (team, members.is_empty()) {
             (Some(selector), true) => {
                 let name = catalog_name(&selector);
@@ -736,18 +975,15 @@ impl SessionHooks {
                         "{name} is an agent, not a team"
                     )));
                 };
-                if charter.is_some() {
-                    return Err(Error::InvalidInput(
-                        "A defined team has its own charter".into(),
-                    ));
-                }
                 let members = team
                     .members
                     .iter()
-                    .map(|member| TeamMemberRequest {
-                        name: member.roster_name().to_owned(),
-                        agent: Some(member.agent.clone()),
-                        spec: None,
+                    .map(|member| MemberPlan {
+                        request: TeamMemberRequest {
+                            name: member.roster_name().to_owned(),
+                            agent: Some(member.agent.clone()),
+                            ..Default::default()
+                        },
                         brief: member.brief.clone(),
                     })
                     .collect::<Vec<_>>();
@@ -765,13 +1001,18 @@ impl SessionHooks {
                     if !names.insert(name) {
                         return Err(Error::InvalidInput(format!("Duplicate member \"{name}\"")));
                     }
-                    if member.agent.is_some() && member.spec.is_some() {
-                        return Err(Error::InvalidInput(format!(
-                            "Member {name} takes agent or spec, not both"
-                        )));
-                    }
                 }
-                (members, charter.unwrap_or_default().trim().to_owned(), None)
+                (
+                    members
+                        .into_iter()
+                        .map(|request| MemberPlan {
+                            request,
+                            brief: None,
+                        })
+                        .collect(),
+                    String::new(),
+                    None,
+                )
             }
             (Some(_), false) => {
                 return Err(Error::InvalidInput(
@@ -798,19 +1039,34 @@ impl SessionHooks {
             )));
         }
         for key in tasks.keys() {
-            if !members.iter().any(|member| &member.name == key) {
+            if !members.iter().any(|member| &member.request.name == key) {
                 return Err(Error::InvalidInput(format!(
                     "tasks names {key}, which is not a member"
                 )));
             }
         }
-        for member in &members {
-            if !tasks.contains_key(&member.name) {
+        let mut member_tasks = Vec::with_capacity(n);
+        for plan in &members {
+            let name = &plan.request.name;
+            let map_task = tasks.shift_remove(name).filter(prompt_has_content);
+            let inline_task = plan
+                .request
+                .task
+                .as_ref()
+                .filter(|t| prompt_has_content(t))
+                .cloned();
+            if map_task.is_some() && inline_task.is_some() {
                 return Err(Error::InvalidInput(format!(
-                    "No task for member {}",
-                    member.name
+                    "Member {name} has both member.task and tasks[{name}]; set one"
                 )));
             }
+            let combined = combine_prompt(shared_task.as_ref(), map_task.or(inline_task))
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "No task for member {name} (pass a shared task, member.task, or tasks[{name}])"
+                    ))
+                })?;
+            member_tasks.push(append_context(combined, context));
         }
         let origin = tool
             .as_ref()
@@ -819,15 +1075,19 @@ impl SessionHooks {
             });
         let parent_tools = self.parent_tools();
         let mut resolved_members = Vec::with_capacity(n);
-        for member in members {
-            let task = tasks
-                .shift_remove(&member.name)
-                .expect("validated member task");
-            let spec = self.base_spec(member.agent.as_deref(), member.spec, &parent_tools)?;
+        for (plan, task) in members.into_iter().zip(member_tasks) {
+            let member = plan.request;
+            let spec = self.base_spec(
+                member.agent.as_deref(),
+                member.instructions.as_deref(),
+                member.tools,
+                member.output,
+                &parent_tools,
+            )?;
             let resolved = self
                 .resolve(
                     spec,
-                    None,
+                    member.model.as_deref(),
                     &task,
                     depth,
                     &origin,
@@ -837,7 +1097,7 @@ impl SessionHooks {
                     }),
                 )
                 .await?;
-            resolved_members.push((member.name, member.brief, resolved, task));
+            resolved_members.push((member.name, plan.brief, resolved, task));
         }
         let id = self.tools.runner.jobs.reserve_team();
         let headers: Vec<_> = (0..n)
@@ -860,6 +1120,7 @@ impl SessionHooks {
                 names.push(name.clone());
                 Launch {
                     resolved,
+                    name: None,
                     task,
                     header,
                     team: Some(TeamLink {
@@ -909,6 +1170,7 @@ fn start_first_run(child: &Session, message: QueuedMessage, jobs: Arc<JobRegistr
                             run_id: None,
                             text: format!("The task could not start: {error}"),
                             is_error: true,
+                            stopped: false,
                             partial: false,
                             note: false,
                             usage: None,
@@ -931,7 +1193,15 @@ pub(crate) const PUSH_RESULT_CLAUSE: &str =
     "its result arrives automatically as a message when it finishes, so keep working or call wait.";
 pub(crate) const PULL_RESULT_CLAUSE: &str =
     "call wait or read proc://agent_N/result to retrieve its result when it finishes.";
-const SPAWN_DESCRIPTION: &str = "Spawn a subagent: a separate session that works on task in the background. Returns its id (agent_N) at once; its result arrives automatically as a message when it finishes, so keep working or call wait. Pass agent://<name> references as agent, even if unlisted; do not recreate them with spec. Prefer a defined agent; write an inline spec only when none fits; omit agent, spec and members to delegate to a copy of yourself. Leave model unset unless asked or clearly warranted. A team runs several agents at once that can message each other: name a defined team in agent, or list an ad-hoc roster in members; give every member a task, or one per member in tasks. Message a subagent with send (steer: true to interrupt its current work); read proc://agent_N for status, proc://agent_N/result for its result, proc://agent_N/transcript for its conversation.";
+const SPAWN_DESCRIPTION: &str = "Spawn a background subagent or team (agent_N / team_N). Always give solo agents a short one-word name (e.g. auth, tests, parser). Pass agent://<name> for defined agents/teams, members for an ad-hoc team, or omit to copy yourself. Results arrive when runs finish; read proc://agent_N for status or transcript.";
+const SPAWN_GUIDELINES: &[Cow<'static, str>] = &[
+    Cow::Borrowed(
+        "Subagents stay Idle with full context after finishing; call send to continue or follow up instead of redoing work or respawning.",
+    ),
+    Cow::Borrowed(
+        "spawn runs in the background and wakes you when results land; keep working, call wait, or end your turn.",
+    ),
+];
 
 pub(super) struct SpawnTool {
     hooks: OnceLock<Weak<SessionHooks>>,
@@ -996,53 +1266,49 @@ impl SpawnTool {
                 description.push_str(name);
             }
         }
-        let inline_spec = json!({
-            "type": "object",
-            "description": "An inline agent, only when no defined agent fits.",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "The agent's instructions."
-                },
-                "tools": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "A subset of your tools; omit to keep them all."
-                },
-                "model": {
-                    "type": "string",
-                    "description": "A model selector; omit to inherit."
-                },
-                "output": {
-                    "type": "object",
-                    "description": "JSON Schema the agent's result must match."
-                }
-            },
-            "required": ["prompt"]
-        });
         Self {
             hooks: OnceLock::new(),
             description,
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Single agents only: a short one-word name (lowercase letters, digits and -, e.g. auth, tests, parser). Always provide a descriptive name; omit for teams."
+                    },
                     "agent": {
                         "type": "string",
-                        "description": "An agent or team name or agent://<name> reference, including unlisted ones. Omit agent, spec and members to delegate to a copy of yourself."
+                        "description": "Catalog agent or team name (or agent://<name>), including unlisted ones. Omit agent and members to delegate to a copy of yourself."
                     },
-                    "spec": inline_spec.clone(),
+                    "instructions": {
+                        "type": "string",
+                        "description": "Single agents only: role or standing instructions (appended to agent's instructions when agent is also set)."
+                    },
+                    "tools": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Single agents only: subset of your tools to expose (narrows agent's tools when agent is set); omit to keep defaults."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Single agents only: a model selector (provider/model or @role, optional :thinking). Omit to use the agent's or your own."
+                    },
+                    "output": {
+                        "type": "object",
+                        "description": "Single agents only: JSON Schema the result must match; overrides the agent's own."
+                    },
                     "task": {
                         "type": "string",
-                        "description": "What the agent must do: its first message. It sees only this, context and its own instructions. In a team, every member without its own entry in tasks gets it."
+                        "description": "What the agent or team must do. For teams, shared goal given to every member (combined with per-member task if also set)."
                     },
                     "tasks": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
-                        "description": "Teams only: a task per member, by member name."
+                        "description": "Teams only (useful for defined teams): per-member task by member name."
                     },
                     "members": {
                         "type": "array",
-                        "description": "An ad-hoc team, only when no defined team fits: its members, in order.",
+                        "description": "An ad-hoc team (when no defined team fits): its members, in order.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1052,34 +1318,40 @@ impl SpawnTool {
                                 },
                                 "agent": {
                                     "type": "string",
-                                    "description": "An agent name or agent://<name> reference; omit agent and spec for a copy of yourself."
+                                    "description": "Optional catalog agent name or agent://<name>; omit for a copy of yourself."
                                 },
-                                "spec": inline_spec,
-                                "brief": {
+                                "instructions": {
                                     "type": "string",
-                                    "description": "Standing instructions for this member."
+                                    "description": "Optional role or standing instructions (appended to agent's instructions if agent is also set)."
+                                },
+                                "tools": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional subset of your tools to expose (narrows agent's tools if agent is set)."
+                                },
+                                "model": {
+                                    "type": "string",
+                                    "description": "Optional model selector (provider/model or @role, optional :thinking)."
+                                },
+                                "output": {
+                                    "type": "object",
+                                    "description": "Optional JSON Schema the member's result must match."
+                                },
+                                "task": {
+                                    "type": "string",
+                                    "description": "This member's specific assignment (optional when top-level task is set)."
                                 }
                             },
-                            "required": ["name"]
+                            "required": ["name"],
+                            "additionalProperties": false
                         }
-                    },
-                    "charter": {
-                        "type": "string",
-                        "description": "Ad-hoc teams only: instructions every member shares."
                     },
                     "context": {
                         "type": "string",
-                        "description": "Background the agent needs: findings, paths, constraints."
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Single agents only: a model selector (provider/model or @role, optional :thinking). Omit to use the agent's or your own."
-                    },
-                    "output": {
-                        "type": "object",
-                        "description": "Single agents only: JSON Schema the result must match; overrides the agent's own."
+                        "description": "Background the agent or team needs: findings, paths, constraints."
                     }
-                }
+                },
+                "additionalProperties": false
             }),
         }
     }
@@ -1090,46 +1362,52 @@ impl SpawnTool {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SpawnArguments {
+    name: Option<String>,
     agent: Option<String>,
-    spec: Option<InlineSpec>,
+    instructions: Option<String>,
+    tools: Option<Vec<String>>,
     task: Option<String>,
     tasks: Option<IndexMap<String, String>>,
     members: Option<Vec<TeamMemberRequest>>,
-    charter: Option<String>,
     context: Option<String>,
     model: Option<String>,
     output: Option<Value>,
 }
 
-fn single_output(id: String) -> ToolOutput {
+fn single_output(id: String, name: Option<String>) -> ToolOutput {
+    let text = match name.as_deref().filter(|n| !n.is_empty() && *n != id) {
+        Some(name) => format!("Spawned {id} ({name})."),
+        None => format!("Spawned {id}."),
+    };
     ToolOutput {
-        content: vec![UserBlock::Text {
-            text: format!(
-                "Spawned {id}. It works in the background; its result arrives as a message when it finishes. Read proc://{id} for its status; use send to give it a follow-up."
-            ),
-        }],
+        content: vec![UserBlock::Text { text }],
         details: Some(
-            serde_json::to_value(SpawnReceipt::Child { job: id })
+            serde_json::to_value(SpawnReceipt::Child { job: id, name })
                 .expect("serializable spawn receipt"),
         ),
         ..ToolOutput::default()
     }
 }
 
-fn team_output(team: &str, members: impl Iterator<Item = (String, String)>) -> ToolOutput {
+fn team_output(
+    team: &str,
+    name: Option<&str>,
+    members: impl Iterator<Item = (String, String)>,
+) -> ToolOutput {
     let jobs: IndexMap<_, _> = members.collect();
     let list = jobs
         .iter()
         .map(|(member, id)| format!("{member} {id}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let text = match name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("Spawned {team} ({name}): {list}."),
+        None => format!("Spawned {team}: {list}."),
+    };
     ToolOutput {
-        content: vec![UserBlock::Text {
-            text: format!(
-                "Spawned team {team}: {list}. Members work in the background and can message each other; each member's result arrives as a message when it finishes. Read proc://<id> for a member's status; use send to message one."
-            ),
-        }],
+        content: vec![UserBlock::Text { text }],
         details: Some(
             serde_json::to_value(SpawnReceipt::Team {
                 team: team.to_owned(),
@@ -1149,6 +1427,10 @@ impl Tool for SpawnTool {
 
     fn description(&self) -> &str {
         &self.description
+    }
+
+    fn prompt_guidelines(&self) -> &[Cow<'static, str>] {
+        SPAWN_GUIDELINES
     }
 
     fn parameters(&self) -> &Value {
@@ -1173,12 +1455,13 @@ impl Tool for SpawnTool {
             output
         };
         let SpawnArguments {
+            name,
             agent,
-            spec,
+            instructions,
+            tools,
             task,
             tasks,
             members,
-            charter,
             context,
             model,
             output,
@@ -1200,6 +1483,7 @@ impl Tool for SpawnTool {
             return Ok(structured(match &first.team {
                 Some(team) => team_output(
                     &team.id,
+                    team.name.as_deref(),
                     children.iter().map(|child| {
                         (
                             child.team.as_ref().expect("team member").member.clone(),
@@ -1207,7 +1491,13 @@ impl Tool for SpawnTool {
                         )
                     }),
                 ),
-                None => single_output(first.id.to_string()),
+                None => {
+                    let adopted_name = hooks
+                        .coordination_log()
+                        .and_then(|log| log.participant(&first.session_id))
+                        .map(|p| p.label);
+                    single_output(first.id.to_string(), adopted_name)
+                }
             }));
         }
         let defs = hooks.definitions.get();
@@ -1220,36 +1510,22 @@ impl Tool for SpawnTool {
                     _ => None,
                 });
         let is_team = if members.is_some() {
-            if agent.is_some() || spec.is_some() {
+            if agent.is_some() {
                 return Err(ToolError(
-                    "members defines an ad-hoc team; drop agent and spec".into(),
+                    "members defines an ad-hoc team; drop top-level agent".into(),
                 ));
             }
             true
-        } else if named_team.is_some() {
-            if spec.is_some() {
-                return Err(ToolError("agent names a team; drop spec".into()));
-            }
-            true
         } else {
-            false
-        };
-        let with_context = |task: String| -> PromptInput {
-            match context
-                .as_deref()
-                .filter(|context| !context.trim().is_empty())
-            {
-                Some(context) => format!("{task}\n\nContext:\n{context}").into(),
-                None => task.into(),
-            }
+            named_team.is_some()
         };
         let admission = Some(ToolAdmission {
             call_id: cx.parent.as_deref().unwrap_or(&cx.call.id).to_owned(),
             invocation: cx.invocation,
         });
         if !is_team {
-            if tasks.is_some() || charter.is_some() {
-                return Err(ToolError("tasks and charter apply only to teams".into()));
+            if tasks.is_some() {
+                return Err(ToolError("tasks applies only to teams".into()));
             }
             let task = task
                 .filter(|task| !task.trim().is_empty())
@@ -1257,9 +1533,11 @@ impl Tool for SpawnTool {
             let handle = hooks
                 .spawn(
                     SpawnRequest {
+                        name,
                         agent,
-                        spec,
-                        task: with_context(task),
+                        instructions,
+                        tools,
+                        task: append_context(task.into(), context.as_deref()),
                         model,
                         output,
                     },
@@ -1267,53 +1545,38 @@ impl Tool for SpawnTool {
                 )
                 .await
                 .map_err(|error| ToolError(error.to_string()))?;
-            return Ok(structured(single_output(handle.job)));
+            return Ok(structured(single_output(handle.job, Some(handle.name))));
         }
-        if model.is_some() || output.is_some() {
+        if instructions.is_some() || tools.is_some() || model.is_some() || output.is_some() {
             return Err(ToolError(
-                "model and output apply to a single agent; set them in agent files or member specs"
+                "instructions, tools, model, and output apply to a single agent; set them on each member in members[]"
                     .into(),
             ));
         }
-        let names: Vec<_> = match named_team {
-            Some(team) => team
-                .members
-                .iter()
-                .map(|member| member.roster_name().to_owned())
-                .collect(),
-            None => members
-                .as_ref()
-                .expect("ad-hoc roster")
-                .iter()
-                .map(|member| member.name.clone())
-                .collect(),
-        };
-        let mut provided_tasks = tasks.unwrap_or_default();
-        let mut member_tasks = IndexMap::new();
-        for name in names {
-            if let Some(task) = provided_tasks.shift_remove(&name).or_else(|| task.clone())
-                && !task.trim().is_empty()
-            {
-                member_tasks.insert(name, with_context(task));
-            }
-        }
-        for (name, task) in provided_tasks {
-            member_tasks.insert(name, task.into());
-        }
+        let shared_task: Option<PromptInput> =
+            task.filter(|t| !t.trim().is_empty()).map(PromptInput::from);
+        let provided_tasks: IndexMap<String, PromptInput> = tasks
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k, PromptInput::from(v)))
+            .collect();
+        let named_team_name = named_team.map(|team| team.name.clone());
         let handle = hooks
             .spawn_team(
                 TeamRequest {
                     team: agent,
                     members: members.unwrap_or_default(),
-                    charter,
-                    tasks: member_tasks,
+                    task: shared_task,
+                    tasks: provided_tasks,
                 },
+                context.as_deref(),
                 admission,
             )
             .await
             .map_err(|error| ToolError(error.to_string()))?;
         Ok(structured(team_output(
             &handle.team,
+            named_team_name.as_deref(),
             handle
                 .members
                 .into_iter()

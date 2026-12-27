@@ -234,7 +234,7 @@ async fn tools_policy_state_command_and_events() {
         .chain(turn(
             "spawn",
             "spawn",
-            json!({"spec": {"prompt": "Review."}, "task": "Review it"}),
+            json!({"instructions": "Review.", "task": "Review it"}),
         ));
     let host = Host::scripted(turns.collect()).await;
     package(&host, true);

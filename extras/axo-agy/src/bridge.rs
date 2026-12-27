@@ -460,25 +460,25 @@ async fn drain_mid_turn_state(
 ) -> Vec<Value> {
     let mut steps = Vec::new();
 
-    if peeked.has_deliveries {
-        match run
-            .ack_mid_turn(MidTurnAck {
-                steer_ids: Vec::new(),
-                latch_setup: false,
-                take_deliveries: true,
-            })
-            .await
-        {
-            Ok(committed) => {
-                for msg in &committed {
-                    if let Some(text) = extract_delivery_text(msg) {
-                        steps.push(system_step(text));
-                    }
+    // Always drain during PreInvocation so passive quiet notes piggyback on the model
+    // invocation that is already about to run without keeping `handle_stop` alive.
+    match run
+        .ack_mid_turn(MidTurnAck {
+            steer_ids: Vec::new(),
+            latch_setup: false,
+            take_deliveries: true,
+        })
+        .await
+    {
+        Ok(committed) => {
+            for msg in &committed {
+                if let Some(text) = extract_delivery_text(msg) {
+                    steps.push(system_step(text));
                 }
             }
-            Err(err) => {
-                warn!(%err, conversation_id, "failed to drain mid-turn deliveries");
-            }
+        }
+        Err(err) => {
+            warn!(%err, conversation_id, "failed to drain mid-turn deliveries");
         }
     }
 

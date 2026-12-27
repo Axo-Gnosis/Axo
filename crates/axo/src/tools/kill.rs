@@ -1,4 +1,4 @@
-//! `kill`: stops a background job or a subagent's run.
+//! `kill`: stops a background job, a subagent's run, or every running member of a team.
 
 use std::sync::{Arc, LazyLock};
 
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::coordination::KillReceipt;
 use crate::jobs::{JobId, Killer};
+use crate::session::coordination::parse_team_id;
 use crate::tools::SessionTools;
 
 pub(crate) const KILL: &str = "kill";
@@ -39,7 +40,7 @@ impl Tool for KillTool {
     }
 
     fn description(&self) -> &str {
-        "Stop a background job (bg_N) or a subagent's run (agent_N). List them with read proc://."
+        "Stop a background job (bg_N), a subagent's run (agent_N), or a team (team_N). List them with read proc://."
     }
 
     fn parameters(&self) -> &Value {
@@ -52,24 +53,41 @@ impl Tool for KillTool {
     }
 
     async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let id = cx
+        let raw_id = cx
             .call
             .arguments
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let id = JobId::parse(id)
-            .ok_or_else(|| ToolError(format!("{id} is not a job id; use bg_N or agent_N")))?;
-        let stopping = self.tools.runner.jobs.kill(id, Killer::Model);
-        let text = if stopping {
-            format!("Stopping {id}.")
+        let (id, stopping, text) = if let Some(team_id) = parse_team_id(raw_id) {
+            let count = self
+                .tools
+                .runner
+                .jobs
+                .kill_team(team_id)
+                .ok_or_else(|| ToolError(format!("No team {team_id}")))?;
+            let stopping = count > 0;
+            let text = if stopping {
+                format!("Stopping {team_id} ({count} running).")
+            } else {
+                format!("{team_id} has no running members.")
+            };
+            (team_id.to_owned(), stopping, text)
         } else {
-            format!("{id} is not running.")
+            let id = JobId::parse(raw_id).ok_or_else(|| {
+                ToolError(format!(
+                    "{raw_id} is not a job or team id; use bg_N, agent_N, or team_N"
+                ))
+            })?;
+            let stopping = self.tools.runner.jobs.kill(id, Killer::Model);
+            let text = if stopping {
+                format!("Stopping {id}.")
+            } else {
+                format!("{id} is not running.")
+            };
+            (id.to_string(), stopping, text)
         };
-        let receipt = json!(KillReceipt {
-            id: id.to_string(),
-            stopping
-        });
+        let receipt = json!(KillReceipt { id, stopping });
         Ok(ToolOutput {
             content: vec![UserBlock::Text { text }],
             structured_content: cx.parent.is_some().then(|| receipt.clone()),

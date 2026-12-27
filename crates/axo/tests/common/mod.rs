@@ -523,6 +523,8 @@ impl Tool for Hang {
 
 /// Blocks until released; notifies `started` when it begins.
 struct Gate {
+    name: &'static str,
+    sequential: bool,
     started: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -530,7 +532,7 @@ struct Gate {
 #[async_trait]
 impl Tool for Gate {
     fn name(&self) -> &str {
-        "gate"
+        self.name
     }
     fn description(&self) -> &str {
         "Blocks until released."
@@ -538,6 +540,13 @@ impl Tool for Gate {
     fn parameters(&self) -> &Value {
         static SCHEMA: LazyLock<Value> = LazyLock::new(|| json!({"type": "object"}));
         &SCHEMA
+    }
+    fn execution_mode(&self) -> axo_agent::ExecutionMode {
+        if self.sequential {
+            axo_agent::ExecutionMode::Sequential
+        } else {
+            axo_agent::ExecutionMode::Parallel
+        }
     }
     async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
         self.started.notify_one();
@@ -562,12 +571,134 @@ impl Gated {
     }
 
     pub fn tool(&self) -> axo::HostTool {
+        self.make_tool("gate", false)
+    }
+
+    pub fn sequential(&self, name: &'static str) -> axo::HostTool {
+        self.make_tool(name, true)
+    }
+
+    fn make_tool(&self, name: &'static str, sequential: bool) -> axo::HostTool {
         let (started, release) = (self.started.clone(), self.release.clone());
         axo::HostTool::direct(Arc::new(move |_: &Arc<axo::SessionTools>| {
             Arc::new(Gate {
+                name,
+                sequential,
                 started: started.clone(),
                 release: release.clone(),
             }) as Arc<dyn Tool>
         }))
     }
+}
+
+pub fn team_options(dir: &Path) -> SessionOptions {
+    SessionOptions {
+        host: axo::Registrations {
+            definitions: axo::Definitions {
+                agents: vec![
+                    axo::AgentSpec {
+                        name: "alpha".into(),
+                        description: "Alpha does A".into(),
+                        model: Some("test/a".into()),
+                        ..Default::default()
+                    },
+                    axo::AgentSpec {
+                        name: "beta".into(),
+                        description: "Beta does B".into(),
+                        model: Some("test/b".into()),
+                        ..Default::default()
+                    },
+                    axo::AgentSpec {
+                        name: "gamma".into(),
+                        description: "Gamma does C".into(),
+                        model: Some("test/c".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..options(dir)
+    }
+}
+
+pub async fn spawn_team(parent: &Session, members: &[(&str, &str, &str)]) -> axo::TeamHandle {
+    let mut member_reqs = Vec::with_capacity(members.len());
+    let mut tasks = indexmap::IndexMap::with_capacity(members.len());
+    for &(name, agent, task) in members {
+        member_reqs.push(axo::TeamMemberRequest {
+            name: name.into(),
+            agent: Some(agent.into()),
+            ..Default::default()
+        });
+        tasks.insert(name.into(), task.into());
+    }
+    parent
+        .spawn_team(axo::TeamRequest {
+            members: member_reqs,
+            tasks,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+pub fn transcript_text(req: &axo_ai::testing::RecordedRequest) -> String {
+    req.transcript
+        .iter()
+        .filter_map(|msg| match msg {
+            axo_ai::Message::User(user) => Some(
+                user.content
+                    .iter()
+                    .filter_map(axo_ai::UserBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            axo_ai::Message::ToolResult(result) => Some(
+                result
+                    .content
+                    .iter()
+                    .filter_map(axo_ai::UserBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+pub fn tool_result<'a>(lines: &'a [Value], call_id: &str) -> &'a Value {
+    let idx = only(lines, call_id, |v| {
+        v["type"] == "message" && v["message"]["toolCallId"] == call_id
+    });
+    &lines[idx]
+}
+
+pub async fn wait_job_end(parent: &Session, job_id: &str) {
+    entry(
+        parent,
+        |e| matches!(e, Entry::JobEnd { job_id: id, .. } if id == job_id),
+    )
+    .await;
+}
+
+pub async fn wait_child_waiting(parent: &Session, job_id: &str) {
+    until(|| {
+        parent
+            .jobs()
+            .into_iter()
+            .find(|j| j.id == job_id)
+            .is_some_and(|j| {
+                matches!(
+                    j.kind,
+                    axo::JobKind::Child {
+                        progress: Some(ref p),
+                        ..
+                    } if p.waiting
+                )
+            })
+    })
+    .await;
 }

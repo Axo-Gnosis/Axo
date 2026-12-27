@@ -136,7 +136,7 @@ impl ReadTool {
                     "path": Paths::schema("File or directory (relative or absolute), or a list of them. Append a line selector to read ranges: src/a.rs:5-16,960-973"),
                     "lineBytes": {
                         "type": "object",
-                        "description": "Page a long line of one virtual URL without a selector. Use a 1-based line and a UTF-8 byte offset starting at 0, then the returned nextOffset.",
+                        "description": "Page a long line of one file or virtual URL without a selector. Use a 1-based line and a UTF-8 byte offset starting at 0, then the returned nextOffset.",
                         "properties": {
                             "line": {"type":"integer", "minimum":1},
                             "offset": {"type":"integer", "minimum":0}
@@ -168,14 +168,18 @@ impl ReadTool {
         let specs = specs.transpose().map_err(ToolError)?;
         let specs = specs.as_deref();
 
-        if page.is_none()
-            && let Ok(Located::File { url, path, .. }) =
-                self.tools.locate(&target).await.map(Located::existing)
+        if let Ok(Located::File { url, path, .. }) =
+            self.tools.locate(&target).await.map(Located::existing)
             && tokio::fs::metadata(&path)
                 .await
                 .is_ok_and(|meta| meta.is_dir())
         {
             let shown = url.map_or_else(|| target.clone(), |url| url.to_string());
+            if page.is_some() {
+                return Err(ToolError(format!(
+                    "{shown} is a directory; lineBytes applies to files"
+                )));
+            }
             if specs.is_some() {
                 return Err(ToolError(format!(
                     "{shown} is a directory; line selectors apply to files"
@@ -185,7 +189,11 @@ impl ReadTool {
         }
 
         let read = if page.is_some() {
-            self.tools.read_file_as(cancel, &target, None, None).await?
+            // Byte-paging a single line never records a full-file read in the ledger, so it
+            // cannot authorize replacing the whole file via `write`.
+            self.tools
+                .read_file_as(cancel, &target, None, |bytes, _| Ok(bytes), false)
+                .await?
         } else {
             self.tools.read_file(cancel, &target, None).await?
         };
@@ -207,6 +215,26 @@ impl ReadTool {
                 return text_piece(&text, &url.to_string(), specs, budget, program, None);
             }
         };
+
+        if let Some(page) = page {
+            if detect_image_mime(&bytes[..bytes.len().min(IMAGE_SNIFF_BYTES)]).is_some() {
+                return Err(ToolError(format!(
+                    "{shown} is an image; lineBytes applies to text"
+                )));
+            }
+            if bytes.contains(&0) {
+                return Err(ToolError(format!(
+                    "{shown} is binary; lineBytes applies to text"
+                )));
+            }
+            check_cancel(cancel)?;
+            return line_page(
+                &String::from_utf8_lossy(&bytes),
+                &shown,
+                page,
+                program.is_some(),
+            );
+        }
 
         let context = budget.is_some();
         // A scripted read leaves nested instructions for the first direct read there.
@@ -324,7 +352,7 @@ impl Tool for ReadTool {
             return Err(ToolError("path must name at least one file".into()));
         }
         if line_bytes.is_some() && paths.len() != 1 {
-            return Err(ToolError("lineBytes requires one virtual URL".into()));
+            return Err(ToolError("lineBytes requires one path".into()));
         }
         let mut budget = Limits::default();
         let mut program = parent.is_some().then_some(Limits {
@@ -463,14 +491,7 @@ fn text_piece(
                 .and_then(|lang| outline::outline(lang, &lines));
             let (text, entry) = match outlined {
                 Some(rows) => outline_text(&rows, &lines, shown, budget),
-                None => number_text(
-                    &lines,
-                    shown,
-                    file.is_some(),
-                    selected.is_some(),
-                    ranges,
-                    budget,
-                ),
+                None => number_text(&lines, shown, selected.is_some(), ranges, budget),
             };
             (vec![UserBlock::Text { text }], Some(entry))
         }
@@ -625,13 +646,11 @@ fn block(header: String, body: &str, footer: Option<String>) -> String {
     text
 }
 
-/// Numbers `lines` as `N\tline` rows under a header, for files (`sed`: the over-long-line
-/// notice names a bash fallback) and virtual resources alike. Returns the text block and
-/// its `details.reads` entry.
+/// Numbers `lines` as `N\tline` rows under a header, for files and virtual resources alike.
+/// Returns the text block and its `details.reads` entry.
 fn number_text(
     lines: &[&str],
     shown: &str,
-    sed: bool,
     selected: bool,
     ranges: &[Range],
     budget: &mut Limits,
@@ -669,19 +688,13 @@ fn number_text(
         match (fitted, by) {
             (0, _) if line + next.to_string().len() + 1 > DEFAULT_MAX_BYTES => {
                 let mut notice = format!(
-                    "[Line {next} is {}, exceeds {limit} limit.",
-                    format_size(line)
+                    "[Line {next} is {}, exceeds {limit} limit. Use {}",
+                    format_size(line),
+                    line_request(shown, next, 0)
                 );
-                if sed {
-                    notice.push_str(&format!(
-                        " Use bash: sed -n '{next}p' {shown} | head -c {DEFAULT_MAX_BYTES}"
-                    ));
-                } else {
-                    notice.push_str(&format!(" Use {}", line_request(shown, next, 0)));
-                    let rest = remaining_from(next + 1);
-                    if !rest.is_empty() {
-                        notice.push_str(&format!(". After this line, continue with {shown}:{rest}"));
-                    }
+                let rest = remaining_from(next + 1);
+                if !rest.is_empty() {
+                    notice.push_str(&format!(". After this line, continue with {shown}:{rest}"));
                 }
                 notice.push(']');
                 notice
@@ -913,7 +926,9 @@ mod tests {
         let fx = Fixture::new();
         fx.put("a.txt", b"original");
         let args = json!({"path":"a.txt", "lineBytes":{"line":1,"offset":0}});
-        assert!(fx.call("read", args).await.is_error);
+        let out = fx.call("read", args).await;
+        assert!(!out.is_error, "{:?}", out.content);
+        assert!(texts(&out.content)[0].contains("1\toriginal"));
         assert!(
             fx.call("write", json!({"path":"a.txt", "content":"changed"}))
                 .await
@@ -928,7 +943,6 @@ mod tests {
         let (_, details) = super::number_text(
             &[&row, "skip", "last"],
             path,
-            false,
             true,
             &[(1, 1), (3, 3)],
             &mut super::Limits::default(),

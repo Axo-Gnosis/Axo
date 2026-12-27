@@ -42,8 +42,10 @@ pub use context::modes::{BashAccess, ModeResult, ModeSpec, ToolLimits};
 pub use context::prompt::valid_section_name;
 pub use context::{Diagnostic, DiagnosticOrigin};
 pub use coordination::{
-    KillReceipt, SendIdentity, SendKind, SendReceipt, SpawnReceipt, SubmissionProvenance,
-    WaitReason, WaitReceipt,
+    CoordinationEvent, CoordinationMessage, CoordinationPage, CoordinationReceiptUpdate,
+    CoordinationSnapshot, KillReceipt, MessageKind, ParticipantRecord, RecipientDelivery,
+    RecipientStatus, RoomScope, SendKind, SendReceipt, Sender, SpawnReceipt, SubmissionProvenance,
+    TeamSummary, WaitReason, WaitReceipt,
 };
 pub use error::{CompletionDetails, Error, ErrorCode};
 pub use exec::devshell::DevShellEnv;
@@ -56,7 +58,7 @@ pub use host::SessionPage;
 pub use input::{PromptInput, PromptPart};
 pub use jobs::{
     ChildProgress, CommandExit, CommandOutput, JobInfo, JobKind, JobMessageInfo, JobStatus, Killer,
-    MessageDelivery, OutputProgress, Promotion, ScriptExit, jobs_from_entries,
+    MessageDelivery, OutputProgress, Promotion, ScriptExit, ToolActivity, jobs_from_entries,
 };
 pub use models::CompletionRequest;
 pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_scheme_name};
@@ -67,17 +69,17 @@ pub use session::{
     ChangeOutcome, ChangeScope, ChildHandle, CollectedChanges, ContextFilesInspection,
     ContextUsage, DeliveryMode, DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext,
     DriverModel, DriverRegistry, DriverRun, DriverSideRequest, DriverToolOutcome, ExpectedDisk,
-    Fork, ForkOutcome, GuidanceOptions, HostDelivery, HostMessage, InlineSpec, LiveSide,
-    LiveSnapshot, MaintenanceKind, MidTurnAck, ModeGuidance, NavigateOptions, PendingMidTurn,
-    PendingNestedCall, PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput,
-    RecoveryPolicy, Registrations, RequestSetup, RequestedTarget, RestoreConflict, RestoreError,
-    RestoreFile, RestoreRequest, RestoreResult, RestoreTarget, ResultAccepted, ResultResolution,
-    RunCancel, SelectionSkip, Session, SessionBackend, SessionCapabilities, SessionDriver,
+    Fork, ForkOutcome, GuidanceOptions, HostDelivery, HostMessage, LiveSide, LiveSnapshot,
+    MaintenanceKind, MidTurnAck, ModeGuidance, NavigateOptions, PendingMidTurn, PendingNestedCall,
+    PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput, RecoveryPolicy,
+    Registrations, RequestSetup, RequestedTarget, RestoreConflict, RestoreError, RestoreFile,
+    RestoreRequest, RestoreResult, RestoreTarget, ResultAccepted, ResultResolution, RunCancel,
+    SelectionSkip, Session, SessionBackend, SessionCapabilities, SessionDriver,
     SessionDriverFactory, SessionEvent, SessionEventKind, SessionGuidance, SessionOptions,
     SessionToolInfo, SetupSnapshot, ShakeMode, SideRequest, SideResult, SideUpdate, SkipReason,
     SpawnContext, SpawnDecision, SpawnHook, SpawnOrigin, SpawnRequest, SpawnTeam,
     SquashedTreeChange, StoredBlob, TeamHandle, TeamMemberRequest, TeamRequest, ToolCallOutcome,
-    ToolInvocationStyle, ToolPolicy, ToolScope,
+    ToolInvocationStyle, ToolPolicy, ToolScope, load_coordination, load_coordination_history,
 };
 pub use store::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,

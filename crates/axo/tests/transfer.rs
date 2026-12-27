@@ -12,7 +12,7 @@ use flate2::{Compression, write::GzEncoder};
 use serde_json::json;
 use tar::{Builder, EntryType};
 
-use crate::common::{bash_options, host, host_with, options, request, runs_ended};
+use crate::common::{self, bash_options, host, host_with, options, request, runs_ended};
 
 #[tokio::test]
 async fn pack_unpack_moves_a_tree_to_a_new_cwd() {
@@ -178,10 +178,12 @@ async fn transfer_rejects_journals_that_would_never_create_a_file() {
     let root = Header::new(cwd.to_owned(), None, None);
     let mut child = Header::new(cwd.to_owned(), None, None);
     child.spawn = Some(SpawnLink {
+        root_session_id: root.id.clone(),
         parent_session_id: root.id.clone(),
         call_id: None,
         depth: 1,
         agent: None,
+        name: None,
         model: None,
         spec: Default::default(),
         limits: Default::default(),
@@ -328,4 +330,108 @@ async fn list_all_sessions_spans_cwds() {
     for info in sessions {
         assert!(expected.contains(&(info.id, info.cwd)));
     }
+}
+
+#[tokio::test]
+async fn transfer_remaps_team_room_owner_in_submission_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"a"},{"id":"b"}]),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("parent ok")); 4],
+    )
+    .await;
+    source_host.api.lane(
+        "a",
+        vec![
+            ScriptedTurn::Reply(reply_text("a init")),
+            ScriptedTurn::Reply(reply_text("a got team msg")),
+        ],
+    );
+    source_host
+        .api
+        .lane("b", vec![ScriptedTurn::Reply(reply_text("b init"))]);
+
+    let parent = source_host
+        .axo
+        .create_session(common::team_options(dir.path()))
+        .await
+        .unwrap();
+    let old_owner = parent.id().to_owned();
+    let team = common::spawn_team(&parent, &[("a", "alpha", "init"), ("b", "beta", "init")]).await;
+    let a = &team.members[0].1;
+    let b = &team.members[1].1;
+    common::wait_job_end(&parent, &a.job).await;
+    common::wait_job_end(&parent, &b.job).await;
+
+    // Send a team-scoped message so child `a`'s journal contains SubmissionProvenance with RoomScope::Team.
+    common::within(parent.send("team_1", "hello team", false, Some(vec!["a".into()])))
+        .await
+        .unwrap();
+    common::runs_ended(&a.session, 2).await;
+
+    let parent_path = parent.path().to_path_buf();
+    let archive = dir.path().join("team-prov.tar.gz");
+    common::within(source_host.axo.pack_session(&parent_path, &archive))
+        .await
+        .unwrap();
+    parent.shutdown().await;
+    drop(parent);
+
+    let target = tempfile::tempdir().unwrap();
+    let target_host = host(target.path(), vec![]).await;
+    let unpacked = common::within(
+        target_host
+            .axo
+            .unpack_session(&archive, &options(target.path()).cwd),
+    )
+    .await
+    .unwrap();
+    let new_owner = unpacked.id.clone();
+    assert_ne!(new_owner, old_owner);
+
+    let (_, root_entries) = target_host
+        .axo
+        .open_session_read(&unpacked.path)
+        .await
+        .unwrap();
+    let child_path = root_entries
+        .iter()
+        .find_map(|seq| match &*seq.entry {
+            axo::Entry::ChildStart {
+                job_id, child_path, ..
+            } if job_id == "agent_1" => Some(child_path.clone()),
+            _ => None,
+        })
+        .expect("unpacked child_start");
+    let (_, child_entries) = target_host
+        .axo
+        .open_session_read(&child_path)
+        .await
+        .unwrap();
+    let found_team_room = child_entries.iter().any(|seq| match &*seq.entry {
+        axo::Entry::Submission {
+            provenance:
+                Some(axo::SubmissionProvenance::Agent {
+                    room:
+                        Some(axo::RoomScope::Team {
+                            owner_session_id, ..
+                        }),
+                    ..
+                }),
+            ..
+        } => {
+            assert_eq!(
+                owner_session_id, &new_owner,
+                "SubmissionProvenance.room owner_session_id must be remapped on unpack"
+            );
+            true
+        }
+        _ => false,
+    });
+    assert!(
+        found_team_room,
+        "expected team-scoped SubmissionProvenance in unpacked child journal"
+    );
 }

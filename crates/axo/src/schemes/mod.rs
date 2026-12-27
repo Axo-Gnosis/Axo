@@ -2,6 +2,7 @@
 
 pub(crate) mod agent;
 pub mod artifact;
+pub(crate) mod board;
 pub(crate) mod dir;
 pub(crate) mod proc;
 pub(crate) mod skill;
@@ -35,7 +36,7 @@ pub(crate) fn check_harness_name(name: &str) -> Result<(), crate::Error> {
     }
     if matches!(
         name,
-        "artifact" | "file" | "skill" | "local" | "proc" | "agent" | "tool"
+        "artifact" | "file" | "skill" | "local" | "proc" | "agent" | "tool" | "board"
     ) {
         return Err(crate::Error::Scheme(format!(
             "Harness name {name} is reserved"

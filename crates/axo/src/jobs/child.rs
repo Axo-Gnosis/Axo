@@ -45,6 +45,21 @@ pub(crate) struct ChildRun {
     /// Whole-subtree usage of the child's own journal plus its descendants'.
     pub(crate) tree_usage: Usage,
     pub(crate) team: Option<TeamRef>,
+    /// Outcome `(is_error, stopped)` of the latest run that settled without posting a parent
+    /// `JobEnd` (peer-woken, Board-woken, or direct side-chat runs). Cleared when a parent-reported
+    /// `JobEnd` lands.
+    pub(crate) last_idle_outcome: Option<(bool, bool)>,
+}
+
+impl ChildRun {
+    pub(crate) fn set_idle(&mut self, last_idle_outcome: Option<(bool, bool)>) {
+        self.phase = ChildPhase::Idle;
+        if let Some(progress) = &mut self.progress {
+            progress.tools.clear();
+            progress.waiting = false;
+        }
+        self.last_idle_outcome = last_idle_outcome;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +73,7 @@ pub(crate) struct ChildMessage {
     pub(crate) run_id: Option<String>,
     pub(crate) text: String,
     pub(crate) is_error: bool,
+    pub(crate) stopped: bool,
     pub(crate) partial: bool,
     pub(crate) note: bool,
     pub(crate) usage: Option<Usage>,
@@ -254,10 +270,13 @@ pub(crate) fn run_message(
             ),
         }
     };
+    let stopped =
+        yielded.is_none() && matches!(outcome, RunOutcome::Aborted | RunOutcome::Interrupted);
     Some(ChildMessage {
         run_id: Some(run_id.to_owned()),
         text,
         is_error,
+        stopped,
         partial,
         note: false,
         usage: Some(run_usage(entries, run_id)),

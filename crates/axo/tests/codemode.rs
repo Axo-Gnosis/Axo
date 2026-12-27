@@ -710,7 +710,7 @@ async fn spawn_then_wait_returns_the_childs_typed_value() {
         json!({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]});
     for (args, expected) in [
         (
-            json!({"task":"Report a count", "spec":{"prompt":"Yield the count", "model":"test/child", "output":schema}}),
+            json!({"task":"Report a count", "instructions":"Yield the count", "model":"test/child", "output":schema}),
             Value::Null,
         ),
         (

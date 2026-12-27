@@ -13,7 +13,7 @@ use axo::{ProjectAccess, SchemeUrl, SessionOptions, SessionTools, Target, ToolFa
 use axo_agent::{RunOutcome, Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{ScriptedTurn, UserBlock};
-use common::{tool_text, within};
+use common::{options, tool_text, within};
 use serde_json::{Value, json};
 
 struct Where(Arc<SessionTools>);
@@ -351,5 +351,154 @@ async fn forks_snapshot_live_spools_and_share_finished_artifacts() {
         (fork_finished.dev(), fork_finished.ino())
     );
     fork.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_local_dir_across_parent_and_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"a"}]),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("parent ready")); 4],
+    )
+    .await;
+    host.api.lane(
+        "a",
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[
+                ("r1", "read", json!({"path": "local://seed.txt"})),
+                (
+                    "w1",
+                    "write",
+                    json!({"path": "local://from-child.txt", "content": "hello from child"}),
+                ),
+            ])),
+            ScriptedTurn::Reply(reply_text("child wrote local")),
+        ],
+    );
+
+    let parent = host
+        .axo
+        .create_session(common::team_options(dir.path()))
+        .await
+        .unwrap();
+    common::within(parent.prompt("hello")).await.unwrap();
+
+    let seed_url = parent.schemes().exact("local://seed.txt").unwrap();
+    let axo::Target::File {
+        path: seed_path, ..
+    } = parent.schemes().resolve(&seed_url).await.unwrap()
+    else {
+        panic!("expected local:// file target");
+    };
+    std::fs::write(&seed_path, "seed from parent").unwrap();
+
+    let child = common::within(parent.spawn(axo::SpawnRequest {
+        agent: Some("alpha".into()),
+        task: "read and write local://".into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    common::wait_job_end(&parent, &child.job).await;
+
+    let child_lines = common::journal(&child.session);
+    let read_res = common::tool_result(&child_lines, "r1");
+    assert!(
+        common::message_text(read_res).contains("seed from parent"),
+        "{}",
+        common::message_text(read_res)
+    );
+
+    let child_file_text = common::read_scheme(parent.schemes(), "local://from-child.txt")
+        .await
+        .unwrap();
+    assert_eq!(child_file_text, "hello from child");
+
+    // Closed-session scheme resolution for the child also resolves to the shared root local:// dir.
+    let child_path = child.session.path().to_path_buf();
+    let offline_schemes = host
+        .axo
+        .schemes(&child_path, Some(axo::ProjectAccess::Ignore), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        common::read_scheme(&offline_schemes, "local://from-child.txt")
+            .await
+            .unwrap(),
+        "hello from child"
+    );
+
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_line_bytes_pages_local_file_without_authorizing_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[
+                (
+                    "r1",
+                    "read",
+                    json!({"path": "local://poster.svg", "lineBytes": {"line": 1, "offset": 0}}),
+                ),
+                (
+                    "w1",
+                    "write",
+                    json!({"path": "local://poster.svg", "content": "overwritten"}),
+                ),
+            ])),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    let local_url = session.schemes().exact("local://poster.svg").unwrap();
+    let axo::Target::File { path, .. } = session.schemes().resolve(&local_url).await.unwrap()
+    else {
+        panic!("expected local:// to resolve to file");
+    };
+    let big_line = format!("<svg>{}</svg>", "a".repeat(60_000));
+    std::fs::write(&path, &big_line).unwrap();
+
+    common::within(session.prompt("page poster.svg"))
+        .await
+        .unwrap();
+    common::runs_ended(&session, 1).await;
+
+    let lines = common::journal(&session);
+    let r1 = common::tool_result(&lines, "r1");
+    assert_eq!(
+        r1["message"]["isError"],
+        false,
+        "lineBytes on local:// must succeed: {}",
+        common::message_text(r1)
+    );
+    let r1_text = common::message_text(r1);
+    assert!(
+        r1_text.contains("local://poster.svg (line 1, bytes [0,") && r1_text.contains("1\t<svg>"),
+        "expected paged line output: {r1_text}"
+    );
+    let next_offset = r1["message"]["details"]["reads"][0]["nextOffset"]
+        .as_u64()
+        .expect("60KB line must return nextOffset");
+    assert!(next_offset > 0 && (next_offset as usize) < big_line.len());
+
+    // Partial byte-paging must NOT authorize replacing the whole file via `write`.
+    let w1 = common::tool_result(&lines, "w1");
+    assert_eq!(
+        w1["message"]["isError"],
+        true,
+        "lineBytes must not authorize full-file write: {}",
+        common::message_text(w1)
+    );
+
     session.shutdown().await;
 }

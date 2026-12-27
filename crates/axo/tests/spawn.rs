@@ -48,7 +48,9 @@ async fn spawn_tool_yields_structured_result() {
                     "s1",
                     "spawn",
                     json!({
-                        "spec": {"prompt": "You review.", "tools": ["read"], "output": schema()},
+                        "instructions": "You review.",
+                        "tools": ["read"],
+                        "output": schema(),
                         "task": "review it",
                         "model": "test/child"
                     }),
@@ -87,8 +89,7 @@ async fn spawn_tool_yields_structured_result() {
         v["type"] == "message" && v["message"]["toolCallId"] == "s1"
     });
     let receipt = message_text(&lines[spawned]);
-    assert!(receipt.starts_with("Spawned agent_1."), "{receipt}");
-    assert!(receipt.contains("proc://agent_1"), "{receipt}");
+    assert!(receipt.starts_with("Spawned agent_1 ("), "{receipt}");
     assert!(!receipt.contains("agent://agent_"), "{receipt}");
     assert_eq!(lines[spawned]["admittedJobs"], json!(["agent_1"]));
     let started = only(&lines, "child start", |v| v["type"] == "child_start");
@@ -177,7 +178,7 @@ async fn spawn_rerun_adopts_existing_child() {
                     "s1",
                     "spawn",
                     json!({
-                        "spec": {"prompt": "You check."},
+                        "instructions": "You check.",
                         "task": "check",
                         "model": "test/child"
                     }),
@@ -242,7 +243,7 @@ async fn spawn_rerun_adopts_existing_child() {
         v["type"] == "message" && v["admittedJobs"] == json!(["agent_1"])
     });
     assert_eq!(lines[admission]["message"]["toolCallId"], "s1");
-    assert!(message_text(&lines[admission]).starts_with("Spawned agent_1."));
+    assert!(message_text(&lines[admission]).starts_with("Spawned agent_1 ("));
     let end = only(&lines, "child result", |v| {
         v["type"] == "job_end" && v["jobId"] == "agent_1"
     });
@@ -470,10 +471,7 @@ async fn send_follows_up_and_escapes() {
     let parent = host.axo.create_session(opts).await.unwrap();
     let handle = parent
         .spawn(SpawnRequest {
-            spec: Some(axo::InlineSpec {
-                tools: Some(vec!["gate".into()]),
-                ..Default::default()
-            }),
+            tools: Some(vec!["gate".into()]),
             ..request("check")
         })
         .await
@@ -520,10 +518,7 @@ async fn send_follows_up_and_escapes() {
     let sent = only(&parent_lines, "send result", |v| {
         v["type"] == "message" && v["message"]["toolCallId"] == "s1"
     });
-    assert_eq!(
-        message_text(&parent_lines[sent]),
-        "Sent to agent_1. Its reply arrives as a new result."
-    );
+    assert_eq!(message_text(&parent_lines[sent]), "Sent to agent_1.");
     // The second run is open but has no text yet: status keeps the first result, not
     // the earlier run's answer as live output.
     within(gated.started.notified()).await;
@@ -941,5 +936,167 @@ async fn oversized_one_line_answer_reads_back_in_pages() {
         "{last}"
     );
     assert_eq!(head + &row(&last), answer);
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn solo_spawn_naming_dedup_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"child"}]),
+        json!({}),
+        vec![],
+    )
+    .await;
+    host.api.lane(
+        "child",
+        vec![
+            ScriptedTurn::Reply(reply_text("first done")),
+            ScriptedTurn::Reply(reply_text("second done")),
+            ScriptedTurn::Reply(reply_text("third done")),
+        ],
+    );
+
+    let parent = host.axo.create_session(options(dir.path())).await.unwrap();
+    let first = within(parent.spawn(SpawnRequest {
+        name: Some("auth".into()),
+        ..request("check auth")
+    }))
+    .await
+    .unwrap();
+    assert_eq!(first.name, "auth");
+
+    let dup = within(parent.spawn(SpawnRequest {
+        name: Some("auth".into()),
+        ..request("check auth again")
+    }))
+    .await
+    .unwrap();
+    assert_eq!(dup.name, "auth-2");
+
+    let fallback = within(parent.spawn(request("unlabeled work")))
+        .await
+        .unwrap();
+    assert!(
+        !fallback.name.starts_with("agent_"),
+        "got {}",
+        fallback.name
+    );
+    assert_ne!(fallback.name, "auth");
+    assert_ne!(fallback.name, "auth-2");
+
+    common::runs_ended(&first.session, 1).await;
+    common::runs_ended(&dup.session, 1).await;
+    common::runs_ended(&fallback.session, 1).await;
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn spawn_flat_model_combines_agent_instructions_and_team_shared_plus_member_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"},{"id":"a"},{"id":"b"}]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "sp_team",
+                "spawn",
+                json!({
+                    "task": "Shared goal: build poster.",
+                    "members": [
+                        {
+                            "name": "artist",
+                            "agent": "alpha",
+                            "instructions": "Keep lines crisp.",
+                            "tools": ["read"],
+                            "task": "Draw band 1."
+                        },
+                        {
+                            "name": "reviewer",
+                            "agent": "beta",
+                            "instructions": "Check seams."
+                        }
+                    ]
+                }),
+            )])),
+            ScriptedTurn::Reply(reply_text("spawned")),
+        ],
+    )
+    .await;
+    host.api
+        .lane("a", vec![ScriptedTurn::Reply(reply_text("artist ok"))]);
+    host.api
+        .lane("b", vec![ScriptedTurn::Reply(reply_text("reviewer ok"))]);
+
+    let parent = host
+        .axo
+        .create_session(common::team_options(dir.path()))
+        .await
+        .unwrap();
+    within(parent.prompt("start team")).await.unwrap();
+    common::runs_ended(&parent, 1).await;
+
+    for job in ["agent_1", "agent_2"] {
+        common::wait_job_end(&parent, job).await;
+    }
+
+    let reqs = host.api.requests();
+    let req_a = reqs
+        .iter()
+        .find(|r| r.model.id == "a")
+        .expect("artist request");
+    let req_b = reqs
+        .iter()
+        .find(|r| r.model.id == "b")
+        .expect("reviewer request");
+
+    let agent_section = |req: &axo_ai::testing::RecordedRequest| -> String {
+        req.transcript
+            .iter()
+            .find_map(|m| match m {
+                axo_ai::Message::System(sys) => sys.sections.as_ref()?.get("agent")?.clone(),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    assert!(
+        agent_section(req_a).contains("Keep lines crisp."),
+        "extra instructions must reach artist system prompt: {}",
+        agent_section(req_a)
+    );
+    assert!(
+        agent_section(req_b).contains("Check seams."),
+        "extra instructions must reach reviewer system prompt: {}",
+        agent_section(req_b)
+    );
+
+    let first_user = |req: &axo_ai::testing::RecordedRequest| -> String {
+        req.transcript
+            .iter()
+            .find_map(|m| match m {
+                axo_ai::Message::User(u) => Some(
+                    u.content
+                        .iter()
+                        .filter_map(axo_ai::UserBlock::as_text)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let user_a = first_user(req_a);
+    assert!(
+        user_a.contains("Shared goal: build poster.") && user_a.contains("Draw band 1."),
+        "member with shared + specific task must receive both: {user_a}"
+    );
+    let user_b = first_user(req_b);
+    assert!(
+        user_b.contains("Shared goal: build poster.") && !user_b.contains("Draw band 1."),
+        "member without specific task must receive shared task: {user_b}"
+    );
+
     parent.shutdown().await;
 }

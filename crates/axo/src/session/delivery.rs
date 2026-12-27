@@ -4,7 +4,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
-use axo_agent::{AgentMessage, CustomMessage, QueuedMessage, RunOutcome};
+use axo_agent::{
+    AgentEvent, AgentMessage, CustomMessage, MessageOrigin, QueuedMessage, RunOutcome,
+};
 use axo_ai::{Message, UserBlock, UserMessage, now_ms};
 use axo_macros::expose;
 use tracing::warn;
@@ -18,7 +20,6 @@ use super::{
 };
 use crate::config::TargetChoice;
 use crate::context::keywords::{self, KeywordSpec};
-use crate::context::prompt::escape_wrappers;
 use crate::coordination::SubmissionProvenance;
 use crate::error::Error;
 use crate::input::{Prepared, PromptInput, PromptPart, SavedFiles, prepare, render};
@@ -178,9 +179,11 @@ fn keyword_model<'a>(
         .find_map(|keyword| Some((keyword.name.as_str(), keyword.model.as_deref()?)))
 }
 
+pub(crate) const COORDINATION_FYI: &str = "axo_coordination_fyi";
+
 /// Custom types the engine writes or reads with special meaning; a host message
 /// using one would be mistaken for the engine's own.
-const RESERVED_CUSTOM_TYPES: [&str; 7] = [
+const RESERVED_CUSTOM_TYPES: [&str; 8] = [
     super::surface::TOOL_CATALOG,
     super::modes::MODE_NOTICE,
     JOB_RESULT,
@@ -188,13 +191,31 @@ const RESERVED_CUSTOM_TYPES: [&str; 7] = [
     YIELD_NUDGE,
     COMPACTION_SUMMARY_TYPE,
     BRANCH_SUMMARY_TYPE,
+    COORDINATION_FYI,
 ];
+
+pub(super) fn plain_text(parts: &[PromptPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            PromptPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// A new child's task, prepared but not saved.
 pub(super) struct FirstPrompt {
     entry: Entry,
     message: QueuedMessage,
     saved: SavedFiles,
+}
+
+impl FirstPrompt {
+    pub(super) fn submission_id(&self) -> Option<&str> {
+        self.message.id.as_deref()
+    }
 }
 
 /// Who owns the session. A run, standalone maintenance or a navigation sets `running`;
@@ -363,6 +384,231 @@ impl SessionHooks {
         ids
     }
 
+    /// Checks backend capability caps for a submission of `kind`, optionally degrading `Steer`
+    /// to `FollowUp` on running backends without mid-turn steering.
+    fn resolve_submission_kind(
+        &self,
+        kind: SubmissionKind,
+        is_post: bool,
+        degrade_steer: bool,
+    ) -> Result<(SubmissionKind, bool), Error> {
+        let caps = self.capabilities();
+        if degrade_steer
+            && kind == SubmissionKind::Steer
+            && caps.can_prompt
+            && !caps.can_steer_mid_turn
+            && (self.is_run_active() || self.activity.borrow().running)
+        {
+            self.check_submission_caps(SubmissionKind::FollowUp, is_post)?;
+            Ok((SubmissionKind::FollowUp, true))
+        } else {
+            self.check_submission_caps(kind, is_post)?;
+            Ok((kind, false))
+        }
+    }
+
+    /// Writes `entry`, then queues `message` under `queue_order` in a cancel-safe detached task.
+    pub(super) async fn enqueue_submission(
+        self: Arc<Self>,
+        kind: SubmissionKind,
+        mut entry: Entry,
+        message: QueuedMessage,
+        saved: Option<SavedFiles>,
+        degrade_steer: bool,
+    ) -> Result<bool, Error> {
+        detached(async move {
+            // Awaits only the journal, which never waits on the session.
+            let order = self.queue_order.lock().await;
+            let is_post = matches!(
+                &entry,
+                Entry::Submission {
+                    custom: Some(_),
+                    ..
+                }
+            );
+            let (effective_kind, degraded) =
+                self.resolve_submission_kind(kind, is_post, degrade_steer)?;
+            if degraded
+                && let Entry::Submission {
+                    kind: entry_kind, ..
+                } = &mut entry
+            {
+                *entry_kind = SubmissionKind::FollowUp;
+            }
+            let is_user = matches!(
+                &entry,
+                Entry::Submission {
+                    provenance: None | Some(SubmissionProvenance::User { .. }),
+                    ..
+                }
+            );
+            self.append(vec![entry]).await?;
+            if let Some(saved) = saved {
+                saved.keep();
+            }
+            self.maybe_reset_wave(effective_kind, is_user);
+            // Only the user's (or host's) own input lifts an auto-pause; teammate mail
+            // waits unread on a paused member until `resume_wakes` or user input.
+            if !matches!(effective_kind, SubmissionKind::Quiet | SubmissionKind::Mail) {
+                self.set_auto_paused(false);
+            }
+            if matches!(
+                effective_kind,
+                SubmissionKind::Steer | SubmissionKind::FollowUp
+            ) {
+                let _live = self.live();
+                enqueue(&self, effective_kind, message);
+                let _ = self.events.send(Arc::new(SessionEvent::QueueChanged));
+            } else {
+                enqueue(&self, effective_kind, message);
+            }
+            if effective_kind == SubmissionKind::Steer && self.is_run_active() {
+                self.notify_driver_steer();
+            }
+            drop(order);
+            if effective_kind != SubmissionKind::Quiet {
+                self.drive_delivery(false);
+            }
+            Ok(degraded)
+        })
+        .await
+    }
+
+    /// Appends `messages` to the journal as `Entry::Message` and broadcasts `MessageStart`/`MessageEnd`.
+    /// Calls `on_error` with the messages if the journal append fails.
+    pub(super) async fn commit_queued_messages(
+        &self,
+        messages: Vec<QueuedMessage>,
+        on_error: impl FnOnce(Vec<QueuedMessage>),
+    ) -> Result<(), Error> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<Entry> = messages
+            .iter()
+            .map(|queued| Entry::Message {
+                base: journal::base(),
+                message: queued.message.clone(),
+                submission_id: queued.id.clone(),
+                admitted_jobs: Vec::new(),
+                delivered_jobs: Vec::new(),
+                setup: None,
+                prompt_estimate: None,
+                driver_checkpoint: None,
+            })
+            .collect();
+        if let Err(error) = self.append(batch).await {
+            on_error(messages);
+            return Err(error);
+        }
+        for queued in messages {
+            let origin = MessageOrigin::Input(queued.id);
+            let _ = self
+                .events
+                .send(Arc::new(SessionEvent::Agent(AgentEvent::MessageStart {
+                    message: queued.message.clone(),
+                })));
+            let _ = self
+                .events
+                .send(Arc::new(SessionEvent::Agent(AgentEvent::MessageEnd {
+                    message: queued.message,
+                    origin,
+                })));
+        }
+        Ok(())
+    }
+
+    /// Advances the internal Board wave cutoff when a top-level user prompt or follow-up lands
+    /// while root `main` is idle and no descendant sessions are active.
+    fn maybe_reset_wave(&self, kind: SubmissionKind, is_user: bool) {
+        if !is_user
+            || self.child.is_some()
+            || !matches!(kind, SubmissionKind::Prompt | SubmissionKind::FollowUp)
+            || self.is_run_active()
+        {
+            return;
+        }
+        let has_active_descendant =
+            self.inherited
+                .sessions
+                .descendants(&self.root_session_id)
+                .into_iter()
+                .any(|id| {
+                    self.inherited.sessions.live(&id).is_some_and(|s| {
+                        s.hooks.activity.borrow().running || s.hooks.is_run_active()
+                    })
+                });
+        if !has_active_descendant && let Some(log) = self.coordination_log() {
+            log.advance_board_cutoff();
+        }
+    }
+
+    /// Passive quiet coordination note (never starts a run, hidden from chat UI).
+    pub(crate) async fn enqueue_quiet_note(
+        self: &Arc<Self>,
+        text: String,
+        provenance: Option<SubmissionProvenance>,
+    ) -> Result<(), Error> {
+        if !self.capabilities().can_prompt || text.trim().is_empty() {
+            return Ok(());
+        }
+        let submission_id = Uuid::now_v7().to_string();
+        let entry = Entry::Submission {
+            base: journal::base(),
+            submission_id: submission_id.clone(),
+            kind: SubmissionKind::Quiet,
+            parts: vec![PromptPart::Text { text: text.clone() }],
+            keywords: Vec::new(),
+            request_id: None,
+            provenance,
+            custom: Some(SubmittedCustom {
+                custom_type: COORDINATION_FYI.into(),
+                display: false,
+            }),
+        };
+        let queued = QueuedMessage {
+            id: Some(submission_id),
+            message: AgentMessage::Custom(CustomMessage {
+                custom_type: COORDINATION_FYI.into(),
+                content: vec![UserBlock::Text { text }],
+                display: false,
+                details: None,
+                timestamp: now_ms(),
+            }),
+        };
+        self.clone()
+            .enqueue_submission(SubmissionKind::Quiet, entry, queued, None, false)
+            .await
+            .map(drop)
+    }
+
+    /// Leaves a 1-line hidden passive topic breadcrumb on root `main` when the user
+    /// chats directly with a child session in its side-chat tab.
+    pub(super) async fn notify_root_side_chat(&self, parts: &[PromptPart]) {
+        if self.child.is_none() {
+            return;
+        }
+        let Some(root_hooks) = self.inherited.sessions.open_hooks(&self.root_session_id) else {
+            return;
+        };
+        let topic = super::coordination::topic_preview(&plain_text(parts));
+        if topic.is_empty() {
+            return;
+        }
+        let log = self.coordination_log();
+        let job_id = log
+            .as_deref()
+            .and_then(|log| log.participant(&self.session_id))
+            .and_then(|p| p.job_id);
+        let label = self.child_label(log.as_deref(), &self.session_id);
+        let proc_hint = match job_id {
+            Some(job) => format!("{label} ({job}) — read proc://{job}/transcript if relevant"),
+            None => format!("{label} — read its transcript if relevant"),
+        };
+        let note = format!("[Side activity] User chatted with {proc_hint}: \"{topic}\"");
+        let _ = root_hooks.enqueue_quiet_note(note, None).await;
+    }
+
     /// Whether finished job results may start a run of their own.
     pub(super) fn may_deliver(&self) -> bool {
         self.deliverable(&self.activity.borrow())
@@ -468,20 +714,30 @@ impl SessionHooks {
         }
     }
 
-    /// Reserves pending job results, then mail, then quiet host messages.
-    pub(super) fn reserve_delivery(&self) -> Vec<QueuedMessage> {
+    /// Reserves pending job results and teammate mail (excludes passive quiet notes).
+    pub(super) fn reserve_active_delivery(&self) -> Vec<QueuedMessage> {
         let jobs = &self.tools.runner.jobs;
         let mut delivery = Vec::new();
         if let Some(message) = jobs.delivery_message() {
             delivery.push(message);
         }
         delivery.extend(jobs.take_mail());
-        delivery.extend(
-            self.quiet
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain(..),
-        );
+        delivery
+    }
+
+    /// Drains passive quiet host messages without touching job results or mail.
+    pub(super) fn reserve_quiet(&self) -> Vec<QueuedMessage> {
+        self.quiet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
+    /// Reserves pending job results, then mail, then quiet host messages.
+    pub(super) fn reserve_delivery(&self) -> Vec<QueuedMessage> {
+        let mut delivery = self.reserve_active_delivery();
+        delivery.extend(self.reserve_quiet());
         delivery
     }
 
@@ -713,7 +969,12 @@ impl Session {
         let preparing = Preparing(self.hooks.clone());
         let (Prepared { parts, saved }, content) =
             self.prepare(request.input.parts, &keywords).await?;
+        let is_user_prompt =
+            provenance.is_none() || matches!(provenance, Some(SubmissionProvenance::User { .. }));
+        let is_direct_child_chat = self.hooks.child.is_some() && provenance.is_none();
+        let side_chat_parts = is_direct_child_chat.then(|| parts.clone());
         let (entry, message) = submission(
+            None,
             SubmissionKind::Prompt,
             parts,
             content,
@@ -760,6 +1021,10 @@ impl Session {
             };
             saved.keep();
             drop(preparing);
+            if let Some(parts) = side_chat_parts {
+                hooks.notify_root_side_chat(&parts).await;
+            }
+            hooks.maybe_reset_wave(SubmissionKind::Prompt, is_user_prompt);
             hooks.activity.send_if_modified(|_| {
                 if !hooks.stop_requested.load(Ordering::Acquire) {
                     hooks.set_auto_paused(false);
@@ -837,6 +1102,11 @@ impl Session {
             .map(drop)
     }
 
+    pub(crate) fn queued_counts(&self) -> (usize, usize) {
+        let (steers, follow_ups) = self.hooks.queue.queued();
+        (steers.len(), follow_ups.len())
+    }
+
     /// Takes a queued steer or follow-up back before it is delivered and returns it for
     /// the host to edit and resubmit. `Error::NotQueued` once it was delivered or withdrawn.
     #[ext]
@@ -869,6 +1139,107 @@ impl Session {
                 return Err(error);
             }
             Ok(input)
+        })
+        .await
+    }
+
+    /// Promotes a queued follow-up to a steer in place, preserving its original parts,
+    /// keywords, host metadata, and provenance (so promoting an agent or Board message does not
+    /// turn it into a new user side-chat). Returns `Error::NotQueued` if already delivered or
+    /// withdrawn; no-ops if the submission is already queued as a steer.
+    #[ext]
+    pub async fn promote(&self, submission_id: &str) -> Result<(), Error> {
+        let (hooks, id) = (self.hooks.clone(), submission_id.to_owned());
+        // Detached, so a dropped caller cannot leave the message removed without re-queuing it.
+        detached(async move {
+            let order = hooks.queue_order.lock().await;
+            let found =
+                hooks
+                    .journal
+                    .view()
+                    .entries
+                    .iter()
+                    .rev()
+                    .find_map(|seq| match &*seq.entry {
+                        Entry::Submission {
+                            submission_id,
+                            kind,
+                            parts,
+                            keywords,
+                            provenance,
+                            custom,
+                            ..
+                        } if submission_id == &id => Some((
+                            *kind,
+                            parts.clone(),
+                            keywords.clone(),
+                            provenance.clone(),
+                            custom.clone(),
+                        )),
+                        _ => None,
+                    });
+            let Some((kind, parts, keywords, provenance, custom)) = found else {
+                return Err(Error::NotQueued(id));
+            };
+            if !matches!(kind, SubmissionKind::Steer | SubmissionKind::FollowUp) {
+                return Err(Error::NotQueued(id));
+            }
+            if kind == SubmissionKind::Steer {
+                // Already a steer if still in the queue; otherwise already delivered.
+                return if hooks.queue.queued_ids().iter().any(|queued| queued == &id) {
+                    Ok(())
+                } else {
+                    Err(Error::NotQueued(id))
+                };
+            }
+            hooks.check_submission_caps(SubmissionKind::Steer, custom.is_some())?;
+            let Some(removed) = hooks.queue.remove_queued(&id) else {
+                return Err(Error::NotQueued(id));
+            };
+            let new_id = Uuid::now_v7().to_string();
+            let tombstone = Entry::SubmissionWithdrawn {
+                base: journal::base(),
+                submission_id: id.clone(),
+            };
+            let promoted = Entry::Submission {
+                base: journal::base(),
+                submission_id: new_id.clone(),
+                kind: SubmissionKind::Steer,
+                parts,
+                keywords,
+                request_id: None,
+                provenance,
+                custom,
+            };
+            let queued = QueuedMessage {
+                id: Some(new_id.clone()),
+                message: removed.message().message.clone(),
+            };
+            if let Err(error) = hooks.append(vec![tombstone, promoted]).await {
+                {
+                    let _live = hooks.live();
+                    hooks.queue.restore_queued(removed);
+                    let _ = hooks.events.send(Arc::new(SessionEvent::QueueChanged));
+                }
+                drop(order);
+                hooks.drive_delivery(false);
+                return Err(error);
+            }
+            if let Some(log) = hooks.coordination_log() {
+                log.rekey_submission(&id, &new_id);
+            }
+            hooks.set_auto_paused(false);
+            {
+                let _live = hooks.live();
+                enqueue(&hooks, SubmissionKind::Steer, queued);
+                let _ = hooks.events.send(Arc::new(SessionEvent::QueueChanged));
+            }
+            if hooks.is_run_active() {
+                hooks.notify_driver_steer();
+            }
+            drop(order);
+            hooks.drive_delivery(false);
+            Ok(())
         })
         .await
     }
@@ -929,7 +1300,11 @@ impl Session {
                 timestamp: now_ms(),
             }),
         };
-        self.queue_message(kind, entry, queued, None).await
+        self.hooks
+            .clone()
+            .enqueue_submission(kind, entry, queued, None, false)
+            .await
+            .map(drop)
     }
 
     /// Lifts the pause a Stop or a failed run left and, on an idle session, starts a run
@@ -938,22 +1313,6 @@ impl Session {
     pub fn resume_wakes(&self) {
         self.hooks.set_auto_paused(false);
         self.hooks.drive_delivery(false);
-    }
-
-    /// Saves and queues a teammate's message, read at the next turn boundary; on an idle
-    /// session it starts a run unless the session is auto-paused, where it stays unread.
-    pub(crate) async fn post_mail(
-        &self,
-        sender: &str,
-        content: &str,
-        provenance: crate::coordination::SubmissionProvenance,
-    ) -> Result<String, Error> {
-        let text = format!(
-            "Message from {sender} (reply with send to \"{sender}\"):\n\n{}",
-            escape_wrappers(content)
-        );
-        self.queue(SubmissionKind::Mail, text.into(), Some(provenance))
-            .await
     }
 
     /// Saves the submission and hands its message to the queue for `kind`.
@@ -965,7 +1324,38 @@ impl Session {
         input: PromptInput,
         provenance: Option<SubmissionProvenance>,
     ) -> Result<String, Error> {
-        self.hooks.check_submission_caps(kind, false)?;
+        self.queue_inner(None, kind, input, provenance, false)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    /// Like [`Self::queue`], using a caller-supplied `submission_id` and optionally
+    /// degrading `Steer` to `FollowUp` on running backends without mid-turn steering.
+    /// Returns `true` when degraded.
+    pub(crate) async fn queue_with_id(
+        &self,
+        submission_id: String,
+        kind: SubmissionKind,
+        input: PromptInput,
+        provenance: Option<SubmissionProvenance>,
+        degrade_steer: bool,
+    ) -> Result<bool, Error> {
+        self.queue_inner(Some(submission_id), kind, input, provenance, degrade_steer)
+            .await
+            .map(|(_, degraded)| degraded)
+    }
+
+    async fn queue_inner(
+        &self,
+        submission_id: Option<String>,
+        kind: SubmissionKind,
+        input: PromptInput,
+        provenance: Option<SubmissionProvenance>,
+        degrade_steer: bool,
+    ) -> Result<(String, bool), Error> {
+        let (pre_kind, _) = self
+            .hooks
+            .resolve_submission_kind(kind, false, degrade_steer)?;
         let keywords = if matches!(kind, SubmissionKind::Steer | SubmissionKind::FollowUp) {
             self.hooks.matched_keywords(&input.parts)
         } else {
@@ -975,68 +1365,50 @@ impl Session {
         // selector fails before anything is written. Mid-turn steers keep the current model and
         // emit `SelectionKept` at delivery instead of rejecting cross-backend selectors.
         let mid_turn_steer =
-            matches!(kind, SubmissionKind::Steer) && self.hooks.activity.borrow().running;
+            matches!(pre_kind, SubmissionKind::Steer) && self.hooks.activity.borrow().running;
         self.hooks.keyword_choice(&keywords, mid_turn_steer)?;
         let (Prepared { parts, saved }, content) = self.prepare(input.parts, &keywords).await?;
-        let (entry, message) = submission(kind, parts, content, None, provenance, &keywords);
+        let is_direct_child_chat = self.hooks.child.is_some()
+            && provenance.is_none()
+            && matches!(kind, SubmissionKind::Steer | SubmissionKind::FollowUp);
+        let side_chat_parts = is_direct_child_chat.then(|| parts.clone());
+        let (entry, message) = submission(
+            submission_id,
+            kind,
+            parts,
+            content,
+            None,
+            provenance,
+            &keywords,
+        );
         let id = message.id.clone().expect("submission id");
-        self.queue_message(kind, entry, message, Some(saved))
+        let degraded = self
+            .hooks
+            .clone()
+            .enqueue_submission(kind, entry, message, Some(saved), degrade_steer)
             .await?;
-        Ok(id)
-    }
-
-    /// Writes `entry`, then queues `message`.
-    async fn queue_message(
-        &self,
-        kind: SubmissionKind,
-        entry: Entry,
-        message: QueuedMessage,
-        saved: Option<SavedFiles>,
-    ) -> Result<(), Error> {
-        let hooks = self.hooks.clone();
-        detached(async move {
-            // Awaits only the journal, which never waits on the session.
-            let order = hooks.queue_order.lock().await;
-            let is_post = matches!(
-                &entry,
-                Entry::Submission {
-                    custom: Some(_),
-                    ..
-                }
-            );
-            hooks.check_submission_caps(kind, is_post)?;
-            hooks.append(vec![entry]).await?;
-            if let Some(saved) = saved {
-                saved.keep();
-            }
-            // Only the user's (or host's) own input lifts an auto-pause; teammate mail
-            // waits unread on a paused member until `resume_wakes` or user input.
-            if !matches!(kind, SubmissionKind::Quiet | SubmissionKind::Mail) {
-                hooks.set_auto_paused(false);
-            }
-            if matches!(kind, SubmissionKind::Steer | SubmissionKind::FollowUp) {
-                let _live = hooks.live();
-                enqueue(&hooks, kind, message);
-                let _ = hooks.events.send(Arc::new(SessionEvent::QueueChanged));
-            } else {
-                enqueue(&hooks, kind, message);
-            }
-            if kind == SubmissionKind::Steer && hooks.is_run_active() {
-                hooks.notify_driver_steer();
-            }
-            drop(order);
-            if kind != SubmissionKind::Quiet {
-                hooks.drive_delivery(false);
-            }
-            Ok(())
-        })
-        .await
+        if let Some(parts) = side_chat_parts {
+            self.hooks.notify_root_side_chat(&parts).await;
+        }
+        Ok((id, degraded))
     }
 
     /// Validates and renders a new child's task; writes nothing.
-    pub(super) async fn prepare_first(&self, input: PromptInput) -> Result<FirstPrompt, Error> {
+    pub(super) async fn prepare_first(
+        &self,
+        input: PromptInput,
+        provenance: Option<SubmissionProvenance>,
+    ) -> Result<FirstPrompt, Error> {
         let (Prepared { parts, saved }, content) = self.prepare(input.parts, &[]).await?;
-        let (entry, message) = submission(SubmissionKind::Prompt, parts, content, None, None, &[]);
+        let (entry, message) = submission(
+            None,
+            SubmissionKind::Prompt,
+            parts,
+            content,
+            None,
+            provenance,
+            &[],
+        );
         Ok(FirstPrompt {
             entry,
             message,
@@ -1103,6 +1475,32 @@ impl JobHost for SessionHooks {
     async fn journal(&self, entry: Entry) -> Result<(), Error> {
         self.append(vec![entry]).await.map(drop)
     }
+
+    fn can_steer_mid_turn(&self) -> bool {
+        self.capabilities().can_steer_mid_turn
+    }
+
+    fn take_run_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.child.as_ref()?.take_active_slot()
+    }
+
+    fn run_slots(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.child.as_ref()?;
+        Some(self.inherited.run_slots.clone())
+    }
+
+    fn restore_run_slot(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        if let Some(child) = &self.child {
+            child.set_active_slot(Some(permit));
+        }
+    }
+
+    async fn commit_mail(&self, messages: Vec<QueuedMessage>) -> Result<(), Error> {
+        self.commit_queued_messages(messages, |restored| {
+            self.tools.runner.jobs.restore_mail(restored);
+        })
+        .await
+    }
 }
 
 /// The `active` keywords in one typed text, as names and byte ranges into `text` in text
@@ -1145,6 +1543,7 @@ pub(super) fn enqueue(hooks: &SessionHooks, kind: SubmissionKind, message: Queue
 /// The `submission` entry for `parts` and the user message of `content`, queued under the
 /// submission id so its `message` entry carries it.
 fn submission(
+    submission_id: Option<String>,
     kind: SubmissionKind,
     parts: Vec<PromptPart>,
     content: Vec<UserBlock>,
@@ -1152,7 +1551,7 @@ fn submission(
     provenance: Option<crate::coordination::SubmissionProvenance>,
     keywords: &[Arc<KeywordSpec>],
 ) -> (Entry, QueuedMessage) {
-    let submission_id = Uuid::now_v7().to_string();
+    let submission_id = submission_id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let entry = Entry::Submission {
         base: journal::base(),
         submission_id: submission_id.clone(),

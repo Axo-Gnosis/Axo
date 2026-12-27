@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use axo_agent::{AgentMessage, CustomMessage, MessageOrigin, QueuedMessage, ToolInvocationId};
-use axo_ai::{Usage, UserBlock};
+use axo_ai::{JsonMap, Usage, UserBlock};
 use axo_macros::expose;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::context::prompt::escape_wrappers;
@@ -49,6 +49,25 @@ pub(crate) trait JobHost: Send + Sync {
     fn tree_changed(&self);
     /// This session or a descendant persisted a file change; called outside the registry's state lock.
     fn tree_files_changed(&self, session_id: &str);
+    /// Whether this session's backend accepts mid-turn steering deliveries.
+    fn can_steer_mid_turn(&self) -> bool {
+        true
+    }
+    /// Temporarily takes this child run's concurrency slot permit while blocked in `wait`.
+    fn take_run_slot(&self) -> Option<OwnedSemaphorePermit> {
+        None
+    }
+    /// The shared child concurrency semaphore, when this session is a child.
+    fn run_slots(&self) -> Option<Arc<Semaphore>> {
+        None
+    }
+    /// Restores a previously taken child run concurrency slot permit.
+    fn restore_run_slot(&self, _permit: OwnedSemaphorePermit) {}
+    /// Commits drained mail submissions directly to the journal (used for inline `wait`
+    /// delivery on `!can_steer_mid_turn` drivers).
+    async fn commit_mail(&self, _messages: Vec<QueuedMessage>) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -166,6 +185,10 @@ impl JobStatus {
             Self::Failed => "failed",
         }
     }
+
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::HelpersRunning)
+    }
 }
 
 /// One job, for hosts.
@@ -228,7 +251,73 @@ pub enum JobKind {
         /// The child's whole-subtree usage: its own journal (maintenance included) plus
         /// every descendant's.
         tree_usage: Usage,
+        /// True when the child's latest finished run was stopped/killed rather than completed or errored.
+        #[serde(default)]
+        stopped: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolActivity {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+fn short_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('/').filter(|part| !part.is_empty()).rev();
+    let last = parts.next()?;
+    if let Some(prev) = parts.next()
+        && prev.chars().count() + 1 + last.chars().count() <= 32
+    {
+        return Some(format!("{prev}/{last}"));
+    }
+    Some(last.to_owned())
+}
+
+pub(crate) fn tool_activity(name: &str, args: &JsonMap) -> ToolActivity {
+    let str_arg = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let target = match name {
+        "read" | "edit" | "write" => str_arg("path")
+            .or_else(|| str_arg("file_path"))
+            .and_then(short_path),
+        "bash" => str_arg("command")
+            .and_then(|cmd| cmd.lines().map(str::trim).find(|line| !line.is_empty()))
+            .map(|line| truncate_chars(line, 40)),
+        "grep" | "find" => str_arg("pattern").map(|pat| truncate_chars(pat, 32)),
+        "send" => str_arg("to").map(|to| truncate_chars(to, 32)),
+        "spawn" => {
+            if args.get("members").is_some_and(|v| !v.is_null()) {
+                Some("team".to_owned())
+            } else {
+                str_arg("agent").map(|agent| truncate_chars(agent, 32))
+            }
+        }
+        "wait" => None,
+        _ => None,
+    };
+    ToolActivity {
+        name: name.to_owned(),
+        target,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
@@ -239,8 +328,10 @@ pub struct ChildProgress {
     pub wrapping_up: bool,
     pub yield_failures: u32,
     pub usage: Usage,
-    /// Tools executing now, in start order; parallel calls list each.
-    pub tools: Vec<String>,
+    /// Tools executing now, in start order; parallel and nested calls list each.
+    pub tools: Vec<ToolActivity>,
+    /// True while at least one executing tool is `wait`.
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
@@ -381,6 +472,7 @@ enum Delivery {
 
 struct JobMessage {
     is_error: bool,
+    stopped: bool,
     partial: bool,
     run_id: Option<String>,
     note: bool,
@@ -396,6 +488,7 @@ impl JobMessage {
     fn command(text: String, is_error: bool, files: Vec<FileRecord>) -> Self {
         Self {
             is_error,
+            stopped: false,
             partial: false,
             run_id: None,
             note: false,
@@ -404,6 +497,22 @@ impl JobMessage {
             files,
             text: Some(text),
             delivery: Delivery::NotDeliverable,
+        }
+    }
+
+    fn to_job_end_entry(&self, msg: MessageRef) -> Entry {
+        Entry::JobEnd {
+            base: journal::base(),
+            job_id: msg.to_string(),
+            text: self.text.clone().unwrap_or_default(),
+            is_error: self.is_error,
+            partial: self.partial,
+            run_id: self.run_id.clone(),
+            note: self.note,
+            exit: self.stopped.then_some(CommandExit::Aborted),
+            usage: self.usage.clone(),
+            value: self.value.clone(),
+            files: Vec::new(),
         }
     }
 }
@@ -548,25 +657,39 @@ impl Job {
                     artifact: bg.artifact,
                 },
             ),
-            Kind::Child(run) => (
-                match run.phase {
-                    ChildPhase::Queued => JobStatus::Queued,
-                    ChildPhase::Running => JobStatus::Running,
-                    ChildPhase::Idle => ended_status(),
-                },
-                JobKind::Child {
-                    session_id: run.session_id.clone(),
-                    path: run.path.clone(),
-                    depth: run.depth,
-                    agent: run.agent.clone(),
-                    model: run.model.clone(),
-                    team: run.team.clone(),
-                    resident: run.resident,
-                    progress: run.progress.clone().map(Box::new),
-                    unread_mail: run.unread_mail,
-                    tree_usage: run.tree_usage.clone(),
-                },
-            ),
+            Kind::Child(run) => {
+                let (idle_status, idle_stopped) = match run.last_idle_outcome {
+                    Some((is_error, stopped)) => (
+                        if is_error {
+                            JobStatus::Failed
+                        } else {
+                            JobStatus::Finished
+                        },
+                        stopped,
+                    ),
+                    None => (ended_status(), last.is_some_and(|message| message.stopped)),
+                };
+                (
+                    match run.phase {
+                        ChildPhase::Queued => JobStatus::Queued,
+                        ChildPhase::Running => JobStatus::Running,
+                        ChildPhase::Idle => idle_status,
+                    },
+                    JobKind::Child {
+                        session_id: run.session_id.clone(),
+                        path: run.path.clone(),
+                        depth: run.depth,
+                        agent: run.agent.clone(),
+                        model: run.model.clone(),
+                        team: run.team.clone(),
+                        resident: run.resident,
+                        progress: run.progress.clone().map(Box::new),
+                        unread_mail: run.unread_mail,
+                        tree_usage: run.tree_usage.clone(),
+                        stopped: run.phase == ChildPhase::Idle && idle_stopped,
+                    },
+                )
+            }
         };
         let (call_id, started_at) = match &self.kind {
             Kind::Command(CommandRun { bg, .. }) | Kind::Script(ScriptRun { bg, .. }) => {
@@ -852,6 +975,7 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
                                 unread_mail: 0,
                                 tree_usage: Usage::default(),
                                 team: team.clone(),
+                                last_idle_outcome: None,
                             })),
                             admission: Admission::Pending,
                             messages: BTreeMap::new(),
@@ -927,10 +1051,15 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
                 bg.ended_at = ended_at;
             }
             let was_delivered = delivered.contains(&msg);
+            let stopped = matches!(
+                exit,
+                Some(CommandExit::Aborted | CommandExit::Killed { .. } | CommandExit::Interrupted)
+            );
             job.messages.insert(
                 msg.seq,
                 JobMessage {
                     is_error,
+                    stopped,
                     partial,
                     run_id: run_id.clone(),
                     note,
@@ -1162,7 +1291,7 @@ impl JobRegistry {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn host(&self) -> Option<Arc<dyn JobHost>> {
+    pub(crate) fn host(&self) -> Option<Arc<dyn JobHost>> {
         self.host.get().and_then(Weak::upgrade)
     }
 
@@ -1565,6 +1694,38 @@ impl JobRegistry {
         }
     }
 
+    /// Stops every active member of `team_id`. Returns `None` if no listed child belongs to
+    /// `team_id`, otherwise `Some(count)` of members signaled to stop.
+    pub(crate) fn kill_team(&self, team_id: &str) -> Option<usize> {
+        let (found, active_ids) = {
+            let state = self.lock();
+            let mut found = false;
+            let mut active = Vec::new();
+            for job in state.jobs.values().filter(|job| listed(job)) {
+                if let Kind::Child(run) = &job.kind
+                    && run.team.as_ref().is_some_and(|team| team.id == team_id)
+                {
+                    found = true;
+                    if run.phase != ChildPhase::Idle {
+                        active.push(run.session_id.clone());
+                    }
+                }
+            }
+            (found, active)
+        };
+        if !found {
+            return None;
+        }
+        let mut stopped = 0usize;
+        for child_id in active_ids {
+            if let Some(session) = self.sessions.live(&child_id) {
+                session.abort();
+                stopped += 1;
+            }
+        }
+        Some(stopped)
+    }
+
     fn take_start(&self, invocation: ToolInvocationId) -> Option<JobStarted> {
         self.lock().admissions.remove(&invocation)
     }
@@ -1645,7 +1806,20 @@ impl JobRegistry {
                             name
                         };
                         if !message.note && message.partial {
-                            label.push_str(" (partial: turn budget exhausted)");
+                            if let Some(limit) = run
+                                .progress
+                                .as_ref()
+                                .map(|progress| progress.max_turns)
+                                .filter(|&limit| limit > 0)
+                            {
+                                label.push_str(&format!(
+                                    " (paused at {limit}-turn limit; context intact, use `send` to continue)"
+                                ));
+                            } else {
+                                label.push_str(
+                                    " (paused at turn limit; context intact, use `send` to continue)",
+                                );
+                            }
                         }
                         label
                     }
@@ -1749,6 +1923,20 @@ impl JobRegistry {
     /// Queues a saved teammate message; the next turn boundary, run start or `wait` takes it.
     pub(crate) fn post_mail(&self, message: QueuedMessage) {
         self.lock().mail.push_back(message);
+        self.bump();
+        self.mail_changed();
+    }
+
+    pub(crate) fn restore_mail(&self, messages: Vec<QueuedMessage>) {
+        if messages.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.lock();
+            for message in messages.into_iter().rev() {
+                state.mail.push_front(message);
+            }
+        }
         self.bump();
         self.mail_changed();
     }
@@ -2009,19 +2197,7 @@ impl JobRegistry {
                     message.delivery = Delivery::NotDeliverable;
                     Some((
                         *seq,
-                        Entry::JobEnd {
-                            base: journal::base(),
-                            job_id: MessageRef { job: id, seq: *seq }.to_string(),
-                            text: message.text.clone().unwrap_or_default(),
-                            is_error: message.is_error,
-                            partial: message.partial,
-                            run_id: message.run_id.clone(),
-                            note: message.note,
-                            exit: None,
-                            usage: message.usage.clone(),
-                            value: message.value.clone(),
-                            files: Vec::new(),
-                        },
+                        message.to_job_end_entry(MessageRef { job: id, seq: *seq }),
                     ))
                 })
                 .collect();
@@ -2174,36 +2350,64 @@ impl JobRegistry {
             .collect()
     }
 
-    pub(crate) fn child_running(&self, child_session_id: &str) {
+    fn set_child_phase(&self, child_session_id: &str, phase: ChildPhase) {
+        let now = axo_ai::now_ms();
         for job in self.lock().jobs.values_mut() {
             if let Kind::Child(run) = &mut job.kind
                 && run.session_id == child_session_id
             {
-                run.phase = ChildPhase::Running;
+                if run.phase == ChildPhase::Idle {
+                    run.started_at = now;
+                }
+                run.phase = phase;
             }
         }
         self.bump();
+    }
+
+    pub(crate) fn child_running(&self, child_session_id: &str) {
+        self.set_child_phase(child_session_id, ChildPhase::Running);
     }
 
     pub(crate) fn child_queued(&self, child_session_id: &str) {
+        self.set_child_phase(child_session_id, ChildPhase::Queued);
+    }
+
+    /// Marks a child idle when a run ends without recording a parent `JobEnd` (peer-woken,
+    /// Board-woken, or direct side-chat runs).
+    pub(crate) fn child_idle(&self, child_session_id: &str, is_error: bool, stopped: bool) {
+        let mut changed = false;
         for job in self.lock().jobs.values_mut() {
             if let Kind::Child(run) = &mut job.kind
                 && run.session_id == child_session_id
             {
-                run.phase = ChildPhase::Queued;
+                run.set_idle(Some((is_error, stopped)));
+                changed = true;
             }
         }
-        self.bump();
+        if changed {
+            self.bump();
+        }
     }
 
-    pub(crate) fn child_progress(&self, child_session_id: &str, progress: ChildProgress) {
+    pub(crate) fn child_progress(&self, child_session_id: &str, mut progress: ChildProgress) {
         {
             let mut state = self.lock();
             for job in state.jobs.values_mut() {
                 if let Kind::Child(run) = &mut job.kind
                     && run.session_id == child_session_id
                 {
-                    run.progress = Some(progress);
+                    if let Some(prev) = &mut run.progress {
+                        prev.turns = progress.turns;
+                        prev.max_turns = progress.max_turns;
+                        prev.wrapping_up = progress.wrapping_up;
+                        prev.yield_failures = progress.yield_failures;
+                        prev.usage = progress.usage;
+                    } else {
+                        progress.tools.clear();
+                        progress.waiting = false;
+                        run.progress = Some(progress);
+                    }
                     break;
                 }
             }
@@ -2211,19 +2415,40 @@ impl JobRegistry {
         self.bump();
     }
 
-    /// Sets the tools child `child_session_id` is executing; ignored until it has progress.
-    pub(crate) fn child_tools(&self, child_session_id: &str, tools: Vec<String>) {
+    /// Sets the tools child `child_session_id` is executing, lazily initializing progress
+    /// when external drivers emit tools before their first assistant `MessageEnd`.
+    pub(crate) fn child_tools(
+        &self,
+        child_session_id: &str,
+        tools: Vec<ToolActivity>,
+        max_turns: u32,
+    ) {
+        let waiting = tools.iter().any(|tool| tool.name == "wait");
         let changed = self
             .lock()
             .jobs
             .values_mut()
             .find_map(|job| match &mut job.kind {
-                Kind::Child(run) if run.session_id == child_session_id => run.progress.as_mut(),
+                Kind::Child(run) if run.session_id == child_session_id => {
+                    if run.progress.is_none() && tools.is_empty() {
+                        return None;
+                    }
+                    Some(run.progress.get_or_insert_with(|| ChildProgress {
+                        turns: 0,
+                        max_turns,
+                        wrapping_up: false,
+                        yield_failures: 0,
+                        usage: Usage::default(),
+                        tools: Vec::new(),
+                        waiting: false,
+                    }))
+                }
                 _ => None,
             })
             .is_some_and(|progress| {
-                let changed = progress.tools != tools;
+                let changed = progress.tools != tools || progress.waiting != waiting;
                 progress.tools = tools;
+                progress.waiting = waiting;
                 changed
             });
         if changed {
@@ -2366,69 +2591,47 @@ impl JobRegistry {
                         message.run_id.is_some() && saved.run_id == message.run_id
                     })
                 {
-                    return Ok(Some(MessageRef {
+                    if let Kind::Child(run) = &mut job.kind {
+                        run.set_idle(None);
+                    }
+                    let existing = MessageRef {
                         job: *id,
                         seq: *seq,
-                    }));
+                    };
+                    drop(state);
+                    self.bump();
+                    return Ok(Some(existing));
                 }
                 let seq = job.messages.last_key_value().map_or(1, |(seq, _)| seq + 1);
                 let msg = MessageRef { job: *id, seq };
+                let note = message.note;
+                let saved = JobMessage {
+                    text: Some(message.text),
+                    is_error: message.is_error,
+                    stopped: message.stopped,
+                    partial: message.partial,
+                    run_id: message.run_id,
+                    note,
+                    usage: message.usage,
+                    value: message.value,
+                    files: Vec::new(),
+                    delivery: if job.admission == Admission::Pending {
+                        Delivery::Held
+                    } else {
+                        Delivery::NotDeliverable
+                    },
+                };
+                if !note && let Kind::Child(run) = &mut job.kind {
+                    run.set_idle(None);
+                }
                 if job.admission == Admission::Pending {
-                    job.messages.insert(
-                        seq,
-                        JobMessage {
-                            text: Some(message.text),
-                            is_error: message.is_error,
-                            partial: message.partial,
-                            run_id: message.run_id,
-                            note: message.note,
-                            usage: message.usage,
-                            value: message.value,
-                            files: Vec::new(),
-                            delivery: Delivery::Held,
-                        },
-                    );
-                    if !message.note
-                        && let Kind::Child(run) = &mut job.kind
-                    {
-                        run.phase = ChildPhase::Idle;
-                    }
+                    job.messages.insert(seq, saved);
                     drop(state);
                     self.bump();
                     return Ok(Some(msg));
                 }
-                let entry = Entry::JobEnd {
-                    base: journal::base(),
-                    job_id: msg.to_string(),
-                    text: message.text.clone(),
-                    is_error: message.is_error,
-                    partial: message.partial,
-                    run_id: message.run_id.clone(),
-                    note: message.note,
-                    exit: None,
-                    usage: message.usage.clone(),
-                    value: message.value.clone(),
-                    files: Vec::new(),
-                };
-                job.messages.insert(
-                    seq,
-                    JobMessage {
-                        text: Some(message.text),
-                        is_error: message.is_error,
-                        partial: message.partial,
-                        run_id: message.run_id,
-                        note: message.note,
-                        usage: message.usage,
-                        value: message.value,
-                        files: Vec::new(),
-                        delivery: Delivery::NotDeliverable,
-                    },
-                );
-                if !message.note
-                    && let Kind::Child(run) = &mut job.kind
-                {
-                    run.phase = ChildPhase::Idle;
-                }
+                let entry = saved.to_job_end_entry(msg);
+                job.messages.insert(seq, saved);
                 (msg, entry)
             };
         self.bump();

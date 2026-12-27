@@ -1,10 +1,11 @@
-//! `send`: messages a subagent, teammate or parent.
+//! `send`: messages a subagent, parent, team channel, or active descendants on the session Board.
 
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::UserBlock;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::coordination::SendReceipt;
@@ -13,6 +14,18 @@ use crate::session::children::SessionTable;
 use crate::session::{AgentRoutes, coordination};
 
 pub(crate) const SEND: &str = "send";
+
+#[derive(Deserialize)]
+struct SendArgs {
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    steer: bool,
+    #[serde(default)]
+    wake: Option<Vec<String>>,
+}
 
 pub(crate) struct SendTool {
     jobs: Arc<JobRegistry>,
@@ -36,7 +49,8 @@ impl SendTool {
                 "properties": {
                     "to": {"type": "string"},
                     "message": {"type": "string"},
-                    "steer": {"type": "boolean", "default": false}
+                    "steer": {"type": "boolean", "default": false},
+                    "wake": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["to", "message"],
                 "additionalProperties": false
@@ -52,7 +66,7 @@ impl Tool for SendTool {
     }
 
     fn description(&self) -> &str {
-        "Message another agent: a subagent you spawned (agent_N), a teammate by name, or your parent (\"parent\"). A subagent reads it when its current run would end, or after its current tool calls with steer: true; teammates and your parent read it between their steps."
+        "Message an agent (agent_N, \"parent\"), team channel (team_N / \"team\"), or all active descendants on the session Board (\"all\"). By default messages deliver as mail between steps, waking waiting or Idle agents; pass steer: true (owned targets) to interrupt mid-step after current tools. Use to: \"parent\" for mid-run updates, escalations, or results from peer-woken turns (your final reply on a parent-assigned turn already reports to parent). On team channels, omit wake for an FYI (delivered on catch-up); pass wake: [\"name\"] to wake/revive members, or [\"team\"] to wake all teammates."
     }
 
     fn parameters(&self) -> &Value {
@@ -65,24 +79,17 @@ impl Tool for SendTool {
     }
 
     async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let arguments = &cx.call.arguments;
-        let to = arguments.get("to").and_then(Value::as_str).unwrap_or("");
-        let content = arguments
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let steer = arguments
-            .get("steer")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let args: SendArgs = serde_json::from_value(Value::Object(cx.call.arguments.clone()))
+            .map_err(|error| ToolError(format!("invalid send arguments: {error}")))?;
         let call_id = Some(cx.parent.as_deref().unwrap_or(&cx.call.id).to_owned());
         let receipt = coordination::send(
             &self.jobs,
             &self.sessions,
             &self.routes,
-            to,
-            content,
-            steer,
+            &args.to,
+            &args.message,
+            args.steer,
+            args.wake,
             call_id,
         )
         .await

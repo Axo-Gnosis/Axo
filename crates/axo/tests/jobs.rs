@@ -1042,9 +1042,10 @@ async fn host_job_api_reports_and_kills() {
     let running = jobs.clone();
     assert_eq!(session.attach(None).await.live.jobs, running);
     await_jobs(&mut events, &mut rows, &running).await;
-    assert_eq!(
-        read_url(&session, "proc://").await,
-        "bg_1  running  sleep 30"
+    let listing = read_url(&session, "proc://").await;
+    assert!(
+        listing.starts_with("bg_1  running (") && listing.ends_with(", async)  sleep 30"),
+        "unexpected proc:// listing: {listing}"
     );
 
     let before_kill = last_seq(&session).await;
@@ -1082,16 +1083,20 @@ async fn host_job_api_reports_and_kills() {
     assert!(!session.kill_job("bg_9").stopping, "unknown job");
     assert!(!session.kill_job("x").stopping, "invalid id");
 
-    // `proc://` renders the same states as before the host API existed.
-    assert_eq!(
-        read_url(&session, "proc://").await,
-        "bg_1  failed  sleep 30"
+    // `proc://` renders the same states with compact metadata (elapsed, promotion/exit).
+    let failed_listing = read_url(&session, "proc://").await;
+    assert!(
+        failed_listing.starts_with("bg_1  failed (")
+            && failed_listing.ends_with(", killed by host)  sleep 30"),
+        "unexpected proc:// listing: {failed_listing}"
     );
     let detail = read_url(&session, "proc://bg_1").await;
     assert!(
-        detail.starts_with(&format!(
-            "Job: bg_1\nCommand: sleep 30\nStatus: failed\nOutput: artifact://{artifact}"
-        )),
+        detail.starts_with("Job: bg_1\nCommand: sleep 30\n")
+            && detail.contains("\nStatus: failed (")
+            && detail.contains("\nStarted via: async")
+            && detail.contains("\nExit: killed by host")
+            && detail.contains(&format!("\nOutput: artifact://{artifact}")),
         "{detail}"
     );
     // Result and transcript paths belong to subagents only.

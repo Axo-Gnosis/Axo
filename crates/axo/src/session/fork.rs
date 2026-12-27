@@ -72,7 +72,7 @@ impl Session {
         } = self.hooks.selection();
 
         // Re-read the path AFTER claiming idle so the copied path reflects the settled journal.
-        let (path, editable, is_leaf) = {
+        let (path, editable, is_leaf, target_ts_ms) = {
             let log = self.hooks.journal.view();
             let index: HashMap<&str, &SeqEntry> = log
                 .entries
@@ -82,6 +82,7 @@ impl Session {
             let target = index
                 .get(entry_id.as_str())
                 .ok_or_else(|| Error::EntryNotFound(entry_id.to_string()))?;
+            let target_ts_ms = target.entry.base().and_then(EntryBase::timestamp_ms);
             let (next, editable) = match &*target.entry {
                 Entry::Message {
                     message: AgentMessage::Llm(Message::User(user)),
@@ -147,7 +148,7 @@ impl Session {
                 ),
                 (_, None) => (Vec::new(), false),
             };
-            (path, editable, is_leaf)
+            (path, editable, is_leaf, target_ts_ms)
         };
 
         if is_leaf {
@@ -202,6 +203,22 @@ impl Session {
         let side_dir = writer.path().with_extension("");
         self.copy_side_files(&side_dir, relinked_entries.iter().map(|seq| &*seq.entry))
             .await;
+        if self.spawn_link().is_none() {
+            let cutoff_ms = if is_leaf {
+                None
+            } else {
+                relinked_entries
+                    .last()
+                    .and_then(|seq| seq.entry.base())
+                    .and_then(EntryBase::timestamp_ms)
+                    .or(target_ts_ms)
+            };
+            if let Err(error) =
+                super::coordination_log::copy_for_fork(&self.hooks.path, writer.path(), cutoff_ms)
+            {
+                tracing::warn!(%error, "fork could not copy coordination log");
+            }
+        }
         let mut entries = Vec::with_capacity(relinked_entries.len() + 3);
         for seq in &relinked_entries {
             entries.push(writer.append((*seq.entry).clone()).await?);
@@ -259,6 +276,7 @@ impl Session {
         let projection = project(&entries, None);
         let mut inherited = (*self.inherited).clone();
         inherited.agent = self.agent();
+        inherited.local_dir = None;
         let layers = self.hooks.registrations().clone();
         let session = Session::start(SessionSetup {
             inherited: Arc::new(inherited),

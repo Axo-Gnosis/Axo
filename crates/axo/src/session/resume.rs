@@ -67,6 +67,24 @@ struct RecoveredResponse {
     finished: bool,
 }
 impl SessionHooks {
+    fn settle_pending_receipts(&self, keep_queued: &[SeqEntry], extra_consumed: Option<&str>) {
+        let Some(log) = self.coordination_log() else {
+            return;
+        };
+        let mut consumed = super::children::consumed_submissions(&self.journal.view().entries);
+        if let Some(id) = extra_consumed {
+            consumed.insert(id.to_owned());
+        }
+        let keep: std::collections::HashSet<String> = keep_queued
+            .iter()
+            .filter_map(|seq| match &*seq.entry {
+                Entry::Submission { submission_id, .. } => Some(submission_id.clone()),
+                _ => None,
+            })
+            .collect();
+        log.settle_session_pending(&self.session_id, &consumed, &keep);
+    }
+
     /// Ends each admitted job a closed session left unfinished: writes its `JobEnd` once
     /// and makes the interrupted result pending. Delivery waits for the next prompt, a
     /// resumed run's steering, or `wait`; opening never starts a run for it.
@@ -253,12 +271,12 @@ impl SessionHooks {
             }
         }
 
-        let (open_run_id, remaining, wake) = {
+        let (open_run_id, remaining, wake, last_dispatched) = {
             let log = self.journal.view();
             let last_dispatched = self.backend().driver_id().and_then(|driver| {
                 log.projection
                     .resumable_driver_state(driver)
-                    .and_then(|ds| ds.last_dispatched_submission_id.as_deref())
+                    .and_then(|ds| ds.last_dispatched_submission_id.clone())
             });
             let open_run_id = open_run(&log.entries, &log.projection).map(|(_, id)| id.clone());
             let mut wake = false;
@@ -270,14 +288,14 @@ impl SessionHooks {
                     ..
                 } = &*seq.entry
                 {
-                    if last_dispatched == Some(submission_id.as_str()) {
+                    if last_dispatched.as_deref() == Some(submission_id.as_str()) {
                         continue;
                     }
                     wake |= !held && matches!(kind, SubmissionKind::Prompt | SubmissionKind::Mail);
                     remaining.push(seq.clone());
                 }
             }
-            (open_run_id, remaining, wake)
+            (open_run_id, remaining, wake, last_dispatched)
         };
 
         if let Some(run_id) = open_run_id {
@@ -302,6 +320,7 @@ impl SessionHooks {
                 queued,
             }])
             .await?;
+            self.settle_pending_receipts(&held, last_dispatched.as_deref());
             if policy == RecoveryPolicy::Resume && !held.is_empty() {
                 for (kind, message) in self.requeued(held).await {
                     enqueue(self, kind, message);
@@ -311,8 +330,10 @@ impl SessionHooks {
         }
 
         if policy == RecoveryPolicy::MarkInterrupted || remaining.is_empty() {
+            self.settle_pending_receipts(&[], last_dispatched.as_deref());
             return Ok(None);
         }
+        self.settle_pending_receipts(&remaining, last_dispatched.as_deref());
         let queued = self.requeued(remaining).await;
         if wake {
             self.activity
@@ -356,11 +377,16 @@ impl SessionHooks {
         // Nothing below reads the snapshot, so no write copies it.
         drop(log);
         let (run_id, outcome, reason, held) = match plan {
-            RecoveryPlan::None => return Ok(None),
+            RecoveryPlan::None => {
+                self.settle_pending_receipts(&[], None);
+                return Ok(None);
+            }
             RecoveryPlan::Requeue { requeue, wake } => {
                 if policy == RecoveryPolicy::MarkInterrupted {
+                    self.settle_pending_receipts(&[], None);
                     return Ok(None);
                 }
+                self.settle_pending_receipts(&requeue, None);
                 let queued = self.requeued(requeue).await;
                 if wake {
                     self.activity
@@ -388,6 +414,7 @@ impl SessionHooks {
                     response, results, ..
                 }) => {
                     self.claim_resume(run_id, attempt).await?;
+                    self.settle_pending_receipts(&requeue, None);
                     for (kind, message) in self.requeued(requeue).await {
                         enqueue(self, kind, message);
                     }
@@ -489,6 +516,7 @@ impl SessionHooks {
                     (run_id, store::RunOutcome::Interrupted, None, requeue)
                 } else {
                     self.claim_resume(run_id, attempt).await?;
+                    self.settle_pending_receipts(&requeue, None);
                     return Ok(Some(Resumption::Continue(self.requeued(requeue).await)));
                 }
             }
@@ -515,6 +543,7 @@ impl SessionHooks {
             queued,
         }])
         .await?;
+        self.settle_pending_receipts(&held, None);
         for (kind, message) in self.requeued(held).await {
             enqueue(self, kind, message);
         }
