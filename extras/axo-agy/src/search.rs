@@ -649,6 +649,57 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
     }
 
     #[tokio::test]
+    async fn warm_worker_drop_cleans_up_and_rearms_reaper() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_agy(dir.path());
+        let mut env: EnvMap = std::env::vars_os().collect();
+        env.extend(test_env(&fake.log));
+        let worker = WarmAcpWorker::new(
+            &WarmProfile::SEARCH,
+            fake.binary.clone(),
+            fake.gemini_dir.clone(),
+            fake.empty_ws.clone(),
+            ProcessSupervisor::new(axo::Supervision::ProcessGroup),
+            env,
+            Duration::from_millis(120),
+        );
+
+        // Dropping `run_prompt` via an outer timeout (without cancelling the token) must still
+        // send session/cancel + session/close AND re-arm the idle reaper so the child exits.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(80),
+            worker.run_prompt(
+                WarmPromptRequest {
+                    prompt: "CANCEL_ME".into(),
+                    model: None,
+                    thinking: None,
+                },
+                None,
+                CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected outer timeout to drop prompt");
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let log = std::fs::read_to_string(&fake.log).expect("read log");
+        assert!(
+            log.contains("METHOD session/cancel "),
+            "expected drop guard to send session/cancel:\n{log}"
+        );
+        assert!(
+            log.contains("METHOD session/close "),
+            "expected drop guard to send session/close:\n{log}"
+        );
+        assert!(
+            log.contains("EOF pid="),
+            "expected drop guard to re-arm idle reaper and stop warm child:\n{log}"
+        );
+
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn search_auto_restarts_after_child_exit() {
         let dir = tempfile::tempdir().unwrap();
         let fake = fake_agy(dir.path());

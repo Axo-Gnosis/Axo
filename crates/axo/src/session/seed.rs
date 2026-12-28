@@ -64,6 +64,23 @@ pub(super) fn compacted_context(projection: &Projection, entries: &[SeqEntry]) -
     Some(out)
 }
 
+/// Formats the active branch's conversation history for seeding a fresh external conversation
+/// when an external session could not be resumed. Uses [`compacted_context`] when the branch
+/// starts with a compaction checkpoint, otherwise serializes the active branch's messages.
+pub(super) fn history_seed(projection: &Projection, entries: &[SeqEntry]) -> Option<String> {
+    if let Some(compacted) = compacted_context(projection, entries) {
+        return Some(compacted);
+    }
+    let lowered_msgs = lowered(&projection.messages);
+    let body = serialize(&lowered_msgs);
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<conversation-history>\n{body}\n</conversation-history>\n\nThe previous external conversation could not be resumed, so this session was started fresh with the prior conversation history above. Continue naturally from the latest message."
+    ))
+}
+
 /// Previews the exact text [`compacted_context`] will return once `checkpoint` is appended
 /// after `entries`, without mutating the journal.
 pub(super) fn preview_compacted_context(
@@ -168,6 +185,11 @@ pub(super) fn collect_driver_states(
 }
 
 impl SessionHooks {
+    pub(super) fn history_seed_for_driver(&self) -> Option<String> {
+        let view = self.journal.view();
+        history_seed(&view.projection, &view.entries)
+    }
+
     /// Builds a checkpoint that seeds a target backend with `context_window` from `entries`:
     /// a summary written by this session's current backend plus the recent tail, or only the tail.
     /// Returns `None` when `entries` holds no message to seed from.
@@ -177,7 +199,9 @@ impl SessionHooks {
         context_window: Option<u64>,
         reason: CompactionReason,
         history_pointer: &str,
+        cancel: &CancellationToken,
     ) -> Result<Option<(SeedCheckpoint, SeedOutcome)>, Error> {
+        self.check_live(cancel)?;
         let projection = project(entries, None);
         let limits = self.driver_limits(context_window)?;
         let taken: HashSet<&str> = entries.iter().filter_map(|seq| seq.entry.id()).collect();
@@ -197,9 +221,11 @@ impl SessionHooks {
                 limits,
                 TokenScale::of(&projection),
                 label,
+                cancel,
             )
-            .await
+            .await?
         };
+        self.check_live(cancel)?;
         let (compaction, text, usage, outcome) = match generated {
             Some(generated) => (
                 compaction,
@@ -254,8 +280,8 @@ impl SessionHooks {
         limits: Limits,
         scale: TokenScale,
         label: &str,
-    ) -> Option<crate::compaction::summary::GeneratedSummary> {
-        let cancel = CancellationToken::new();
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::compaction::summary::GeneratedSummary>, Error> {
         let summarized = self
             .summarize(limits, scale, label, false, async |context| {
                 crate::compaction::summary::generate(
@@ -263,16 +289,19 @@ impl SessionHooks {
                     input,
                     SummaryRequest::Separate,
                     None,
-                    &cancel,
+                    cancel,
                 )
                 .await
             })
             .await;
+        if cancel.is_cancelled() || self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::MaintenanceAborted);
+        }
         match summarized {
-            Ok(Ok((generated, _))) => Some(generated),
+            Ok(Ok((generated, _))) => Ok(Some(generated)),
             Ok(Err((error, _))) | Err(error) => {
                 tracing::warn!(%error, label, "could not summarize conversation for seeding");
-                None
+                Ok(None)
             }
         }
     }

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axo::{DeliveryMode, MidTurnAck, PendingMidTurn};
@@ -33,6 +34,7 @@ use crate::prompt;
 
 const TOKEN_HEADER: &str = "x-axo-token";
 const SIDE_DENY_REASON: &str = "Tools are disabled during side requests.";
+const SLOW_HOOK_WARN: Duration = Duration::from_millis(500);
 const POLICY_DENY_REASON: &str =
     "Blocked by axo policy: use axo tools via call_mcp_tool(ServerName=\"axo\", ...) instead.";
 const LATE_INPUT_CONTINUE_REASON: &str =
@@ -232,6 +234,7 @@ async fn handle_hook(
         return Json(json!({})).into_response();
     };
 
+    let started = Instant::now();
     let reply = match role {
         ConversationRole::Side(_) => handle_side_event(&event),
         ConversationRole::Main(run_bridge) => match event.as_str() {
@@ -239,10 +242,22 @@ async fn handle_hook(
             "PreInvocation" => {
                 handle_pre_invocation(&state, conversation_id, &run_bridge, &payload).await
             }
+            "PostInvocation" => {
+                handle_post_invocation(&state, conversation_id, &run_bridge, &payload).await
+            }
             "Stop" => handle_stop(&state, conversation_id, &run_bridge, &payload).await,
             _ => json!({}),
         },
     };
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_HOOK_WARN {
+        warn!(
+            %event,
+            conversation_id,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "slow agy hook bridge handler"
+        );
+    }
 
     Json(reply).into_response()
 }
@@ -311,41 +326,49 @@ async fn handle_pre_invocation(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let mut pending_map = state.pending.lock().await;
+    // Inspect/take pending state under a short lock — NEVER hold `state.pending` across disk I/O
+    // (`ack_mid_turn`, `flush_round_before_next_invocation`, `drain_mid_turn_state`) so concurrent
+    // or retried hook callbacks cannot stall behind slow journal writes and trip the 2.5s timeout.
+    let prev_to_ack = {
+        let mut pending_map = state.pending.lock().await;
+        if pending_map
+            .get(conversation_id)
+            .is_some_and(|prev| prev.run_id != run_id)
+        {
+            pending_map.remove(conversation_id);
+        }
+        if let Some(reply) =
+            retry_same_invocation(&mut pending_map, conversation_id, invocation_num, &run)
+        {
+            return reply;
+        }
+        if invocation_num > 0
+            && pending_map
+                .get(conversation_id)
+                .is_some_and(|prev| prev.invocation_num < invocation_num)
+        {
+            pending_map.remove(conversation_id)
+        } else {
+            None
+        }
+    };
 
-    // Discard stale pending entries belonging to a previous turn.
-    if pending_map
-        .get(conversation_id)
-        .is_some_and(|prev| prev.run_id != run_id)
-    {
-        pending_map.remove(conversation_id);
-    }
-
-    // Idempotent retry of the exact same `(run_id, invocation_num)`: do NOT double-commit
-    // or lose already-prepared steps; append any newly arrived text steers.
-    if let Some(reply) =
-        retry_same_invocation(&mut pending_map, conversation_id, invocation_num, &run)
-    {
-        return reply;
-    }
-
-    // Progression to a later invocation (`invocation_num > 0`): ACK previous steers, then
-    // flush Round `k-1` so call/result adjacency holds before Round `k` injections.
-    if invocation_num > 0
-        && !advance_invocation(
-            &mut pending_map,
-            conversation_id,
-            invocation_num,
-            &run,
-            run_bridge,
-        )
-        .await
-    {
-        return json!({ "terminationBehavior": "terminate" });
+    if invocation_num > 0 {
+        if let Some(prev) = prev_to_ack
+            && !prev.ack.steer_ids.is_empty()
+            && let Err(err) = run.ack_mid_turn(prev.ack).await
+        {
+            warn!(%err, conversation_id, "failed to ACK previous PreInvocation steers");
+        }
+        if let Err(err) = run_bridge.flush_round_before_next_invocation().await {
+            warn!(%err, conversation_id, "fatal error flushing ACP round before PreInvocation");
+            state.pending.lock().await.remove(conversation_id);
+            return json!({ "terminationBehavior": "terminate" });
+        }
     }
 
     if run.end_run_requested() {
-        pending_map.remove(conversation_id);
+        state.pending.lock().await.remove(conversation_id);
         return json!({ "terminationBehavior": "terminate" });
     }
 
@@ -353,7 +376,7 @@ async fn handle_pre_invocation(
     // Pause the current `session/prompt` before the next model call so queued tool
     // images/oversized text or image-bearing steers ride a fresh ACP `session/prompt`.
     if invocation_num > 0 && run_bridge.request_continuation(&peeked) {
-        pending_map.remove(conversation_id);
+        state.pending.lock().await.remove(conversation_id);
         return json!({ "terminationBehavior": "terminate" });
     }
 
@@ -379,7 +402,7 @@ async fn handle_pre_invocation(
         return json!({});
     }
 
-    pending_map.insert(
+    state.pending.lock().await.insert(
         conversation_id.to_owned(),
         PendingInjection {
             run_id,
@@ -394,6 +417,98 @@ async fn handle_pre_invocation(
     );
 
     json!({ "injectSteps": steps })
+}
+
+async fn handle_post_invocation(
+    state: &BridgeState,
+    conversation_id: &str,
+    run_bridge: &AcpRunBridge,
+    payload: &Value,
+) -> Value {
+    let Some(run) = run_bridge.driver_run() else {
+        return json!({});
+    };
+    let run_id = run.run_id().to_owned();
+    let invocation_num = payload
+        .get("invocationNum")
+        .or_else(|| payload.get("invocation_num"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    // An invocation just finished cleanly: ACK any steps injected for this or an earlier
+    // invocation before peeking for newly arrived steers.
+    let completed = {
+        let mut pending_map = state.pending.lock().await;
+        if pending_map
+            .get(conversation_id)
+            .is_some_and(|prev| prev.run_id == run_id && prev.invocation_num <= invocation_num)
+        {
+            pending_map.remove(conversation_id)
+        } else {
+            None
+        }
+    };
+    if let Some(prev) = completed
+        && !prev.ack.steer_ids.is_empty()
+        && let Err(err) = run.ack_mid_turn(prev.ack).await
+    {
+        warn!(%err, conversation_id, "failed to ACK steers on PostInvocation");
+    }
+
+    if run.end_run_requested() {
+        return json!({ "terminationBehavior": "terminate" });
+    }
+
+    let peeked = run.peek_mid_turn();
+    if run_bridge.request_continuation(&peeked) {
+        return json!({ "terminationBehavior": "terminate" });
+    }
+    if !has_injectable_mid_turn(&peeked) {
+        return json!({});
+    }
+
+    if let Err(err) = run_bridge.flush_round_before_next_invocation().await {
+        warn!(%err, conversation_id, "fatal error flushing ACP round on PostInvocation");
+        return json!({ "terminationBehavior": "terminate" });
+    }
+
+    let setup_dirty = run_bridge.take_setup_dirty();
+    let mut steps = drain_mid_turn_state(
+        state,
+        conversation_id,
+        &run,
+        run_bridge,
+        &peeked,
+        setup_dirty,
+    )
+    .await;
+    let mut steer_ids = Vec::new();
+    append_text_steers(&peeked.steers, &mut steer_ids, &mut steps);
+    if steps.is_empty() && steer_ids.is_empty() {
+        return json!({});
+    }
+
+    let next_invocation = invocation_num.saturating_add(1);
+    state.pending.lock().await.insert(
+        conversation_id.to_owned(),
+        PendingInjection {
+            run_id,
+            invocation_num: next_invocation,
+            ack: MidTurnAck {
+                steer_ids,
+                latch_setup: false,
+                take_deliveries: false,
+            },
+            steps: steps.clone(),
+        },
+    );
+
+    // Inject late steers right after the invocation finishes and force continuation in one step,
+    // avoiding a wasted Stop -> generic continue -> PreInvocation round trip.
+    json!({
+        "injectSteps": steps,
+        "terminationBehavior": "force_continue",
+    })
 }
 
 fn retry_same_invocation(
@@ -421,33 +536,6 @@ fn retry_same_invocation(
     } else {
         json!({ "injectSteps": existing.steps })
     })
-}
-
-async fn advance_invocation(
-    pending_map: &mut HashMap<String, PendingInjection>,
-    conversation_id: &str,
-    invocation_num: u64,
-    run: &axo::DriverRun,
-    run_bridge: &AcpRunBridge,
-) -> bool {
-    if let Some(prev) = pending_map
-        .get(conversation_id)
-        .filter(|prev| prev.invocation_num < invocation_num)
-        .cloned()
-    {
-        pending_map.remove(conversation_id);
-        if !prev.ack.steer_ids.is_empty()
-            && let Err(err) = run.ack_mid_turn(prev.ack).await
-        {
-            warn!(%err, conversation_id, "failed to ACK previous PreInvocation steers");
-        }
-    }
-    if let Err(err) = run_bridge.flush_round_before_next_invocation().await {
-        warn!(%err, conversation_id, "fatal error flushing ACP round before PreInvocation");
-        pending_map.remove(conversation_id);
-        return false;
-    }
-    true
 }
 
 async fn drain_mid_turn_state(
@@ -530,15 +618,6 @@ async fn handle_stop(
     };
     let run_id = run.run_id().to_owned();
 
-    let mut pending_map = state.pending.lock().await;
-    if let Some(prev) = pending_map.remove(conversation_id)
-        && prev.run_id == run_id
-        && !prev.ack.steer_ids.is_empty()
-        && let Err(err) = run.ack_mid_turn(prev.ack).await
-    {
-        warn!(%err, conversation_id, "failed to ACK pending mid-turn steers on Stop");
-    }
-
     let termination_reason = payload
         .get("terminationReason")
         .or_else(|| payload.get("termination_reason"))
@@ -550,7 +629,23 @@ async fn handle_stop(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    if termination_reason == "TERMINAL_CUSTOM_HOOK"
+    let failed_or_cancelled = matches!(
+        termination_reason,
+        "ERROR" | "USER_CANCELED" | "USER_CANCELLED" | "CANCELLED" | "CANCELED" | "ABORTED"
+    );
+
+    let prev = state.pending.lock().await.remove(conversation_id);
+    if !failed_or_cancelled
+        && let Some(prev) = prev
+        && prev.run_id == run_id
+        && !prev.ack.steer_ids.is_empty()
+        && let Err(err) = run.ack_mid_turn(prev.ack).await
+    {
+        warn!(%err, conversation_id, "failed to ACK pending mid-turn steers on Stop");
+    }
+
+    if failed_or_cancelled
+        || termination_reason == "TERMINAL_CUSTOM_HOOK"
         || continuation_active
         || run.end_run_requested()
     {

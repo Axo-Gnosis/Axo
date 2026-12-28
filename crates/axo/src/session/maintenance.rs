@@ -61,6 +61,7 @@ pub enum MaintenanceKind {
     Compact,
     Shake,
     BranchSummary,
+    BackendSwitch,
 }
 
 const SUMMARY_ATTEMPTS: u32 = 3;
@@ -144,7 +145,7 @@ impl SessionHooks {
         }
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &self,
         kind: MaintenanceKind,
         standalone: bool,
@@ -176,7 +177,7 @@ impl SessionHooks {
         Ok(())
     }
 
-    fn end_maintenance(&self, standalone: bool, error: Option<String>, aborted: bool) {
+    pub(super) fn end_maintenance(&self, standalone: bool, error: Option<String>, aborted: bool) {
         *self
             .maintenance
             .cancel

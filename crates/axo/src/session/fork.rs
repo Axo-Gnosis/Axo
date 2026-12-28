@@ -345,6 +345,7 @@ impl Session {
                         context_window,
                         CompactionReason::Fork,
                         seed::FORK_HISTORY_POINTER,
+                        &tokio_util::sync::CancellationToken::new(),
                     )
                     .await?
                 {

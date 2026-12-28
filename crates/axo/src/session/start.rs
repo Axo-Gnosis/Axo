@@ -844,6 +844,7 @@ impl Session {
                     ctx.model.as_ref().map(|m| m.id().to_owned()),
                     ctx.thinking,
                     None,
+                    None,
                 )
                 .await?;
             let caps = driver.capabilities();
@@ -972,8 +973,9 @@ impl SessionHooks {
         initial_model_id: Option<String>,
         initial_thinking: Option<ThinkingLevel>,
         seed_override: Option<(EntryId, String)>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Arc<dyn super::driver::SessionDriver>, Error> {
-        let cx = DriverInitContext::new(
+        let mut cx = DriverInitContext::new(
             Arc::downgrade(self),
             self.session_id.clone(),
             factory.id().to_owned(),
@@ -984,6 +986,9 @@ impl SessionHooks {
             initial_thinking,
         )
         .with_seed_override(seed_override);
+        if let Some(token) = cancel {
+            cx = cx.with_cancel(token);
+        }
         match launch {
             DriverLaunch::Resume(saved) => factory.resume(cx, saved).await,
             DriverLaunch::Create => factory.create(cx).await,

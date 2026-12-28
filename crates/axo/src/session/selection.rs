@@ -347,222 +347,274 @@ impl SessionHooks {
         }
 
         let hooks = self.this.upgrade().ok_or(Error::SessionClosed)?;
-
-        let prepared = match &target {
-            ActiveModel::Registry(native_model) => {
-                let next_agent = hooks.build_native_engine(
-                    native_model.clone(),
-                    desired.thinking,
-                    desired.tier,
-                    self.declared_tools(),
-                );
-                let mut entries = vec![Entry::BackendChange {
-                    base: journal::base(),
-                    from,
-                    to: SessionBackend::Native,
-                    seeded: false,
-                }];
-                entries.extend(desired.entries_from(&current, true, cause.as_ref(), asked));
-                PreparedSwitch {
-                    to: SessionBackend::Native,
-                    next_engine: Engine::Native(next_agent),
-                    next_caps: SessionCapabilities::native(),
-                    applied: desired,
-                    entries,
-                    pending_history: None,
-                    seeded: false,
-                    stale_states: Vec::new(),
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.reserve(
+            crate::session::MaintenanceKind::BackendSwitch,
+            false,
+            cancel.clone(),
+        )?;
+        struct SwitchGuard<'a> {
+            hooks: &'a SessionHooks,
+            finished: bool,
+        }
+        impl Drop for SwitchGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.hooks.end_maintenance(false, None, true);
                 }
             }
-            ActiveModel::Driver(dm) => {
-                self.check_tier_for_target(Some(&target), tier)?;
-                let factory = self.inherited.drivers.require(&dm.driver)?;
-                let (path_entries, resumable, stale_states) = {
-                    let view = self.journal.view();
-                    let path_entries: Vec<SeqEntry> = view
-                        .projection
-                        .path()
-                        .iter()
-                        .map(|&idx| view.entries[idx].clone())
-                        .collect();
-                    let resumable = view
-                        .projection
-                        .resumable_driver_state(&dm.driver)
-                        .map(|ds| ds.state.clone());
-                    let mut stale_states = if resumable.is_none() {
-                        seed::collect_driver_states(&path_entries, Some(&dm.driver))
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(from_driver) = from.driver_id()
-                        && from_driver != dm.driver.as_str()
-                        && view
-                            .projection
-                            .resumable_driver_state(from_driver)
-                            .is_none()
-                    {
-                        stale_states.extend(seed::collect_driver_states(
-                            &path_entries,
-                            Some(from_driver),
-                        ));
-                    }
-                    (path_entries, resumable, stale_states)
-                };
-                let has_history = seed::has_conversation_messages(&path_entries);
-                let (pending_checkpoint, seed_override, driver_launch) =
-                    if let Some(saved) = resumable.clone() {
-                        (None, None, DriverLaunch::Resume(Some(saved)))
-                    } else if has_history {
-                        let prepared = self
-                            .seed_checkpoint(
-                                &path_entries,
-                                target.context_window(),
-                                CompactionReason::BackendSwitch,
-                                seed::SWITCH_HISTORY_POINTER,
-                            )
-                            .await?;
-                        let cp_entry = prepared.map(|(cp, _)| cp.into_entry(&self.path));
-                        let seed_override = cp_entry.as_ref().and_then(|entry| {
-                            let id = EntryId(entry.id()?.to_owned());
-                            let text = seed::preview_compacted_context(&path_entries, entry)?;
-                            Some((id, text))
-                        });
-                        (cp_entry, seed_override, DriverLaunch::Create)
-                    } else {
-                        (None, None, DriverLaunch::Create)
-                    };
+        }
+        let mut switch_guard = SwitchGuard {
+            hooks: self,
+            finished: false,
+        };
 
-                // Start the new driver BEFORE writing any journal entries so a spawn failure
-                // leaves zero orphan entries and keeps the previous engine intact.
-                let next_driver = hooks
-                    .build_driver_engine(
-                        &factory,
-                        driver_launch,
-                        Some(dm.id.clone()),
+        let result: Result<(Selection, bool), Error> = async {
+            let prepared = match &target {
+                ActiveModel::Registry(native_model) => {
+                    let next_agent = hooks.build_native_engine(
+                        native_model.clone(),
                         desired.thinking,
-                        seed_override,
-                    )
-                    .await?;
-                let next_caps = next_driver.capabilities();
-
-                let mut applied = desired;
-                applied.adopt_driver_initial(&*next_driver);
-
-                let seeded = pending_checkpoint.is_some();
-                let mut entries = Vec::new();
-                if let Some(cp_entry) = pending_checkpoint {
-                    entries.push(cp_entry);
-                }
-                entries.push(Entry::BackendChange {
-                    base: journal::base(),
-                    from,
-                    to: to.clone(),
-                    seeded,
-                });
-                entries.extend(applied.entries_from(&current, true, cause.as_ref(), asked));
-                if let Some(state) = next_driver.initial_state()
-                    && resumable.as_ref() != Some(&state)
-                {
-                    entries.push(Entry::DriverState {
+                        desired.tier,
+                        self.declared_tools(),
+                    );
+                    let mut entries = vec![Entry::BackendChange {
                         base: journal::base(),
-                        driver: dm.driver.clone(),
-                        state,
-                        last_dispatched_submission_id: None,
+                        from,
+                        to: SessionBackend::Native,
+                        seeded: false,
+                    }];
+                    entries.extend(desired.entries_from(&current, true, cause.as_ref(), asked));
+                    PreparedSwitch {
+                        to: SessionBackend::Native,
+                        next_engine: Engine::Native(next_agent),
+                        next_caps: SessionCapabilities::native(),
+                        applied: desired,
+                        entries,
+                        pending_history: None,
+                        seeded: false,
+                        stale_states: Vec::new(),
+                    }
+                }
+                ActiveModel::Driver(dm) => {
+                    self.check_tier_for_target(Some(&target), tier)?;
+                    let factory = self.inherited.drivers.require(&dm.driver)?;
+                    let (path_entries, resumable, stale_states) = {
+                        let view = self.journal.view();
+                        let path_entries: Vec<SeqEntry> = view
+                            .projection
+                            .path()
+                            .iter()
+                            .map(|&idx| view.entries[idx].clone())
+                            .collect();
+                        let resumable = view
+                            .projection
+                            .resumable_driver_state(&dm.driver)
+                            .map(|ds| ds.state.clone());
+                        let mut stale_states = if resumable.is_none() {
+                            seed::collect_driver_states(&path_entries, Some(&dm.driver))
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(from_driver) = from.driver_id()
+                            && from_driver != dm.driver.as_str()
+                            && view
+                                .projection
+                                .resumable_driver_state(from_driver)
+                                .is_none()
+                        {
+                            stale_states.extend(seed::collect_driver_states(
+                                &path_entries,
+                                Some(from_driver),
+                            ));
+                        }
+                        (path_entries, resumable, stale_states)
+                    };
+                    let has_history = seed::has_conversation_messages(&path_entries);
+                    let (pending_checkpoint, seed_override, driver_launch) =
+                        if let Some(saved) = resumable.clone() {
+                            (None, None, DriverLaunch::Resume(Some(saved)))
+                        } else if has_history {
+                            let prepared = self
+                                .seed_checkpoint(
+                                    &path_entries,
+                                    target.context_window(),
+                                    CompactionReason::BackendSwitch,
+                                    seed::SWITCH_HISTORY_POINTER,
+                                    &cancel,
+                                )
+                                .await?;
+                            let cp_entry = prepared.map(|(cp, _)| cp.into_entry(&self.path));
+                            let seed_override = cp_entry.as_ref().and_then(|entry| {
+                                let id = EntryId(entry.id()?.to_owned());
+                                let text = seed::preview_compacted_context(&path_entries, entry)?;
+                                Some((id, text))
+                            });
+                            (cp_entry, seed_override, DriverLaunch::Create)
+                        } else {
+                            (None, None, DriverLaunch::Create)
+                        };
+
+                    self.check_live(&cancel)?;
+
+                    // Start the new driver BEFORE writing any journal entries so a spawn failure
+                    // or abort leaves zero orphan entries and keeps the previous engine intact.
+                    let next_driver = hooks
+                        .build_driver_engine(
+                            &factory,
+                            driver_launch,
+                            Some(dm.id.clone()),
+                            desired.thinking,
+                            seed_override,
+                            Some(cancel.clone()),
+                        )
+                        .await?;
+                    if self.check_live(&cancel).is_err() {
+                        next_driver.shutdown().await;
+                        return Err(Error::MaintenanceAborted);
+                    }
+                    let next_caps = next_driver.capabilities();
+
+                    let mut applied = desired;
+                    applied.adopt_driver_initial(&*next_driver);
+
+                    let seeded = pending_checkpoint.is_some();
+                    let mut entries = Vec::new();
+                    if let Some(cp_entry) = pending_checkpoint {
+                        entries.push(cp_entry);
+                    }
+                    entries.push(Entry::BackendChange {
+                        base: journal::base(),
+                        from,
+                        to: to.clone(),
+                        seeded,
                     });
+                    entries.extend(applied.entries_from(&current, true, cause.as_ref(), asked));
+                    if let Some(state) = next_driver.initial_state()
+                        && resumable.as_ref() != Some(&state)
+                    {
+                        entries.push(Entry::DriverState {
+                            base: journal::base(),
+                            driver: dm.driver.clone(),
+                            state,
+                            last_dispatched_submission_id: None,
+                        });
+                    }
+                    let pending_history =
+                        seeded.then_some((path_entries, seed::SWITCH_HISTORY_FILE));
+                    PreparedSwitch {
+                        to,
+                        next_engine: Engine::External(next_driver),
+                        next_caps,
+                        applied,
+                        entries,
+                        pending_history,
+                        seeded,
+                        stale_states,
+                    }
                 }
-                let pending_history = seeded.then_some((path_entries, seed::SWITCH_HISTORY_FILE));
-                PreparedSwitch {
-                    to,
-                    next_engine: Engine::External(next_driver),
-                    next_caps,
-                    applied,
-                    entries,
-                    pending_history,
-                    seeded,
-                    stale_states,
+            };
+
+            let PreparedSwitch {
+                to,
+                next_engine,
+                next_caps,
+                applied,
+                mut entries,
+                pending_history,
+                seeded,
+                stale_states,
+            } = prepared;
+            let next_native = match &next_engine {
+                Engine::Native(agent) => Some(agent.clone()),
+                _ => None,
+            };
+            let next_driver_ref = match &next_engine {
+                Engine::External(driver) => Some(driver.clone()),
+                _ => None,
+            };
+
+            if self.shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
+                if let Some(driver) = next_driver_ref {
+                    driver.shutdown().await;
                 }
+                return Err(if self.shutdown.load(Ordering::Acquire) {
+                    Error::SessionClosed
+                } else {
+                    Error::MaintenanceAborted
+                });
             }
-        };
-
-        let PreparedSwitch {
-            to,
-            next_engine,
-            next_caps,
-            applied,
-            mut entries,
-            pending_history,
-            seeded,
-            stale_states,
-        } = prepared;
-        let next_native = match &next_engine {
-            Engine::Native(agent) => Some(agent.clone()),
-            _ => None,
-        };
-        let next_driver_ref = match &next_engine {
-            Engine::External(driver) => Some(driver.clone()),
-            _ => None,
-        };
-
-        if self.shutdown.load(Ordering::Acquire) {
-            if let Some(driver) = next_driver_ref {
-                driver.shutdown().await;
-            }
-            return Err(Error::SessionClosed);
-        }
-        if let Some((path_entries, filename)) = pending_history
-            && let Err(err) =
-                seed::write_history(&self.path.with_extension(""), &path_entries, filename).await
-        {
-            if let Some(driver) = next_driver_ref {
-                driver.shutdown().await;
-            }
-            return Err(err);
-        }
-        entries.extend(extra_entries);
-        if let Err(err) = self.append(entries).await {
-            if let Some(driver) = next_driver_ref {
-                driver.shutdown().await;
-            }
-            return Err(err);
-        }
-        let old_engine = match self.swap_engine(to.clone(), next_engine, next_caps) {
-            Ok(old) => old,
-            Err(err) => {
+            if let Some((path_entries, filename)) = pending_history
+                && let Err(err) =
+                    seed::write_history(&self.path.with_extension(""), &path_entries, filename)
+                        .await
+            {
                 if let Some(driver) = next_driver_ref {
                     driver.shutdown().await;
                 }
                 return Err(err);
             }
-        };
-        drop(next_driver_ref);
-        *self
-            .driver_context
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.select(|setup| {
-            setup.selection = applied.clone();
-            extra_setup(setup);
-        });
-        if next_native.is_some() {
-            self.rebase_promoted();
-            self.install_tools();
+            entries.extend(extra_entries);
+            if let Err(err) = self.append(entries).await {
+                if let Some(driver) = next_driver_ref {
+                    driver.shutdown().await;
+                }
+                return Err(err);
+            }
+            let old_engine = match self.swap_engine(to.clone(), next_engine, next_caps) {
+                Ok(old) => old,
+                Err(err) => {
+                    if let Some(driver) = next_driver_ref {
+                        driver.shutdown().await;
+                    }
+                    return Err(err);
+                }
+            };
+            drop(next_driver_ref);
+            *self
+                .driver_context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            self.select(|setup| {
+                setup.selection = applied.clone();
+                extra_setup(setup);
+            });
+            if next_native.is_some() {
+                self.rebase_promoted();
+                self.install_tools();
+            }
+            // Announce the backend swap BEFORE latching Setup or running non-fatal teardown so
+            // hosts always observe matching backend/capabilities alongside the new Setup snapshot.
+            let _ = self.events.send(Arc::new(SessionEvent::BackendChanged {
+                backend: to,
+                capabilities: next_caps,
+            }));
+            if let Err(err) = self.latch_locked().await {
+                tracing::warn!(%err, "failed to latch setup after backend switch");
+            }
+            if let Some(next_agent) = next_native {
+                if let Err(err) = self.sync_sections().await {
+                    tracing::warn!(%err, "failed to sync sections after native backend switch");
+                }
+                next_agent.set_messages(self.journal.view().projection.messages.clone());
+            }
+            if let Engine::External(old_driver) = old_engine {
+                old_driver.shutdown().await;
+            }
+            if !stale_states.is_empty() {
+                self.retire_driver_states(stale_states).await;
+            }
+            Ok((applied, seeded))
         }
-        self.latch_locked().await?;
-        if let Some(next_agent) = next_native {
-            self.sync_sections().await?;
-            next_agent.set_messages(self.journal.view().projection.messages.clone());
+        .await;
+
+        switch_guard.finished = true;
+        match &result {
+            Ok(_) => self.end_maintenance(false, None, false),
+            Err(Error::MaintenanceAborted) => self.end_maintenance(false, None, true),
+            Err(err) => self.end_maintenance(false, Some(err.to_string()), false),
         }
-        let _ = self.events.send(Arc::new(SessionEvent::BackendChanged {
-            backend: to,
-            capabilities: next_caps,
-        }));
-        if let Engine::External(old_driver) = old_engine {
-            old_driver.shutdown().await;
-        }
-        if !stale_states.is_empty() {
-            self.retire_driver_states(stale_states).await;
-        }
-        Ok((applied, seeded))
+        result
     }
 
     /// Records differences between the current branch and the selected setup,

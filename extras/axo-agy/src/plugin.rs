@@ -248,6 +248,12 @@ fn render_hooks_json() -> Result<String, Error> {
                     "timeout": 3
                 }
             ],
+            "PostInvocation": [
+                {
+                    "command": hook_command("PostInvocation"),
+                    "timeout": 3
+                }
+            ],
             "Stop": [
                 {
                     "command": hook_command("Stop"),

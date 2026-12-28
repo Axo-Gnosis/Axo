@@ -65,6 +65,12 @@ pub enum Error {
     #[error("ACP protocol error: {0}")]
     Protocol(String),
 
+    #[error("ACP request `{method}` timed out after {secs}s")]
+    Timeout { method: String, secs: u64 },
+
+    #[error("ACP operation cancelled")]
+    Cancelled,
+
     #[error(
         "ACP agent does not advertise HTTP MCP support (`agentCapabilities.mcpCapabilities.http`)"
     )]
@@ -81,6 +87,7 @@ impl Error {
     pub(crate) fn into_axo(self) -> axo::Error {
         match self {
             Self::Axo(err) => err,
+            Self::Cancelled => axo::Error::MaintenanceAborted,
             other => axo::Error::Host(Box::new(other)),
         }
     }

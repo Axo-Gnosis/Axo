@@ -636,11 +636,21 @@ pub trait AcpAdapter: Send + Sync {
     }
 
     fn parse_usage_update(&self, used: u64, size: u64, _meta: Option<&Value>) -> ParsedUsage {
+        if used == 0 && size == 0 {
+            return ParsedUsage::default();
+        }
         ParsedUsage {
             used: Some(used),
             window: (size > 0).then_some(size),
             turn_usage: None,
         }
+    }
+
+    /// Optional identifier of the adapter's external conversation storage root (e.g. `--gemini-dir`).
+    /// Recorded in `AcpSavedState` so resume fails clearly when the user switches storage/credential
+    /// roots instead of silently discarding the existing external conversation.
+    fn storage_root(&self) -> Option<String> {
+        None
     }
 
     fn parse_prompt_usage(&self, usage: Option<&Value>) -> Option<Usage> {

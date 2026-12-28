@@ -214,7 +214,7 @@ fn plugin_stage_writes_isolated_layout_copied_binary_and_exact_hooks() {
         mtime_before
     );
 
-    // hooks.json registers ONLY PreToolUse (matcher "*"), PreInvocation, and Stop, timeout 3.
+    // hooks.json registers PreToolUse (matcher "*"), PreInvocation, PostInvocation, and Stop, timeout 3.
     let hooks_json: Value =
         serde_json::from_str(&fs::read_to_string(staged.plugin_dir.join("hooks.json")).unwrap())
             .unwrap();
@@ -223,10 +223,14 @@ fn plugin_stage_writes_isolated_layout_copied_binary_and_exact_hooks() {
         .expect("axo-bridge hook table");
     let mut event_keys: Vec<&str> = bridge_hooks.keys().map(String::as_str).collect();
     event_keys.sort();
-    assert_eq!(event_keys, vec!["PreInvocation", "PreToolUse", "Stop"]);
+    assert_eq!(
+        event_keys,
+        vec!["PostInvocation", "PreInvocation", "PreToolUse", "Stop"]
+    );
     assert_eq!(bridge_hooks["PreToolUse"][0]["matcher"], "*");
     assert_eq!(bridge_hooks["PreToolUse"][0]["hooks"][0]["timeout"], 3);
     assert_eq!(bridge_hooks["PreInvocation"][0]["timeout"], 3);
+    assert_eq!(bridge_hooks["PostInvocation"][0]["timeout"], 3);
     assert_eq!(bridge_hooks["Stop"][0]["timeout"], 3);
 
     // AllowList populates tools in agents/axo.md.

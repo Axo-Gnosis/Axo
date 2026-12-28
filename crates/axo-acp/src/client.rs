@@ -44,7 +44,8 @@ use crate::adapter::{
 use crate::config::ConfigSnapshot;
 use crate::fs_terminal::{AcpCallbacks, TerminalManager};
 use crate::protocol::{
-    AcpConnection, InboundHandler, SessionStreamItem, close_session, shutdown_stdio_child,
+    AcpConnection, CONTROL_RPC_TIMEOUT, InboundHandler, SessionStreamItem, close_session,
+    shutdown_stdio_child,
 };
 use crate::turn::{
     AcpForkCheckpoint, TurnCoordinator, UsageTracker, map_stop_reason, run_main_updates,
@@ -68,6 +69,9 @@ struct AcpSavedState {
     lineage_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_cwd: Option<PathBuf>,
+    /// Adapter storage/credential root that created `acp_session_id` (e.g. `--gemini-dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage_root: Option<String>,
     /// The conversation is fresh and its first `session/prompt` still owes it the journal's
     /// compacted context (see [`AcpAdapter::seeds_context_in_session_meta`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -452,7 +456,12 @@ impl AcpDriver {
             )
             .client_info(Implementation::new("axo", env!("CARGO_PKG_VERSION")));
         let init_res: InitializeResponse = connection
-            .request("initialize", &init_req)
+            .request_with_timeout(
+                "initialize",
+                &init_req,
+                CONTROL_RPC_TIMEOUT,
+                Some(cx.cancel()),
+            )
             .await
             .map_err(Error::into_axo)?;
 
@@ -523,6 +532,7 @@ impl AcpDriver {
             cx.initial_model_id(),
             cx.initial_thinking(),
             resumed_existing,
+            Some(cx.cancel()),
         )
         .await
         .map_err(Error::into_axo)?;
@@ -678,6 +688,7 @@ impl AcpDriver {
             want_model,
             want_thinking,
             true,
+            None,
         )
         .await
         .map_err(Error::into_axo)?;
@@ -725,6 +736,7 @@ impl AcpDriver {
             acp_session_id: identity.acp_session_id,
             lineage_id: Some(identity.lineage_id),
             session_cwd: self.session_cwd_override.clone(),
+            storage_root: self.adapter.storage_root(),
             needs_seed: self.needs_seed.load(Ordering::Acquire),
         })
         .expect("AcpSavedState serializes")
@@ -760,7 +772,11 @@ impl AcpDriver {
         let req = ForkSessionRequest::new(identity.acp_session_id, cwd)
             .mcp_servers(Vec::new())
             .meta(meta);
-        let res: ForkSessionResponse = match self.connection.request("session/fork", &req).await {
+        let res: ForkSessionResponse = match self
+            .connection
+            .request_with_timeout("session/fork", &req, CONTROL_RPC_TIMEOUT, None)
+            .await
+        {
             Ok(res) => res,
             Err(Error::Rpc {
                 code: JSONRPC_INVALID_PARAMS,
@@ -779,6 +795,7 @@ impl AcpDriver {
             acp_session_id: res.session_id.0.to_string(),
             lineage_id: Some(identity.lineage_id),
             session_cwd: self.session_cwd_override.clone(),
+            storage_root: self.adapter.storage_root(),
             needs_seed: self.needs_seed.load(Ordering::Acquire),
         };
         serde_json::to_value(saved)
@@ -929,32 +946,35 @@ impl SessionDriver for AcpDriver {
         }
         // The seed rides only the prompt sent to the agent; `input` is journaled as typed.
         let seeding = self.needs_seed.swap(false, Ordering::AcqRel);
-        if seeding && let Some(context) = self.cx.compacted_context() {
+        if seeding && let Some(context) = self.cx.history_seed() {
             prompt_blocks.insert(0, ContentBlock::Text(TextContent::new(context)));
         }
 
         let identity = self.current_identity();
-        // Persist last_dispatched_submission_id (and the consumed seed) BEFORE dispatching
-        // session/prompt so crash + session/resume never duplicates a prompt or its seed.
-        if let Err(err) = self
-            .cx
-            .save_state(
-                self.saved_state_for(identity.clone()),
-                submission_id.clone(),
+        // Atomically commit `Entry::DriverState` (`last_dispatched_submission_id` + consumed seed)
+        // together with `input`'s user `Entry::Message` entries in one journal batch (single fsync,
+        // no crash window where a submission is marked dispatched without being journaled).
+        let state_value = self.saved_state_for(identity.clone());
+        if let Err(err) = run
+            .commit_user_messages_with_state(
+                input,
+                Some((
+                    self.adapter.id().to_owned(),
+                    state_value,
+                    submission_id.clone(),
+                )),
             )
             .await
         {
             self.needs_seed.fetch_or(seeding, Ordering::AcqRel);
             return Err(err);
         }
-        if let Some(sub_id) = submission_id {
+        if let Some(sub_id) = submission_id.clone() {
             *self
                 .last_dispatched
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(sub_id);
         }
-
-        run.commit_user_messages(input).await?;
 
         let (model_id, thinking) = {
             let cfg = self.config.lock().unwrap_or_else(PoisonError::into_inner);
@@ -986,6 +1006,7 @@ impl SessionDriver for AcpDriver {
             .await;
 
         let mut next_prompt_blocks = prompt_blocks;
+        let mut wave_index: usize = 0;
         let outcome = loop {
             self.coordinator.begin_prompt_wave().await;
             let req = PromptRequest::new(session_id.clone(), next_prompt_blocks);
@@ -1041,6 +1062,7 @@ impl SessionDriver for AcpDriver {
                         };
                         if !continuation_blocks.is_empty() {
                             next_prompt_blocks = continuation_blocks;
+                            wave_index += 1;
                             continue;
                         }
                     }
@@ -1068,8 +1090,18 @@ impl SessionDriver for AcpDriver {
                             .await;
                     } else {
                         let partial = self.coordinator.take_partial_for_abort().await;
+                        let produced_output = partial.is_some();
                         if partial.is_some() {
                             let _ = run.flush_uncommitted_as_aborted(partial).await;
+                        }
+                        // If wave 0 failed with an RPC/transport error before any output arrived,
+                        // clear `last_dispatched` so a retry is not silently skipped as duplicate.
+                        if wave_index == 0 && !produced_output && submission_id.is_some() {
+                            self.needs_seed.fetch_or(seeding, Ordering::AcqRel);
+                            *self
+                                .last_dispatched
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = None;
                         }
                         break Err(axo::Error::Completion {
                             message: err.to_string(),
@@ -1149,7 +1181,12 @@ impl SessionDriver for AcpDriver {
             SetSessionConfigOptionRequest::new(self.current_session_id(), config_id, model_id);
         let res: SetSessionConfigOptionResponse = self
             .connection
-            .request("session/set_config_option", &req)
+            .request_with_timeout(
+                "session/set_config_option",
+                &req,
+                CONTROL_RPC_TIMEOUT,
+                None,
+            )
             .await
             .map_err(Error::into_axo)?;
 
@@ -1175,7 +1212,12 @@ impl SessionDriver for AcpDriver {
         );
         let res: SetSessionConfigOptionResponse = self
             .connection
-            .request("session/set_config_option", &req)
+            .request_with_timeout(
+                "session/set_config_option",
+                &req,
+                CONTROL_RPC_TIMEOUT,
+                None,
+            )
             .await
             .map_err(Error::into_axo)?;
 
@@ -1482,7 +1524,9 @@ async fn new_session(
     let req = NewSessionRequest::new(session_cwd.to_path_buf())
         .mcp_servers(mcp_servers)
         .meta(new_meta);
-    let res: NewSessionResponse = connection.request("session/new", &req).await?;
+    let res: NewSessionResponse = connection
+        .request_with_timeout("session/new", &req, CONTROL_RPC_TIMEOUT, Some(cx.cancel()))
+        .await?;
     adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
     if let Some(opts) = &res.config_options {
         config.apply_options(adapter, opts);
@@ -1493,6 +1537,7 @@ async fn new_session(
 /// Selects `want_model` / `want_thinking` on `session_id` and fills the snapshot's current
 /// values. `reapply` sends them even when the agent already reports them, because a resume or
 /// a replacement conversation may have reset them.
+#[allow(clippy::too_many_arguments)]
 async fn apply_wanted_config(
     connection: &AcpConnection,
     adapter: &dyn AcpAdapter,
@@ -1501,6 +1546,7 @@ async fn apply_wanted_config(
     want_model: Option<&str>,
     want_thinking: Option<ThinkingLevel>,
     reapply: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(), Error> {
     if let Some(want_model) = want_model {
         if !adapter.accepts_model(want_model) {
@@ -1522,6 +1568,7 @@ async fn apply_wanted_config(
                 config,
                 ConfigTarget::Model(want_model),
                 true,
+                cancel,
             )
             .await?;
         }
@@ -1541,6 +1588,7 @@ async fn apply_wanted_config(
                 config,
                 ConfigTarget::Thinking(want_thinking),
                 true,
+                cancel,
             )
             .await?;
         }
@@ -1558,6 +1606,7 @@ async fn apply_config_option(
     config: &mut ConfigSnapshot,
     target: ConfigTarget<'_>,
     ignore_when_absent: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<bool, Error> {
     let (has_option, config_id, value, label) = match target {
         ConfigTarget::Model(model_id) => (
@@ -1578,7 +1627,12 @@ async fn apply_config_option(
     }
     let req = SetSessionConfigOptionRequest::new(session_id.to_owned(), config_id, value.as_str());
     match connection
-        .request::<_, SetSessionConfigOptionResponse>("session/set_config_option", &req)
+        .request_with_timeout::<_, SetSessionConfigOptionResponse>(
+            "session/set_config_option",
+            &req,
+            CONTROL_RPC_TIMEOUT,
+            cancel,
+        )
         .await
     {
         Ok(res) => {
@@ -1591,6 +1645,27 @@ async fn apply_config_option(
         }
         Err(err) => Err(err),
     }
+}
+
+fn is_missing_session_error(err: &Error) -> bool {
+    let Error::Rpc { message, data, .. } = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let data_lower = data
+        .as_ref()
+        .map(|d| d.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    let matches_missing = |s: &str| {
+        s.contains("not found")
+            || s.contains("does not exist")
+            || s.contains("unknown session")
+            || s.contains("no such session")
+            || s.contains("no conversation")
+            || s.contains("conversation not found")
+            || s.contains("session not found")
+    };
+    matches_missing(&lower) || matches_missing(&data_lower)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,7 +1681,19 @@ async fn open_or_resume_session(
     supports_load: bool,
     config_snapshot: &mut ConfigSnapshot,
 ) -> Result<(String, bool), Error> {
+    let mut replaced_missing_session = false;
     if let Some(saved) = parsed_saved {
+        if let (Some(saved_root), Some(current_root)) =
+            (saved.storage_root.as_deref(), adapter.storage_root())
+            && saved_root != current_root
+        {
+            return Err(Error::Protocol(format!(
+                "saved {} session `{}` belongs to a different storage/credential directory ({saved_root}); switch credential mode back or start a fresh session",
+                adapter.display_name(),
+                saved.acp_session_id
+            )));
+        }
+
         let resume_meta = adapter
             .session_resume_meta(cx, agent_info)
             .and_then(value_to_meta);
@@ -1618,7 +1705,12 @@ async fn open_or_resume_session(
                     .mcp_servers(mcp_servers.clone())
                     .meta(resume_meta.clone());
             match connection
-                .request::<_, ResumeSessionResponse>("session/resume", &req)
+                .request_with_timeout::<_, ResumeSessionResponse>(
+                    "session/resume",
+                    &req,
+                    CONTROL_RPC_TIMEOUT,
+                    Some(cx.cancel()),
+                )
                 .await
             {
                 Ok(res) => {
@@ -1634,12 +1726,16 @@ async fn open_or_resume_session(
                 }) if supports_load => {
                     try_load = true;
                 }
-                Err(err) => {
+                Err(err) if is_missing_session_error(&err) => {
                     warn!(
                         %err,
                         session_id = %saved.acp_session_id,
-                        "ACP session/resume failed; falling back to fresh session/new"
+                        "ACP session/resume reported missing conversation; starting fresh seeded session"
                     );
+                    replaced_missing_session = true;
+                }
+                Err(err) => {
+                    return Err(err);
                 }
             }
         }
@@ -1650,7 +1746,12 @@ async fn open_or_resume_session(
                     .mcp_servers(mcp_servers.clone())
                     .meta(resume_meta);
             match connection
-                .request::<_, LoadSessionResponse>("session/load", &req)
+                .request_with_timeout::<_, LoadSessionResponse>(
+                    "session/load",
+                    &req,
+                    CONTROL_RPC_TIMEOUT,
+                    Some(cx.cancel()),
+                )
                 .await
             {
                 Ok(res) => {
@@ -1660,12 +1761,16 @@ async fn open_or_resume_session(
                     }
                     return Ok((saved.acp_session_id.clone(), true));
                 }
-                Err(err) => {
+                Err(err) if is_missing_session_error(&err) => {
                     warn!(
                         %err,
                         session_id = %saved.acp_session_id,
-                        "ACP session/load failed; falling back to fresh session/new"
+                        "ACP session/load reported missing conversation; starting fresh seeded session"
                     );
+                    replaced_missing_session = true;
+                }
+                Err(err) => {
+                    return Err(err);
                 }
             }
         }
@@ -1681,6 +1786,18 @@ async fn open_or_resume_session(
         config_snapshot,
     )
     .await?;
+    if replaced_missing_session {
+        let notice = format!(
+            "Previous {} conversation could not be found on disk; started a fresh session seeded from conversation history.",
+            adapter.display_name()
+        );
+        if let Err(err) = cx
+            .append_notice("driver_resume_fallback".to_owned(), notice)
+            .await
+        {
+            warn!(%err, "failed to append driver resume fallback notice");
+        }
+    }
     Ok((id, false))
 }
 

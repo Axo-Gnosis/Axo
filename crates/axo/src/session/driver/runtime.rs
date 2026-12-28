@@ -42,6 +42,7 @@ pub struct DriverInitContext {
     initial_model_id: Option<String>,
     initial_thinking: Option<ThinkingLevel>,
     seed_override: Option<(EntryId, String)>,
+    cancel: CancellationToken,
 }
 
 impl DriverInitContext {
@@ -66,6 +67,7 @@ impl DriverInitContext {
             initial_model_id,
             initial_thinking,
             seed_override: None,
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -74,6 +76,11 @@ impl DriverInitContext {
         seed: Option<(EntryId, String)>,
     ) -> Self {
         self.seed_override = seed;
+        self
+    }
+
+    pub(in crate::session) fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
         self
     }
 
@@ -114,6 +121,13 @@ impl DriverInitContext {
         self.initial_thinking
     }
 
+    /// Cancellation token tripped if the host aborts an in-progress backend switch or shuts down
+    /// the session while the driver is initializing or resuming.
+    #[ext(skip = "driver initialization context")]
+    pub fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
     /// Current structured session guidance; returns empty guidance if the session has closed.
     #[ext(skip = "driver initialization context")]
     pub fn guidance(&self, opts: GuidanceOptions) -> SessionGuidance {
@@ -139,6 +153,35 @@ impl DriverInitContext {
             return Some(text.clone());
         }
         hooks.compacted_context_for_driver()
+    }
+
+    /// Best-effort conversation history seed for starting a fresh external conversation when
+    /// resuming a prior external session failed because it no longer exists. Prefers
+    /// [`Self::compacted_context`], falling back to the active branch's serialized messages.
+    #[ext(skip = "driver initialization context")]
+    pub fn history_seed(&self) -> Option<String> {
+        if let Some(compacted) = self.compacted_context() {
+            return Some(compacted);
+        }
+        let hooks = self.hooks.upgrade()?;
+        hooks.history_seed_for_driver()
+    }
+
+    /// Appends a visible custom notice to the journal (e.g. when a missing external session had
+    /// to be replaced with a fresh history-seeded conversation).
+    #[ext(skip = "driver initialization context")]
+    pub async fn append_notice(&self, custom_type: String, text: String) -> Result<(), Error> {
+        let hooks = self.upgrade()?;
+        hooks
+            .append(vec![Entry::CustomMessage {
+                base: journal::base(),
+                custom_type,
+                content: vec![UserBlock::Text { text }],
+                display: true,
+                details: None,
+            }])
+            .await
+            .map(drop)
     }
 
     #[ext(skip = "driver initialization context")]
@@ -196,28 +239,56 @@ impl DriverInitContext {
     }
 
     /// Updates driver-reported context usage and broadcasts `SessionEvent::Context`.
+    /// When `window == 0`, preserves the last known non-zero window (or the selected model's
+    /// advertised context window) so partial updates never zero out the gauge ceiling.
     #[ext(skip = "driver initialization context")]
     pub fn set_context_usage(&self, used: u64, window: u64) {
         if let Some(hooks) = self.hooks.upgrade() {
+            let mut guard = hooks
+                .driver_context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let effective_window = if window > 0 {
+                window
+            } else {
+                guard
+                    .map(|prev| prev.window)
+                    .filter(|&w| w > 0)
+                    .or_else(|| {
+                        hooks
+                            .selection()
+                            .model
+                            .as_ref()
+                            .and_then(|model| model.context_window())
+                            .filter(|&w| w > 0)
+                    })
+                    .unwrap_or(0)
+            };
             let usage = ContextUsage {
                 tokens: used,
-                window,
+                window: effective_window,
                 trigger: None,
                 reserve: None,
             };
-            *hooks
-                .driver_context
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(usage);
+            *guard = Some(usage);
+            drop(guard);
             let _ = hooks.events.send(Arc::new(SessionEvent::Context(usage)));
         }
     }
 
-    /// Updates the session title if the user has not explicitly named the session.
+    /// Updates the session title only when the session has no title yet (driver titles act as a
+    /// fallback for hosts without their own titler and never overwrite host- or user-set titles
+    /// or wipe existing icons).
     #[ext(skip = "driver initialization context")]
     pub async fn set_title(&self, title: String) -> Result<(), Error> {
         let hooks = self.upgrade()?;
-        if hooks.latest_info(|_, _, source| Some(*source == Some(NameSource::User))) == Some(true) {
+        let (has_title, user_named, existing_icon) = hooks
+            .latest_info(|name, icon, source| {
+                let has_title = name.as_deref().is_some_and(|n| !n.trim().is_empty());
+                Some((has_title, *source == Some(NameSource::User), icon.clone()))
+            })
+            .unwrap_or((false, false, None));
+        if has_title || user_named {
             return Ok(());
         }
         let name = crate::session::normalize_focus(Some(title.replace(['\r', '\n'], " ")));
@@ -225,7 +296,7 @@ impl DriverInitContext {
             return Ok(());
         }
         hooks
-            .append_session_info(name, None, NameSource::Generated)
+            .append_session_info(name, existing_icon, NameSource::Generated)
             .await
             .map(drop)
     }
@@ -536,13 +607,33 @@ impl DriverRun {
     /// adjacency is preserved.
     #[ext(skip = "driver run bridge")]
     pub async fn commit_user_messages(&self, messages: Vec<QueuedMessage>) -> Result<(), Error> {
-        if messages.is_empty() {
+        self.commit_user_messages_with_state(messages, None).await
+    }
+
+    /// Atomically commits an optional `Entry::DriverState` together with user/host/delivery
+    /// messages in a single journal append (one fsync; ensures `last_dispatched_submission_id`
+    /// is never persisted without the corresponding `Entry::Message`).
+    #[ext(skip = "driver run bridge")]
+    pub async fn commit_user_messages_with_state(
+        &self,
+        messages: Vec<QueuedMessage>,
+        driver_state: Option<(String, Value, Option<String>)>,
+    ) -> Result<(), Error> {
+        if messages.is_empty() && driver_state.is_none() {
             return Ok(());
         }
         let jobs = &self.hooks.tools.runner.jobs;
-        let mut batch = Vec::with_capacity(messages.len());
+        let mut batch = Vec::with_capacity(messages.len() + usize::from(driver_state.is_some()));
         let mut settled_receipts = Vec::with_capacity(messages.len());
         let mut events = Vec::with_capacity(messages.len());
+        if let Some((driver, state, last_dispatched_submission_id)) = driver_state {
+            batch.push(Entry::DriverState {
+                base: journal::base(),
+                driver,
+                state,
+                last_dispatched_submission_id,
+            });
+        }
         for queued in messages {
             let origin = MessageOrigin::Input(queued.id.clone());
             let mut receipts = jobs.receipts(&origin);

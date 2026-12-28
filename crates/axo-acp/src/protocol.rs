@@ -22,11 +22,16 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::Error;
 
 const STDERR_TAIL_LIMIT: usize = 4096;
+
+/// Default timeout for non-prompt ACP control RPCs (`initialize`, `session/new`, `session/resume`,
+/// `session/load`, `session/fork`, `session/set_config_option`). Never applied to `session/prompt`.
+pub const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Inbound ACP notification or synchronization barrier delivered in strict FIFO order per session.
 pub enum SessionStreamItem {
@@ -263,6 +268,58 @@ impl AcpConnection {
         Res: DeserializeOwned,
     {
         let raw = self.request_raw(method, params).await?;
+        Ok(serde_json::from_value(raw)?)
+    }
+
+    /// Sends a JSON-RPC request bounded by `timeout` and an optional `cancel` token.
+    pub async fn request_raw_with_timeout<Req: Serialize>(
+        &self,
+        method: &str,
+        params: &Req,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, Error> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        let fut = self.request_raw(method, params);
+        match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => Err(Error::Cancelled),
+                res = tokio::time::timeout(timeout, fut) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(Error::Timeout {
+                        method: method.to_owned(),
+                        secs: timeout.as_secs(),
+                    }),
+                },
+            },
+            None => match tokio::time::timeout(timeout, fut).await {
+                Ok(inner) => inner,
+                Err(_) => Err(Error::Timeout {
+                    method: method.to_owned(),
+                    secs: timeout.as_secs(),
+                }),
+            },
+        }
+    }
+
+    /// Sends a typed JSON-RPC request bounded by `timeout` and an optional `cancel` token.
+    pub async fn request_with_timeout<Req, Res>(
+        &self,
+        method: &str,
+        params: &Req,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Res, Error>
+    where
+        Req: Serialize,
+        Res: DeserializeOwned,
+    {
+        let raw = self
+            .request_raw_with_timeout(method, params, timeout, cancel)
+            .await?;
         Ok(serde_json::from_value(raw)?)
     }
 

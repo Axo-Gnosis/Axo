@@ -3,6 +3,7 @@
 //! (`axo-complete`, every tool rejected).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -38,6 +39,7 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_WAIT: Duration = Duration::from_secs(1);
 const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const STDIN_EOF_GRACE: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_PROMPTS: usize = 4;
 
 /// Which staged agent a [`WarmAcpWorker`] runs and which tool permissions it grants.
 pub(crate) struct WarmProfile {
@@ -117,10 +119,12 @@ pub(crate) struct WarmPromptResult {
 
 /// Manages one lazy, idle-reaped warm `agy acp --agent <agent>` subprocess.
 ///
-/// Requests are serialized over an async lock; each request opens a fresh ACP session with
-/// `mcpServers: []`, applies optional model/thinking config options, streams
-/// `agent_message_chunk` text, closes the session, and cleans up its on-disk conversation
-/// artifacts best-effort so ephemeral sessions never accumulate.
+/// Up to [`MAX_CONCURRENT_PROMPTS`] requests multiplex concurrently on the same warm ACP child
+/// (each opens its own ephemeral ACP session with `mcpServers: []`, applies optional model/thinking
+/// config options, streams `agent_message_chunk` text, closes the session, and cleans up on-disk
+/// conversation artifacts). Both idle reaping and session cleanup are drop-safe so dropping a
+/// prompt future (e.g. caller timeout) never leaks orphan sessions or leaves the idle reaper
+/// disarmed.
 pub(crate) struct WarmAcpWorker {
     inner: Arc<WarmWorkerInner>,
 }
@@ -134,12 +138,14 @@ struct WarmWorkerInner {
     supervisor: Arc<ProcessSupervisor>,
     env: EnvMap,
     idle_timeout: Duration,
+    concurrency: tokio::sync::Semaphore,
+    active: AtomicUsize,
     state: tokio::sync::Mutex<WorkerState>,
     reaper: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct WorkerState {
-    child: Option<WarmChild>,
+    child: Option<Arc<WarmChild>>,
     generation: u64,
 }
 
@@ -164,6 +170,8 @@ impl WarmAcpWorker {
                 supervisor,
                 env,
                 idle_timeout,
+                concurrency: tokio::sync::Semaphore::new(MAX_CONCURRENT_PROMPTS),
+                active: AtomicUsize::new(0),
                 state: tokio::sync::Mutex::new(WorkerState {
                     child: None,
                     generation: 0,
@@ -183,18 +191,27 @@ impl WarmAcpWorker {
             return Err(cancelled_error(self.inner.label));
         }
 
-        let mut state = tokio::select! {
+        let _permit = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(cancelled_error(self.inner.label)),
-            guard = self.inner.state.lock() => guard,
+            permit = self.inner.concurrency.acquire() => permit.map_err(|_| cancelled_error(self.inner.label))?,
         };
 
-        self.inner.disarm_reaper(&mut state);
-        let outcome = self
-            .run_prompt_locked(&mut state, req, on_delta, &cancel)
-            .await;
-        if state.child.is_some() {
-            self.inner.arm_reaper(&mut state);
+        let _active = ActiveGuard::acquire(&self.inner);
+        let (child, session_id, config_options) = self.open_session(&cancel).await?;
+        let (outcome, tear_down) = execute_on_child(
+            &child,
+            &self.inner.gemini_dir,
+            self.inner.label,
+            &session_id,
+            &config_options,
+            req,
+            on_delta,
+            &cancel,
+        )
+        .await;
+        if tear_down {
+            self.evict_child(&child).await;
         }
         outcome
     }
@@ -203,68 +220,41 @@ impl WarmAcpWorker {
         let mut state = self.inner.state.lock().await;
         self.inner.disarm_reaper(&mut state);
         if let Some(child) = state.child.take() {
+            drop(state);
             child.shutdown().await;
         }
     }
 
-    async fn run_prompt_locked(
-        &self,
-        state: &mut WorkerState,
-        req: WarmPromptRequest,
-        on_delta: Option<OnDelta>,
-        cancel: &CancellationToken,
-    ) -> Result<WarmPromptResult, Error> {
-        let (session_id, config_options) = self.open_session_locked(state, cancel).await?;
-        let (outcome, tear_down) = {
-            let child = state
+    async fn evict_child(&self, target: &Arc<WarmChild>) {
+        let removed = {
+            let mut state = self.inner.state.lock().await;
+            if state
                 .child
                 .as_ref()
-                .expect("warm child initialized by open_session_locked");
-            execute_on_child(
-                child,
-                &self.inner.gemini_dir,
-                self.inner.label,
-                &session_id,
-                &config_options,
-                req,
-                on_delta,
-                cancel,
-            )
-            .await
+                .is_some_and(|current| Arc::ptr_eq(current, target))
+            {
+                state.child.take()
+            } else {
+                None
+            }
         };
-        if tear_down && let Some(dead) = state.child.take() {
+        if let Some(dead) = removed {
             dead.shutdown().await;
         }
-        outcome
     }
 
     /// Ensures a live, initialized warm child and opens a fresh ACP session (`mcpServers: []`),
     /// auto-restarting the warm child once if a previously reused child exited.
-    async fn open_session_locked(
+    async fn open_session(
         &self,
-        state: &mut WorkerState,
         cancel: &CancellationToken,
-    ) -> Result<(String, Vec<SessionConfigOption>), Error> {
+    ) -> Result<(Arc<WarmChild>, String, Vec<SessionConfigOption>), Error> {
         for attempt in 0..2 {
-            if let Some(existing) = state.child.as_ref()
-                && existing.conn.is_closed()
-                && let Some(dead) = state.child.take()
-            {
-                dead.shutdown().await;
-            }
+            let (child, reused) = self.ensure_child(cancel).await?;
 
-            let reused = state.child.is_some();
-            if !reused {
-                let fresh = WarmChild::spawn_and_init(&self.inner, cancel).await?;
-                state.child = Some(fresh);
-            }
-
-            match self.try_new_session(state, cancel).await {
-                Ok(session) => return Ok(session),
+            match self.try_new_session(&child, cancel).await {
+                Ok((session_id, config_options)) => return Ok((child, session_id, config_options)),
                 Err(OpenError::Cancelled) => {
-                    if let Some(child) = state.child.take() {
-                        child.shutdown().await;
-                    }
                     return Err(cancelled_error(self.inner.label));
                 }
                 Err(OpenError::Closed(_)) if reused && attempt == 0 => {
@@ -272,32 +262,51 @@ impl WarmAcpWorker {
                         worker = self.inner.label,
                         "warm agy child exited before session/new; restarting once"
                     );
-                    if let Some(dead) = state.child.take() {
-                        dead.shutdown().await;
-                    }
+                    self.evict_child(&child).await;
                     continue;
                 }
                 Err(OpenError::Closed(err)) => {
-                    if let Some(dead) = state.child.take() {
-                        dead.shutdown().await;
-                    }
+                    self.evict_child(&child).await;
                     return Err(err);
                 }
                 Err(OpenError::Other(err)) => return Err(err),
             }
         }
-        unreachable!("open_session_locked exits within two attempts")
+        unreachable!("open_session exits within two attempts")
+    }
+
+    async fn ensure_child(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(Arc<WarmChild>, bool), Error> {
+        let mut state = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(cancelled_error(self.inner.label)),
+            guard = self.inner.state.lock() => guard,
+        };
+        self.inner.disarm_reaper(&mut state);
+
+        if let Some(existing) = state.child.as_ref()
+            && existing.conn.is_closed()
+            && let Some(dead) = state.child.take()
+        {
+            dead.shutdown().await;
+        }
+
+        if let Some(existing) = state.child.as_ref() {
+            return Ok((Arc::clone(existing), true));
+        }
+
+        let fresh = Arc::new(WarmChild::spawn_and_init(&self.inner, cancel).await?);
+        state.child = Some(Arc::clone(&fresh));
+        Ok((fresh, false))
     }
 
     async fn try_new_session(
         &self,
-        state: &WorkerState,
+        child: &WarmChild,
         cancel: &CancellationToken,
     ) -> Result<(String, Vec<SessionConfigOption>), OpenError> {
-        let child = state
-            .child
-            .as_ref()
-            .expect("warm child present in try_new_session");
         let new_req = NewSessionRequest::new(self.inner.empty_ws.clone()).mcp_servers(Vec::new());
         let res: NewSessionResponse = tokio::select! {
             biased;
@@ -316,6 +325,45 @@ impl WarmAcpWorker {
             res.session_id.0.to_string(),
             res.config_options.unwrap_or_default(),
         ))
+    }
+}
+
+struct ActiveGuard {
+    inner: Arc<WarmWorkerInner>,
+}
+
+impl ActiveGuard {
+    fn acquire(inner: &Arc<WarmWorkerInner>) -> Self {
+        inner.active.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = inner
+            .reaper
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let prev = self.inner.active.fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut state = inner.state.lock().await;
+                if inner.active.load(Ordering::Acquire) == 0 && state.child.is_some() {
+                    inner.arm_reaper(&mut state);
+                }
+            });
+        }
     }
 }
 
@@ -357,10 +405,11 @@ impl WarmWorkerInner {
                 return;
             };
             let mut state = inner.state.lock().await;
-            if state.generation != expected_gen {
+            if state.generation != expected_gen || inner.active.load(Ordering::Acquire) != 0 {
                 return;
             }
             if let Some(child) = state.child.take() {
+                drop(state);
                 debug!(worker = inner.label, "reaping idle agy subprocess");
                 child.shutdown().await;
             }
@@ -393,6 +442,58 @@ impl Drop for SessionUnregisterGuard<'_> {
     }
 }
 
+struct SessionCleanupGuard {
+    conn: Arc<AcpConnection>,
+    gemini_dir: PathBuf,
+    session_id: String,
+    label: &'static str,
+    send_cancel: bool,
+    armed: bool,
+}
+
+impl SessionCleanupGuard {
+    fn new(
+        conn: &Arc<AcpConnection>,
+        gemini_dir: &Path,
+        session_id: &str,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            conn: Arc::clone(conn),
+            gemini_dir: gemini_dir.to_path_buf(),
+            session_id: session_id.to_owned(),
+            label,
+            send_cancel: false,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let conn = Arc::clone(&self.conn);
+        let gemini_dir = self.gemini_dir.clone();
+        let session_id = self.session_id.clone();
+        let label = self.label;
+        let send_cancel = self.send_cancel;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if send_cancel && !conn.is_closed() {
+                    let _ = conn.notify("session/cancel", &CancelNotification::new(session_id.clone()));
+                }
+                close_and_cleanup(&conn, &gemini_dir, &session_id, label).await;
+            });
+        }
+    }
+}
+
 async fn close_and_cleanup(conn: &AcpConnection, gemini_dir: &Path, session_id: &str, label: &str) {
     if !conn.is_closed() {
         close_session(conn, session_id, CLOSE_RPC_TIMEOUT).await;
@@ -411,13 +512,14 @@ async fn close_and_cleanup(conn: &AcpConnection, gemini_dir: &Path, session_id: 
 async fn execute_on_child(
     child: &WarmChild,
     gemini_dir: &Path,
-    label: &str,
+    label: &'static str,
     session_id: &str,
     config_options: &[SessionConfigOption],
     req: WarmPromptRequest,
     on_delta: Option<OnDelta>,
     cancel: &CancellationToken,
 ) -> (Result<WarmPromptResult, Error>, bool) {
+    let mut cleanup_guard = SessionCleanupGuard::new(&child.conn, gemini_dir, session_id, label);
     if let Some(model) = req.model.as_deref()
         && let Err((err, closed)) = apply_config_option(
             &child.conn,
@@ -430,6 +532,7 @@ async fn execute_on_child(
         )
         .await
     {
+        cleanup_guard.disarm();
         close_and_cleanup(&child.conn, gemini_dir, session_id, label).await;
         return (Err(err), closed || child.conn.is_closed());
     }
@@ -450,6 +553,7 @@ async fn execute_on_child(
         )
         .await
     {
+        cleanup_guard.disarm();
         close_and_cleanup(&child.conn, gemini_dir, session_id, label).await;
         return (Err(err), closed || child.conn.is_closed());
     }
@@ -474,6 +578,7 @@ async fn execute_on_child(
         }
     };
 
+    cleanup_guard.send_cancel = true;
     let prompt_req = PromptRequest::new(
         session_id.to_owned(),
         vec![ContentBlock::Text(TextContent::new(req.prompt))],
@@ -499,6 +604,7 @@ async fn execute_on_child(
             while let Ok(item) = rx.try_recv() {
                 handle_item(item);
             }
+            cleanup_guard.disarm();
             close_and_cleanup(&child.conn, gemini_dir, session_id, label).await;
             let tear_down = child.conn.is_closed();
 
@@ -524,6 +630,7 @@ async fn execute_on_child(
         }
         Some(Err(err)) => {
             let closed = err.is_closed();
+            cleanup_guard.disarm();
             close_and_cleanup(&child.conn, gemini_dir, session_id, label).await;
             let final_err = if cancel.is_cancelled() {
                 cancelled_error(label)
@@ -540,6 +647,7 @@ async fn execute_on_child(
             let settled = tokio::time::timeout(CANCEL_WAIT, &mut prompt_fut)
                 .await
                 .is_ok();
+            cleanup_guard.disarm();
             close_and_cleanup(&child.conn, gemini_dir, session_id, label).await;
             (
                 Err(cancelled_error(label)),
@@ -616,7 +724,7 @@ fn cancelled_error(label: &str) -> Error {
 }
 
 struct WarmChild {
-    process: Process,
+    process: tokio::sync::Mutex<Option<Process>>,
     conn: Arc<AcpConnection>,
 }
 
@@ -666,7 +774,10 @@ impl WarmChild {
             stderr,
             Arc::new(ProfileInbound(inner.profile)),
         );
-        let child = Self { process, conn };
+        let child = Self {
+            process: tokio::sync::Mutex::new(Some(process)),
+            conn,
+        };
 
         let init_req = InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(ClientCapabilities::new())
@@ -702,7 +813,9 @@ impl WarmChild {
         Ok(child)
     }
 
-    async fn shutdown(self) {
-        shutdown_stdio_child(self.process, self.conn, STDIN_EOF_GRACE).await;
+    async fn shutdown(&self) {
+        if let Some(process) = self.process.lock().await.take() {
+            shutdown_stdio_child(process, Arc::clone(&self.conn), STDIN_EOF_GRACE).await;
+        }
     }
 }
