@@ -617,6 +617,7 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
         | Entry::ContextEdit { .. }
         | Entry::Label { .. }
         | Entry::SessionInfo { .. }
+        | Entry::Steps { .. }
         | Entry::Side { .. }
         | Entry::Leaf { .. }
         | Entry::RunStart { .. }

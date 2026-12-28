@@ -1,0 +1,24 @@
+[package]
+name = "axo-steps"
+version = "0.0.0"
+description = "Optional structured execution-checklist HostTool for axo hosts, recording replace-whole-list Entry::Steps snapshots"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axo.workspace = true
+axo-agent.workspace = true
+axo-ai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+axo-ai = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

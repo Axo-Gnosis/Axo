@@ -431,6 +431,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "axo-steps"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axo",
+ "axo-agent",
+ "axo-ai",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

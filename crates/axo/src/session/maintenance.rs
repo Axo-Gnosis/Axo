@@ -55,6 +55,11 @@ pub(crate) fn normalize_focus(focus: Option<String>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Flattens CR/LF to spaces and trims; blank counts as none.
+pub(crate) fn normalize_single_line(text: Option<String>) -> Option<String> {
+    normalize_focus(text.map(|s| s.replace(['\r', '\n'], " ")))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum MaintenanceKind {

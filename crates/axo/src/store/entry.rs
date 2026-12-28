@@ -348,6 +348,25 @@ pub struct ReplySetup {
     pub mode: Option<String>,
 }
 
+/// Lifecycle status of one item in an [`Entry::Steps`] checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// One ordered item in an [`Entry::Steps`] checklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StepItem {
+    pub title: String,
+    pub status: StepStatus,
+}
+
 /// One line after the header.
 ///
 /// A line whose `type` is unknown, or a known type whose fields do not parse,
@@ -550,6 +569,16 @@ pub enum Entry {
         /// Who set this name and icon; absent in files written before it was recorded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<NameSource>,
+    },
+    /// Whole-list execution checklist snapshot; branch-scoped and never in model context.
+    /// When emitted by a tool, `call_id` identifies the tool call so hosts can align the
+    /// transition in-place within a parallel tool batch; `None` for direct host writes.
+    Steps {
+        #[serde(flatten)]
+        base: EntryBase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        steps: Vec<StepItem>,
     },
     /// One side request's exchange (`Session::side`); never in context.
     Side {
@@ -815,6 +844,7 @@ impl Entry {
             | Entry::ContextEdit { .. }
             | Entry::Label { .. }
             | Entry::SessionInfo { .. }
+            | Entry::Steps { .. }
             | Entry::Side { .. }
             | Entry::Leaf { .. }
             | Entry::RunStart { .. }
@@ -888,6 +918,7 @@ impl Entry {
             | Entry::ContextEdit { .. }
             | Entry::Label { .. }
             | Entry::SessionInfo { .. }
+            | Entry::Steps { .. }
             | Entry::Side { .. }
             | Entry::Leaf { .. }
             | Entry::RunResumed { .. }
@@ -934,6 +965,7 @@ impl Entry {
             | Entry::ContextEdit { .. }
             | Entry::Label { .. }
             | Entry::SessionInfo { .. }
+            | Entry::Steps { .. }
             | Entry::Side { .. }
             | Entry::Leaf { .. }
             | Entry::RunStart { .. }
@@ -972,6 +1004,7 @@ impl Entry {
             | Entry::ContextEdit { .. }
             | Entry::Label { .. }
             | Entry::SessionInfo { .. }
+            | Entry::Steps { .. }
             | Entry::Side { .. }
             | Entry::Leaf { .. }
             | Entry::RunStart { .. }
@@ -1025,6 +1058,7 @@ impl Entry {
             | Entry::ContextEdit { .. }
             | Entry::Label { .. }
             | Entry::SessionInfo { .. }
+            | Entry::Steps { .. }
             | Entry::Side { .. }
             | Entry::Leaf { .. }
             | Entry::RunStart { .. }
@@ -1073,6 +1107,7 @@ impl Entry {
             | Entry::ContextEdit { base, .. }
             | Entry::Label { base, .. }
             | Entry::SessionInfo { base, .. }
+            | Entry::Steps { base, .. }
             | Entry::Side { base, .. }
             | Entry::Leaf { base }
             | Entry::RunStart { base, .. }
@@ -1111,6 +1146,7 @@ impl Entry {
             | Entry::ContextEdit { base, .. }
             | Entry::Label { base, .. }
             | Entry::SessionInfo { base, .. }
+            | Entry::Steps { base, .. }
             | Entry::Side { base, .. }
             | Entry::Leaf { base }
             | Entry::RunStart { base, .. }

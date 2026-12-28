@@ -548,6 +548,7 @@ impl Session {
             SessionBackend::Driver { .. } => SessionCapabilities::default(),
         };
         let hooks = Arc::new_cyclic(|this: &Weak<SessionHooks>| {
+            session_tools.attach(this.clone());
             jobs.attach(this.clone() as Weak<dyn JobHost>);
             spawn_tool.attach(this.clone());
             if let Some(tool) = &codemode_tool {

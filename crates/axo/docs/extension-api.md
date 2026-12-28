@@ -176,6 +176,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | TOOLS_ACCESS::invoke | host-side construction and dispatch |
 | TOOLS_ACCESS::finish | host-side construction and dispatch |
 | TOOLS_ACCESS::recover_on_hard_stop | host-side construction and dispatch |
+| SESSION_TOOLS::set_steps | Rust host-tool seam for emitting Entry::Steps |
 | SESSION_TOOLS::run_command | needs the live tool call; tools.runBash |
 | SESSION_TOOLS::rewrite_urls | borrowed result; tools.rewriteUrls |
 | SESSION_TOOLS_WRITES::read_file | needs the call's cancellation; see the wire method |

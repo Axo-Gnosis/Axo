@@ -15,7 +15,8 @@ pub(crate) use entry::present;
 pub use entry::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,
     Header, ModeRestore, NameSource, ReplySetup, RosterEntry, RunOutcome, SeqEntry, SessionInfo,
-    SpawnLink, SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink, TeamRef,
+    SpawnLink, StepItem, StepStatus, SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink,
+    TeamRef,
 };
 pub use jsonl::JsonlStore;
 pub(crate) use jsonl::parse as parse_journal;

@@ -859,6 +859,7 @@ Factories receive `SessionTools` with effective bash and write restrictions alre
 | `check_write` | `async fn check_write(&self, target: &Located) -> Result<(), ToolError>` | Refuses a located target not permitted by every write-scope layer; `write_file` checks this before accessing the target's contents |
 | `read_file` | `async fn read_file(&self, cancel: &CancellationToken, path: &str, limit: Option<u64>) -> Result<FileRead, ToolError>` | Returns bytes and a read ledger record, or virtual text. File reads take the per-file lock and are cancellable. Non-regular files are refused; exceeding `limit` bytes fails for both files and virtual text |
 | `write_file` | `async fn write_file(&self, cancel: &CancellationToken, path: &str, write: FileWrite<'_>) -> Result<(Written, String), ToolError>` | Replaces bytes or applies an edit under the file lock; returns the file record or virtual scheme's response, and the path shown to the caller. Edits skip the ledger check; their match against the current bytes proves freshness |
+| `set_steps` | `async fn set_steps(&self, call_id: Option<&str>, steps: Vec<StepItem>) -> Result<SeqEntry, Error>` | Appends an `Entry::Steps` structured progress snapshot to the session journal (normalizing titles and dropping blank entries; never enters model context). Pass `Some(call_id)` when invoked from a model tool call so UIs can align the step boundary in-place beside parallel calls |
 
 | Type | Shape |
 | :--- | :--- |

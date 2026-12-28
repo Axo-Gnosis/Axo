@@ -10,6 +10,7 @@ Optional capabilities for [axo](../README.md) hosts, kept out of axo's core in a
 | `axo-oauth` | Login plumbing shared by the subscription providers: PKCE, `random_token` for independent 32-byte URL-safe draws, the loopback server a browser login redirects to, and its race with a pasted answer. A library for provider crates; hosts do not register it |
 | `axo-pi` | [pi](https://github.com/earendil-works/pi) as model providers: one `pi-<name>` provider per account pi has on file, served by a private Bun helper running pi's own library, so pi's logins, token refresh, request shaping and HTTP calls serve axo's requests; typed sign-in and sign-out ([README](axo-pi/README.md)) |
 | `axo-predict` | Local predictive text for prompt editors: word completion from a personal n-gram engine, plus next-word suggestion with an optional on-device language model ([README](axo-predict/README.md)) |
+| `axo-steps` | Optional execution-checklist `HostTool` (`steps`) and default prompt guidance that validate a full ordered step list and record branch-scoped `Entry::Steps` snapshots through `SessionTools::set_steps` |
 
 ## Licences
 

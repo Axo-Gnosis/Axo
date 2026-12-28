@@ -9,6 +9,7 @@ members = [
     "axo-oauth",
     "axo-pi",
     "axo-predict",
+    "axo-steps",
 ]
 
 [workspace.package]

@@ -32,7 +32,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
 use axo_macros::expose;
@@ -107,6 +107,8 @@ pub struct SessionTools {
     pub(crate) writes: Mutex<Option<WriteScope>>,
     /// Before/after bytes of this session's file mutations.
     pub snapshots: SnapshotStore,
+    /// Session hooks attached once the owning session finishes constructing.
+    hooks: OnceLock<Weak<crate::session::SessionHooks>>,
 }
 
 /// Builds a host tool for one session from that session's shared state (called again for
@@ -253,7 +255,29 @@ impl SessionTools {
             runner,
             read_only_bash: AtomicBool::new(false),
             writes: Mutex::new(None),
+            hooks: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn attach(&self, hooks: Weak<crate::session::SessionHooks>) {
+        let _ = self.hooks.set(hooks);
+    }
+
+    /// Appends a branch-scoped [`crate::store::Entry::Steps`] checklist snapshot for this session.
+    /// Pass `call_id` when invoked from a tool so hosts can align the update in-place inside a
+    /// parallel assistant tool-call batch.
+    #[ext(skip = "Rust host-tool seam for emitting Entry::Steps")]
+    pub async fn set_steps(
+        &self,
+        call_id: Option<&str>,
+        steps: Vec<crate::store::StepItem>,
+    ) -> Result<crate::store::SeqEntry, crate::Error> {
+        let hooks = self
+            .hooks
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(crate::Error::SessionClosed)?;
+        hooks.append_steps(call_id.map(str::to_owned), steps).await
     }
 
     /// The id of the session these tools belong to.

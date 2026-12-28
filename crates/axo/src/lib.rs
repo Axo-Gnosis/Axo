@@ -85,7 +85,8 @@ pub use store::{
     ChangeCause, CompactionReason, ContextReplacement, Entry, EntryBase, EntryId, FORMAT_VERSION,
     Header, JsonlStore, ModeRestore, NameSource, ProjectedDriverState, ProjectedSource, Projection,
     ReplySetup, RosterEntry, RunOutcome, SeqEntry, SessionInfo, SessionStore, SessionWriter,
-    SpawnLink, SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink, TeamRef, project,
+    SpawnLink, StepItem, StepStatus, SubmissionKind, SubmittedCustom, TIMESTAMP_FORMAT, TeamLink,
+    TeamRef, project,
 };
 pub use tools::{
     Answer, AnswerValue, ArtifactSlot, AskBlock, BashRequest, ChangeSource, ChoiceQuestion,

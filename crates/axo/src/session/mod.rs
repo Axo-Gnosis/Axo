@@ -69,8 +69,8 @@ pub use self::events::{
 };
 use self::journal::Journal;
 use self::maintenance::Maintenance;
-pub(crate) use self::maintenance::normalize_focus;
 pub use self::maintenance::{MaintenanceKind, NavigateOptions, ShakeMode};
+pub(crate) use self::maintenance::{normalize_focus, normalize_single_line};
 pub(crate) use self::modes::MODE_NOTICE;
 pub use self::modes::{AcceptResultOptions, PendingResult, ResultAccepted};
 use self::policy::ScopeCell;
@@ -712,6 +712,31 @@ impl SessionHooks {
         Ok(appended.remove(0))
     }
 
+    pub(crate) async fn append_steps(
+        &self,
+        call_id: Option<String>,
+        steps: Vec<crate::store::StepItem>,
+    ) -> Result<SeqEntry, Error> {
+        let steps: Vec<_> = steps
+            .into_iter()
+            .filter_map(|item| {
+                let title = normalize_single_line(Some(item.title))?;
+                Some(crate::store::StepItem {
+                    title,
+                    status: item.status,
+                })
+            })
+            .collect();
+        let mut appended = self
+            .append(vec![Entry::Steps {
+                base: journal::base(),
+                call_id,
+                steps,
+            }])
+            .await?;
+        Ok(appended.remove(0))
+    }
+
     fn set_auto_paused(&self, paused: bool) {
         let _live = self.live();
         if self.auto_paused.swap(paused, Ordering::AcqRel) != paused {
@@ -869,7 +894,7 @@ impl Session {
         icon: Option<String>,
         source: NameSource,
     ) -> Result<SeqEntry, Error> {
-        let name = normalize_focus(name.map(|name| name.replace(['\r', '\n'], " ")));
+        let name = normalize_single_line(name);
         self.hooks
             .append_session_info(name, normalize_focus(icon), source)
             .await

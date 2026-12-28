@@ -297,6 +297,7 @@ async fn commit(
                         | Entry::SubmissionWithdrawn { .. }
                         | Entry::Usage { .. }
                         | Entry::Side { .. }
+                        | Entry::Steps { .. }
                         | Entry::ModelChange { .. }
                         | Entry::AgentChange { .. }
                         | Entry::ModeChange { .. }

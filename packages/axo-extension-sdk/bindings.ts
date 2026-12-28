@@ -1769,6 +1769,17 @@ export type Entry_Deserialize =
 	/**  Who set this name and icon; absent in files written before it was recorded. */
 	source?: NameSource | null,
 } & EntryBase_Deserialize | 
+/**
+ *  Whole-list execution checklist snapshot; branch-scoped and never in model context.
+ *  When emitted by a tool, `call_id` identifies the tool call so hosts can align the
+ *  transition in-place within a parallel tool batch; `None` for direct host writes.
+ */
+{
+	type: "steps",
+} & {
+	callId?: string | null,
+	steps: StepItem[],
+} & EntryBase_Deserialize | 
 /**  One side request's exchange (`Session::side`); never in context. */
 {
 	type: "side",
@@ -2141,6 +2152,17 @@ export type Entry_Serialize =
 	icon?: string,
 	/**  Who set this name and icon; absent in files written before it was recorded. */
 	source?: NameSource,
+} & EntryBase_Serialize | 
+/**
+ *  Whole-list execution checklist snapshot; branch-scoped and never in model context.
+ *  When emitted by a tool, `call_id` identifies the tool call so hosts can align the
+ *  transition in-place within a parallel tool batch; `None` for direct host writes.
+ */
+{
+	type: "steps",
+} & {
+	callId?: string,
+	steps: StepItem[],
 } & EntryBase_Serialize | 
 /**  One side request's exchange (`Session::side`); never in context. */
 {
@@ -3281,7 +3303,7 @@ export type LoginSelect_Serialize = {
 	default?: string,
 };
 
-export type MaintenanceKind = "compact" | "shake" | "branchSummary";
+export type MaintenanceKind = "compact" | "shake" | "branchSummary" | "backendSwitch";
 
 /**  Model-written Markdown, passed to the host unparsed. */
 export type MarkdownBlock = {
@@ -6592,6 +6614,15 @@ export type SquashedTreeChange_Serialize = {
 	diff?: LineDiff_Serialize,
 };
 
+/**  One ordered item in an [`Entry::Steps`] checklist. */
+export type StepItem = {
+	title: string,
+	status: StepStatus,
+};
+
+/**  Lifecycle status of one item in an [`Entry::Steps`] checklist. */
+export type StepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 
 /**  A snapshot blob together with the session file whose `SnapshotStore` holds it. */
@@ -8130,6 +8161,7 @@ export interface Tools {
    * The session-local invocation id for this tool execution.
    */
   invocation(signal?: AbortSignal): Promise<ToolsInvocationResult>;
+  // withheld: setSteps — Rust host-tool seam for emitting Entry::Steps
   /**
    * The id of the session these tools belong to.
    */

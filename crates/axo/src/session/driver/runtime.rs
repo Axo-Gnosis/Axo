@@ -291,7 +291,7 @@ impl DriverInitContext {
         if has_title || user_named {
             return Ok(());
         }
-        let name = crate::session::normalize_focus(Some(title.replace(['\r', '\n'], " ")));
+        let name = crate::session::normalize_single_line(Some(title));
         if name.is_none() {
             return Ok(());
         }
