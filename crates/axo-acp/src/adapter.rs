@@ -646,13 +646,6 @@ pub trait AcpAdapter: Send + Sync {
         }
     }
 
-    /// Optional identifier of the adapter's external conversation storage root (e.g. `--gemini-dir`).
-    /// Recorded in `AcpSavedState` so resume fails clearly when the user switches storage/credential
-    /// roots instead of silently discarding the existing external conversation.
-    fn storage_root(&self) -> Option<String> {
-        None
-    }
-
     fn parse_prompt_usage(&self, usage: Option<&Value>) -> Option<Usage> {
         default_parse_prompt_usage(usage)
     }

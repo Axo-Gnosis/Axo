@@ -55,22 +55,22 @@ pub(crate) struct BaseStage {
 /// `agents/axo-search.md`, `agents/axo-complete.md`, and `empty-ws/`) without staging
 /// `axo-agy-hook` or `hooks.json`.
 ///
-/// Under [`Credentials::Separate`], stages a private `home/` directory inside `data_dir` and
-/// roots `--gemini-dir` at `home/.gemini` so `agy login` / `usage` / `models` (which read
-/// `$HOME/.gemini`) and `agy acp --gemini-dir` share one isolated directory.
+/// Always roots `--gemini-dir` at `<data_dir>/home/.gemini` (with `home/` at `0700` on Unix)
+/// so `Credentials::Shared` and `Credentials::Separate` share one conversation store, while
+/// `Credentials::Separate` also points `HOME` / XDG at `<data_dir>/home` so `agy login` /
+/// `usage` / `models` (which read `$HOME/.gemini`) and `agy acp --gemini-dir` use the same
+/// isolated directory.
 pub(crate) fn stage_base(
     data_dir: &Path,
     credentials: Credentials,
     builtin_policy: &BuiltinToolPolicy,
 ) -> Result<BaseStage, Error> {
     let abs_root = absolutize(data_dir)?;
-    let (auth_home, gemini_dir) = match credentials {
-        Credentials::Shared => (None, abs_root.join("gemini")),
-        Credentials::Separate => {
-            let home = stage_auth_home(&abs_root.join("home"))?;
-            let gemini_dir = home.join(".gemini");
-            (Some(home), gemini_dir)
-        }
+    let home = stage_auth_home(&abs_root.join("home"))?;
+    let gemini_dir = home.join(".gemini");
+    let auth_home = match credentials {
+        Credentials::Shared => None,
+        Credentials::Separate => Some(home),
     };
     let empty_ws = abs_root.join("empty-ws");
     let plugin_dir = gemini_dir.join("config").join("plugins").join(PLUGIN_NAME);

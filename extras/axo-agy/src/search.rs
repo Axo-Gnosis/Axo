@@ -331,7 +331,7 @@ printf 'EOF pid=%s\n' "$$" >> "$LOG_FILE"
             agy,
             binary,
             log,
-            gemini_dir: std::fs::canonicalize(data_dir.join("gemini")).unwrap(),
+            gemini_dir: std::fs::canonicalize(data_dir.join("home/.gemini")).unwrap(),
             empty_ws: std::fs::canonicalize(data_dir.join("empty-ws")).unwrap(),
         }
     }

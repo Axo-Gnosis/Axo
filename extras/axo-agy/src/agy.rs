@@ -133,7 +133,7 @@ struct CachedAuth {
 }
 
 impl Agy {
-    /// Stages the isolated `gemini/` and `empty-ws/` directories under `opts.data_dir`. Needs
+    /// Stages the isolated `home/.gemini/` and `empty-ws/` directories under `opts.data_dir`. Needs
     /// neither the `agy` binary nor `axo-agy-hook`; fails only on file-system errors.
     ///
     /// The binary state starts [`BinaryState::Missing`] until [`Agy::ensure_binary`] or the
@@ -763,7 +763,8 @@ mod tests {
         let caller_home = root.join("caller-home");
         let caller_xdg = root.join("caller-xdg");
 
-        // Shared (default): keeps `<data_dir>/gemini` and does not inject file-token isolation.
+        // Shared (default): uses `<data_dir>/home/.gemini` (same conversation root as Separate)
+        // and does not inject file-token isolation.
         let mut shared_opts = AgyOptions::new(root.join("shared-data"));
         assert_eq!(shared_opts.credentials, Credentials::Shared);
         shared_opts.binary = BinaryPolicy::System(bin.clone());
@@ -778,7 +779,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shared.inner().gemini_dir,
-            std::fs::canonicalize(root.join("shared-data/gemini")).unwrap()
+            std::fs::canonicalize(root.join("shared-data/home/.gemini")).unwrap()
         );
         assert!(
             !shared

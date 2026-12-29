@@ -173,10 +173,6 @@ impl AcpAdapter for AgyAdapter {
         parse_agy_usage_update(used, size, meta)
     }
 
-    fn storage_root(&self) -> Option<String> {
-        Some(self.agy.inner().gemini_dir.to_string_lossy().into_owned())
-    }
-
     fn on_session_meta(&self, meta: Option<&Value>) {
         if let Some(plan) = meta
             .and_then(|m| m.get("antigravity"))

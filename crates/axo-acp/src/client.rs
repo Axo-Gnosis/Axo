@@ -69,9 +69,6 @@ struct AcpSavedState {
     lineage_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_cwd: Option<PathBuf>,
-    /// Adapter storage/credential root that created `acp_session_id` (e.g. `--gemini-dir`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    storage_root: Option<String>,
     /// The conversation is fresh and its first `session/prompt` still owes it the journal's
     /// compacted context (see [`AcpAdapter::seeds_context_in_session_meta`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -736,7 +733,6 @@ impl AcpDriver {
             acp_session_id: identity.acp_session_id,
             lineage_id: Some(identity.lineage_id),
             session_cwd: self.session_cwd_override.clone(),
-            storage_root: self.adapter.storage_root(),
             needs_seed: self.needs_seed.load(Ordering::Acquire),
         })
         .expect("AcpSavedState serializes")
@@ -795,7 +791,6 @@ impl AcpDriver {
             acp_session_id: res.session_id.0.to_string(),
             lineage_id: Some(identity.lineage_id),
             session_cwd: self.session_cwd_override.clone(),
-            storage_root: self.adapter.storage_root(),
             needs_seed: self.needs_seed.load(Ordering::Acquire),
         };
         serde_json::to_value(saved)
@@ -1683,17 +1678,6 @@ async fn open_or_resume_session(
 ) -> Result<(String, bool), Error> {
     let mut replaced_missing_session = false;
     if let Some(saved) = parsed_saved {
-        if let (Some(saved_root), Some(current_root)) =
-            (saved.storage_root.as_deref(), adapter.storage_root())
-            && saved_root != current_root
-        {
-            return Err(Error::Protocol(format!(
-                "saved {} session `{}` belongs to a different storage/credential directory ({saved_root}); switch credential mode back or start a fresh session",
-                adapter.display_name(),
-                saved.acp_session_id
-            )));
-        }
-
         let resume_meta = adapter
             .session_resume_meta(cx, agent_info)
             .and_then(value_to_meta);

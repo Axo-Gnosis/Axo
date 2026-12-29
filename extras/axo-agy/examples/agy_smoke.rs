@@ -298,7 +298,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .build();
 
     let convs_dir = data_dir
-        .join("gemini")
+        .join("home")
+        .join(".gemini")
         .join("antigravity-cli")
         .join("conversations");
 
