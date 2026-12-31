@@ -986,12 +986,12 @@ export type CommandPolicy =
 "queued";
 
 /**  A built-in session operation, mode or registered command, decoded and validated. */
-export type Command_Deserialize = { type: "compact"; focus?: string | null } | { type: "shake"; mode: ShakeMode } | { type: "model"; model: string } | { type: "mode"; name: string; prompt?: string | null } | { type: "thinking"; level: ThinkingLevel } | { type: "tier"; tier: ServiceTier } | { type: "navigate"; entry: EntryId; summarize: boolean; focus?: string | null } | 
+export type Command_Deserialize = { type: "compact"; focus?: string | null } | { type: "shake"; mode: ShakeMode } | { type: "model"; model: string } | { type: "mode"; name: string; prompt?: string | null } | { type: "thinking"; level: ThinkingLevel } | { type: "tier"; tier: ServiceTier } | { type: "navigate"; entry: EntryId } | 
 /**  A host-registered command; `args` is the rest of the line, trimmed. */
 { type: "registered"; name: string; args: string };
 
 /**  A built-in session operation, mode or registered command, decoded and validated. */
-export type Command_Serialize = { type: "compact"; focus: string | null } | { type: "shake"; mode: ShakeMode } | { type: "model"; model: string } | { type: "mode"; name: string; prompt: string | null } | { type: "thinking"; level: ThinkingLevel } | { type: "tier"; tier: ServiceTier } | { type: "navigate"; entry: EntryId; summarize: boolean; focus: string | null } | 
+export type Command_Serialize = { type: "compact"; focus: string | null } | { type: "shake"; mode: ShakeMode } | { type: "model"; model: string } | { type: "mode"; name: string; prompt: string | null } | { type: "thinking"; level: ThinkingLevel } | { type: "tier"; tier: ServiceTier } | { type: "navigate"; entry: EntryId } | 
 /**  A host-registered command; `args` is the rest of the line, trimmed. */
 { type: "registered"; name: string; args: string };
 
@@ -1711,17 +1711,6 @@ export type Entry_Deserialize =
 	focus?: string | null,
 	/**  Complete prompt and tool state at this boundary. */
 	systemMessage?: SystemMessage_Deserialize | null,
-} & EntryBase_Deserialize | {
-	type: "branch_summary",
-} & {
-	/**  The abandoned leaf's id, or `"root"`. */
-	fromId: string,
-	summary: string,
-	details?: Value | null,
-	usage?: Usage_Deserialize | null,
-	fromHook?: boolean | null,
-	/**  The user's focus for the summary. */
-	focus?: string | null,
 } & EntryBase_Deserialize | 
 /**  Host state; never in context. */
 {
@@ -2095,17 +2084,6 @@ export type Entry_Serialize =
 	focus?: string,
 	/**  Complete prompt and tool state at this boundary. */
 	systemMessage?: SystemMessage_Serialize,
-} & EntryBase_Serialize | {
-	type: "branch_summary",
-} & {
-	/**  The abandoned leaf's id, or `"root"`. */
-	fromId: string,
-	summary: string,
-	details?: Value,
-	usage?: Usage_Serialize,
-	fromHook?: boolean,
-	/**  The user's focus for the summary. */
-	focus?: string,
 } & EntryBase_Serialize | 
 /**  Host state; never in context. */
 {
@@ -3303,7 +3281,7 @@ export type LoginSelect_Serialize = {
 	default?: string,
 };
 
-export type MaintenanceKind = "compact" | "shake" | "branchSummary" | "backendSwitch";
+export type MaintenanceKind = "compact" | "shake" | "backendSwitch";
 
 /**  Model-written Markdown, passed to the host unparsed. */
 export type MarkdownBlock = {
@@ -3769,20 +3747,6 @@ export type NameSource =
 "user" | 
 /**  Written by a model. */
 "generated";
-
-export type NavigateOptions = NavigateOptions_Serialize | NavigateOptions_Deserialize;
-
-export type NavigateOptions_Deserialize = {
-	summarize?: boolean,
-	/**  What the branch summary should prioritize (trimmed; blank counts as none); requires `summarize`. */
-	focus?: string | null,
-};
-
-export type NavigateOptions_Serialize = {
-	summarize: boolean,
-	/**  What the branch summary should prioritize (trimmed; blank counts as none); requires `summarize`. */
-	focus: string | null,
-};
 
 /**  The wire spelling of [`ContextFiles::Nested`]. */
 export type NestedTag = "nested";
@@ -5521,12 +5485,10 @@ export type SessionNavigateArgs = SessionNavigateArgs_Serialize | SessionNavigat
 
 export type SessionNavigateArgs_Deserialize = {
 	target?: EntryId | null,
-	options: NavigateOptions_Deserialize,
 };
 
 export type SessionNavigateArgs_Serialize = {
 	target: EntryId | null,
-	options: NavigateOptions_Serialize,
 };
 
 /**  A saved session's header and a bounded page of its journal in sequence order. */
@@ -7958,13 +7920,11 @@ export interface Session {
    */
   shake(mode: SessionShakeArgs["mode"], signal?: AbortSignal): Promise<void>;
   /**
-   * Moves the session's position to `target` (`None` = before the first entry). Without
-   * `options.summarize` this appends a `leaf` entry; with it, the abandoned branch is
-   * summarized first (steered by `options.focus`) and a `branch_summary` entry at `target`
-   * replaces the leaf. The next prompt continues from there with the live model and
-   * thinking level, recorded on the branch when it implies others.
+   * Moves the session's position to `target` (`None` = before the first entry) by
+   * appending a `leaf` entry. The next prompt continues from there with the live model
+   * and thinking level, recorded on the branch when it implies others.
    */
-  navigate(target: SessionNavigateArgs_Deserialize["target"], options: SessionNavigateArgs_Deserialize["options"], signal?: AbortSignal): Promise<void>;
+  navigate(target?: SessionNavigateArgs_Deserialize["target"], signal?: AbortSignal): Promise<void>;
   /**
    * Selects a root-session mode; its instructions, limits and model apply from the next request,
    * immediately when no run is active.

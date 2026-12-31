@@ -12,9 +12,9 @@ use async_trait::async_trait;
 use axo::{
     Axo, ChangeScope, CompactionReason, ConfigLayer, ConfigSource, DriverAnswer,
     DriverCompleteRequest, DriverInitContext, DriverModel, Entry, EntryId, Error as AxoError,
-    ForkOutcome, GuidanceOptions, JsonlStore, ModeSpec, ProjectAccess, RecoveryPolicy,
-    SessionBackend, SessionDriver, SessionDriverFactory, SessionEvent, SessionOptions, SideRequest,
-    SideUpdate, StaticEnv, UserConfig,
+    ForkOutcome, GuidanceOptions, JsonlStore, ModeSpec, ProjectAccess,
+    RecoveryPolicy, SessionBackend, SessionDriver, SessionDriverFactory, SessionEvent,
+    SessionOptions, SideRequest, SideUpdate, StaticEnv, UserConfig,
 };
 use axo_acp::{
     AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AcpRunBridge, AgentVersionInfo,
@@ -94,6 +94,29 @@ fn main() -> ExitCode {
         test_switch_native_to_acp_writes_single_driver_state_after_compaction().await;
         println!(
             "acp_e2e: switch_native_to_acp_writes_single_driver_state_after_compaction ... ok"
+        );
+
+        test_navigate_edit_turns_branch_switch_and_detach().await;
+        println!("acp_e2e: navigate_edit_turns_branch_switch_and_detach ... ok");
+
+        test_navigate_fork_32603_fallback_and_fatal_errors().await;
+        println!("acp_e2e: navigate_fork_32603_fallback_and_fatal_errors ... ok");
+
+        test_navigate_missing_session_resume_fallback().await;
+        println!("acp_e2e: navigate_missing_session_resume_fallback ... ok");
+
+        test_navigate_stop_before_reply_turn1_and_turn2().await;
+        println!("acp_e2e: navigate_stop_before_reply_turn1_and_turn2 ... ok");
+
+        test_navigate_resume_preserves_needs_seed().await;
+        println!("acp_e2e: navigate_resume_preserves_needs_seed ... ok");
+
+        test_navigate_cross_branch_fork_uses_target_state().await;
+        println!("acp_e2e: navigate_cross_branch_fork_uses_target_state ... ok");
+
+        test_navigate_adopt_failure_and_unsettled_cancel_do_not_detach_old_id().await;
+        println!(
+            "acp_e2e: navigate_adopt_failure_and_unsettled_cancel_do_not_detach_old_id ... ok"
         );
     });
 
@@ -1402,6 +1425,662 @@ async fn test_mid_transcript_native_fork_and_32602_fallback() {
     within(session.shutdown()).await;
 }
 
+/// `TurnForkAdapter` that also tracks `discard_session` calls and records `cx.history_seed()`
+/// into `_meta.testSeed` during `session/new` (like `AgyAdapter`).
+struct SeedingTurnForkAdapter {
+    inner: GenericAcpAdapter,
+    discarded: Arc<Mutex<Vec<String>>>,
+    new_seeds: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+#[async_trait]
+impl AcpAdapter for SeedingTurnForkAdapter {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, AxoError> {
+        self.inner.prepare_launch(cx, mcp, hook_env).await
+    }
+
+    fn fork_message_id(&self, message_id: &str) -> Option<String> {
+        let rest = message_id.strip_prefix("step-")?;
+        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| message_id.to_owned())
+    }
+
+    fn session_fork_meta(&self, message_id: &str, _agent_info: &AgentVersionInfo) -> Option<Value> {
+        Some(json!({ "testFork": { "messageId": message_id } }))
+    }
+
+    fn session_new_meta(
+        &self,
+        cx: &DriverInitContext,
+        _agent_info: &AgentVersionInfo,
+    ) -> Option<Value> {
+        let seed = cx.history_seed();
+        self.new_seeds.lock().unwrap().push(seed.clone());
+        seed.map(|s| json!({ "testSeed": s }))
+    }
+
+    fn seeds_context_in_session_meta(&self) -> bool {
+        true
+    }
+
+    async fn discard_session(&self, external_session_id: &str) -> Result<(), AxoError> {
+        self.discarded
+            .lock()
+            .unwrap()
+            .push(external_session_id.to_owned());
+        Ok(())
+    }
+}
+
+fn closed_sessions_log(state_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(state_dir.join("closed_sessions.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn latest_driver_state(entries: &[axo::SeqEntry]) -> Value {
+    entries
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::DriverState { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .expect("DriverState entry present")
+}
+
+fn has_resume_fallback_notice(entries: &[axo::SeqEntry]) -> bool {
+    entries.iter().any(|seq| {
+        matches!(
+            &*seq.entry,
+            Entry::CustomMessage { custom_type, .. } if custom_type == "driver_resume_fallback"
+        )
+    })
+}
+
+async fn test_navigate_edit_turns_branch_switch_and_detach() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let discarded = Arc::new(Mutex::new(Vec::new()));
+    let new_seeds = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::clone(&discarded),
+        new_seeds: Arc::clone(&new_seeds),
+    });
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    assert!(session.capabilities().can_navigate);
+    let path = session.path().to_path_buf();
+
+    // 1. Edit Turn 1 -> Fresh, needs_seed == false, history_seed == None, S1 detached NOT discarded.
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    let s1 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    new_seeds.lock().unwrap().clear();
+    within(session.navigate(None)).await.unwrap();
+    assert_eq!(*new_seeds.lock().unwrap(), vec![None]);
+    let after_edit_t1 = latest_driver_state(&session.attach(None).await.missed);
+    assert_ne!(after_edit_t1["acpSessionId"], s1);
+    assert!(after_edit_t1.get("needsSeed").is_none());
+    assert!(discarded.lock().unwrap().is_empty(), "S1 must not be discarded");
+    assert!(closed_sessions_log(&state_dir).contains(&s1));
+    assert!(state_dir.join(format!("sess_{s1}.txt")).exists(), "S1 marker must remain on disk");
+
+    // 2. Fresh Turn 1 + Turn 2 -> Edit Turn 2 -> ForkAt(step-1) preserves lineageId, detaches S1.
+    let s_b1 = after_edit_t1["acpSessionId"].as_str().unwrap().to_owned();
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+    let a_ids = assistant_entry_ids(&session.attach(None).await.missed);
+    let (a1, a2) = (&a_ids[a_ids.len() - 2], &a_ids[a_ids.len() - 1]);
+
+    within(session.navigate(Some(a1.clone()))).await.unwrap();
+    let fork_calls = fork_meta_log(&state_dir);
+    assert_eq!(fork_calls.len(), 1);
+    assert_eq!(fork_calls[0]["meta"]["testFork"]["messageId"], "step-1");
+    let b2_state = latest_driver_state(&session.attach(None).await.missed);
+    let s_b2 = b2_state["acpSessionId"].as_str().unwrap().to_owned();
+    assert!(s_b2.starts_with("fork_"), "expected fork id, got {s_b2}");
+    assert_eq!(b2_state["lineageId"], s_b1);
+    assert!(b2_state.get("needsSeed").is_none());
+    assert!(discarded.lock().unwrap().is_empty());
+
+    // Continue Branch 2, then switch < 1/2 > back to Branch 1 tip (a2) -> Resume(s_b1).
+    within(session.prompt("scenario:step:step-3"))
+        .await
+        .unwrap();
+    let forks_before_switch = fork_meta_log(&state_dir).len();
+    let seeds_before_switch = new_seeds.lock().unwrap().len();
+    within(session.navigate(Some(a2.clone()))).await.unwrap();
+    assert_eq!(fork_meta_log(&state_dir).len(), forks_before_switch);
+    assert_eq!(new_seeds.lock().unwrap().len(), seeds_before_switch);
+    let resumed_state = latest_driver_state(&session.attach(None).await.missed);
+    assert_eq!(resumed_state["acpSessionId"], s_b1);
+    assert_eq!(resumed_state["lineageId"], s_b1);
+    assert!(discarded.lock().unwrap().is_empty());
+    assert!(closed_sessions_log(&state_dir).contains(&s_b2));
+
+    within(session.shutdown()).await;
+    let (_, entries) = axo.open_session_read(&path).await.unwrap();
+    let proj = axo::project(&entries, None);
+    assert!(proj.driver_state.unwrap().fresh);
+}
+
+async fn test_navigate_fork_32603_fallback_and_fatal_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let discarded = Arc::new(Mutex::new(Vec::new()));
+    let new_seeds = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::clone(&discarded),
+        new_seeds: Arc::clone(&new_seeds),
+    });
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+    let turn1_id = assistant_entry_ids(&session.attach(None).await.missed)[0].clone();
+
+    // 1. -32600 invalid request must stay fatal and leave journal untouched.
+    let len_before = session.attach(None).await.missed.len();
+    std::fs::write(state_dir.join("reject_fork_invalid_request"), "").unwrap();
+    let err = within(session.navigate(Some(turn1_id.clone())))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("-32600"), "unexpected err: {err}");
+    assert_eq!(session.attach(None).await.missed.len(), len_before);
+    std::fs::remove_file(state_dir.join("reject_fork_invalid_request")).unwrap();
+
+    // 2. -32601 method not found and -32000 auth error must stay fatal and leave journal untouched.
+    for (flag, code) in [
+        ("reject_fork_method_not_found", "-32601"),
+        ("reject_fork_auth", "-32000"),
+    ] {
+        let len_before = session.attach(None).await.missed.len();
+        std::fs::write(state_dir.join(flag), "").unwrap();
+        let err = within(session.navigate(Some(turn1_id.clone())))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(code),
+            "expected {code}, got err: {err}"
+        );
+        assert_eq!(session.attach(None).await.missed.len(), len_before);
+        std::fs::remove_file(state_dir.join(flag)).unwrap();
+    }
+
+    // 3. -32603 ("read 0 of its 960 steps") falls back to seeded Fresh with notice.
+    new_seeds.lock().unwrap().clear();
+    std::fs::write(state_dir.join("reject_fork_internal"), "").unwrap();
+    within(session.navigate(Some(turn1_id.clone())))
+        .await
+        .unwrap();
+    let entries = session.attach(None).await.missed;
+    assert!(has_resume_fallback_notice(&entries));
+    let seeds = new_seeds.lock().unwrap().clone();
+    assert_eq!(seeds.len(), 1);
+    assert!(seeds[0].as_deref().is_some_and(|s| s.contains("step-1")));
+    assert!(discarded.lock().unwrap().is_empty());
+    std::fs::remove_file(state_dir.join("reject_fork_internal")).unwrap();
+    within(session.shutdown()).await;
+
+    // 3. Transport close during session/fork must fail hard and leave journal untouched.
+    let state_dir2 = dir.path().join("acp-state-close");
+    let adapter2 = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir2, &[]),
+        discarded: Arc::new(Mutex::new(Vec::new())),
+        new_seeds: Arc::new(Mutex::new(Vec::new())),
+    });
+    let factory2 = Arc::new(AcpDriverFactory::new(adapter2 as Arc<dyn AcpAdapter>));
+    let (axo2, work2) = build_test_host_with_factory(dir.path(), factory2, json!({})).await;
+    let s2 = within(axo2.create_session(session_opts(&work2, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    within(s2.prompt("scenario:step:step-1")).await.unwrap();
+    within(s2.prompt("scenario:step:step-2")).await.unwrap();
+    let t1 = assistant_entry_ids(&s2.attach(None).await.missed)[0].clone();
+    let before = s2.attach(None).await.missed.len();
+    std::fs::write(state_dir2.join("close_on_fork"), "").unwrap();
+    let err = within(s2.navigate(Some(t1)))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("closed"),
+        "expected closed error, got: {err}"
+    );
+    assert_eq!(s2.attach(None).await.missed.len(), before);
+    within(s2.shutdown()).await;
+}
+
+async fn test_navigate_missing_session_resume_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let new_seeds = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::new(Mutex::new(Vec::new())),
+        new_seeds: Arc::clone(&new_seeds),
+    });
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    let path = session.path().to_path_buf();
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    let s1 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+    let ids = assistant_entry_ids(&session.attach(None).await.missed);
+    let (a1, a2) = (ids[0].clone(), ids[1].clone());
+
+    // Fork into Branch 2 so S1 stays unprogressed outside Branch 1.
+    within(session.navigate(Some(a1)))
+        .await
+        .unwrap();
+    // Delete S1's marker on disk, then switch back to Branch 1 tip (a2).
+    std::fs::remove_file(state_dir.join(format!("sess_{s1}.txt"))).unwrap();
+
+    new_seeds.lock().unwrap().clear();
+    within(session.navigate(Some(a2)))
+        .await
+        .unwrap();
+    let entries = session.attach(None).await.missed;
+    assert!(has_resume_fallback_notice(&entries));
+    let seeds = new_seeds.lock().unwrap().clone();
+    assert_eq!(seeds.len(), 1);
+    assert!(seeds[0].as_deref().is_some_and(|s| s.contains("step-2")));
+
+    within(session.shutdown()).await;
+    let (_, loaded) = axo.open_session_read(&path).await.unwrap();
+    assert!(axo::project(&loaded, None).driver_state.unwrap().fresh);
+}
+
+async fn test_navigate_stop_before_reply_turn1_and_turn2() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let discarded = Arc::new(Mutex::new(Vec::new()));
+    let new_seeds = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::clone(&discarded),
+        new_seeds: Arc::clone(&new_seeds),
+    });
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = Arc::new(
+        within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+            .await
+            .unwrap(),
+    );
+    let s1 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Stop-before-reply on Turn 1 (hang_no_reply triggers cancel_unsettled grace expiry).
+    let s = Arc::clone(&session);
+    let mut events = session.attach(None).await.events;
+    let task = tokio::spawn(async move { s.prompt("scenario:hang_no_reply").await });
+    // Wait until the user entry is committed.
+    loop {
+        let ev = within(events.recv()).await.unwrap();
+        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. })) {
+            break;
+        }
+    }
+    session.abort();
+    let outcome = within(task).await.unwrap().unwrap();
+    assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
+
+    // Edit Turn 1 -> Fresh, needs_seed == false, S1 detached NOT discarded.
+    new_seeds.lock().unwrap().clear();
+    within(session.navigate(None)).await.unwrap();
+    assert_eq!(*new_seeds.lock().unwrap(), vec![None]);
+    assert!(discarded.lock().unwrap().is_empty());
+    assert!(closed_sessions_log(&state_dir).contains(&s1));
+
+    // Turn 1 completes normally; Turn 2 stops before reply -> ForkAt(step-1)!
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    let s_b1 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a1 = assistant_entry_ids(&session.attach(None).await.missed)
+        .pop()
+        .unwrap();
+    let s = Arc::clone(&session);
+    let mut events = session.attach(None).await.events;
+    let task = tokio::spawn(async move { s.prompt("scenario:hang_no_reply").await });
+    loop {
+        let ev = within(events.recv()).await.unwrap();
+        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. })) {
+            break;
+        }
+    }
+    session.abort();
+    let outcome = within(task).await.unwrap().unwrap();
+    assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
+
+    within(session.navigate(Some(a1)))
+        .await
+        .unwrap();
+    let b2_state = latest_driver_state(&session.attach(None).await.missed);
+    assert!(b2_state["acpSessionId"].as_str().unwrap().starts_with("fork_"));
+    assert_eq!(b2_state["lineageId"], s_b1);
+    assert!(discarded.lock().unwrap().is_empty());
+    assert!(closed_sessions_log(&state_dir).contains(&s_b1));
+    within(session.shutdown()).await;
+}
+
+/// Wrapper around `SeedingTurnForkAdapter` that reports `seeds_context_in_session_meta() == false`
+/// so fresh navigated branches persist `needsSeed: true` until prompted.
+struct PromptSeedingTurnForkAdapter(SeedingTurnForkAdapter);
+
+#[async_trait]
+impl AcpAdapter for PromptSeedingTurnForkAdapter {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.0.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.0.models()
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, AxoError> {
+        self.0.prepare_launch(cx, mcp, hook_env).await
+    }
+
+    fn fork_message_id(&self, message_id: &str) -> Option<String> {
+        self.0.fork_message_id(message_id)
+    }
+
+    fn session_fork_meta(&self, message_id: &str, agent_info: &AgentVersionInfo) -> Option<Value> {
+        self.0.session_fork_meta(message_id, agent_info)
+    }
+
+    fn seeds_context_in_session_meta(&self) -> bool {
+        false
+    }
+
+    async fn discard_session(&self, external_session_id: &str) -> Result<(), AxoError> {
+        self.0.discard_session(external_session_id).await
+    }
+}
+
+async fn test_navigate_resume_preserves_needs_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let adapter = Arc::new(PromptSeedingTurnForkAdapter(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::new(Mutex::new(Vec::new())),
+        new_seeds: Arc::new(Mutex::new(Vec::new())),
+    }));
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+    let ids = assistant_entry_ids(&session.attach(None).await.missed);
+    let (a1, a2) = (ids[0].clone(), ids[1].clone());
+
+    // Force Fresh fallback at a1 so the unprompted branch persists needsSeed: true.
+    std::fs::write(state_dir.join("reject_fork_internal"), "").unwrap();
+    within(session.navigate(Some(a1))).await.unwrap();
+    std::fs::remove_file(state_dir.join("reject_fork_internal")).unwrap();
+
+    let entries = session.attach(None).await.missed;
+    let unprompted_conv_id = latest_driver_state(&entries)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(latest_driver_state(&entries)["needsSeed"], true);
+    let unprompted_tip_id = entries
+        .iter()
+        .rev()
+        .find_map(|seq| seq.entry.id().map(|id| EntryId(id.to_owned())))
+        .expect("unprompted branch tip id");
+
+    // Navigate away to Branch 1 tip (a2, needsSeed absent), then back to unprompted branch tip.
+    within(session.navigate(Some(a2))).await.unwrap();
+    let away = latest_driver_state(&session.attach(None).await.missed);
+    assert!(away.get("needsSeed").is_none());
+
+    within(session.navigate(Some(unprompted_tip_id)))
+        .await
+        .unwrap();
+    let back = latest_driver_state(&session.attach(None).await.missed);
+    assert_eq!(back["acpSessionId"], unprompted_conv_id);
+    assert_eq!(
+        back["needsSeed"], true,
+        "resuming an unprompted branch must preserve needsSeed: true"
+    );
+    within(session.shutdown()).await;
+}
+
+async fn test_navigate_cross_branch_fork_uses_target_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let adapter = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::new(Mutex::new(Vec::new())),
+        new_seeds: Arc::new(Mutex::new(Vec::new())),
+    });
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+        .await
+        .unwrap();
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    let s1 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    within(session.prompt("scenario:step:step-2"))
+        .await
+        .unwrap();
+    let a1 = assistant_entry_ids(&session.attach(None).await.missed)[0].clone();
+
+    // Fork at a1 -> S2 (now live session is S2).
+    within(session.navigate(Some(a1.clone()))).await.unwrap();
+    let s2 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(s2, s1);
+    within(session.prompt("scenario:step:step-3"))
+        .await
+        .unwrap();
+
+    // Navigate to a1 from S2 -> must fork S1, NOT S2.
+    within(session.navigate(Some(a1.clone()))).await.unwrap();
+    let logs = fork_meta_log(&state_dir);
+    assert_eq!(logs.last().unwrap()["sourceId"], s1);
+
+    // Navigate to None -> Fresh S3 (now live session is S3).
+    within(session.navigate(None)).await.unwrap();
+    let s3 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(s3, s1);
+
+    // Navigate to a1 from Fresh branch S3 -> must still fork S1, NOT S3.
+    within(session.navigate(Some(a1))).await.unwrap();
+    let logs = fork_meta_log(&state_dir);
+    assert_eq!(logs.last().unwrap()["sourceId"], s1);
+    within(session.shutdown()).await;
+}
+
+async fn test_navigate_adopt_failure_and_unsettled_cancel_do_not_detach_old_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    let adapter = Arc::new(SeedingTurnForkAdapter {
+        inner: fake_generic_adapter(&state_dir, &[]),
+        discarded: Arc::new(Mutex::new(Vec::new())),
+        new_seeds: Arc::new(Mutex::new(Vec::new())),
+    });
+    let factory = Arc::new(AcpDriverFactory::new(adapter as Arc<dyn AcpAdapter>));
+    let (axo, work) = build_test_host_with_factory(dir.path(), factory, json!({})).await;
+
+    let session = Arc::new(
+        within(axo.create_session(session_opts(&work, Some("fake-acp/alpha"))))
+            .await
+            .unwrap(),
+    );
+    within(session.prompt("scenario:step:step-1"))
+        .await
+        .unwrap();
+    let s1 = latest_driver_state(&session.attach(None).await.missed)["acpSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ds1_id = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::DriverState { base, .. } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // Case A: Failed adopt_session during same-id Resume must NOT detach S1.
+    session
+        .append_custom("marker", Some(json!({ "n": 1 })))
+        .await
+        .unwrap();
+    std::fs::write(state_dir.join("reject_config"), "").unwrap();
+    let err = within(session.navigate(Some(ds1_id)))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("synthetic config rejection"),
+        "unexpected err: {err}"
+    );
+    assert!(
+        !closed_sessions_log(&state_dir).contains(&s1),
+        "failed same-id Resume must not detach live S1"
+    );
+    std::fs::remove_file(state_dir.join("reject_config")).unwrap();
+
+    // Case B: Unsettled cancel during same-id Resume whose replacement fails adopt_session
+    // must NOT detach S1.
+    let s = Arc::clone(&session);
+    let mut events = session.attach(None).await.events;
+    let task = tokio::spawn(async move { s.prompt("scenario:hang_no_reply").await });
+    loop {
+        let ev = within(events.recv()).await.unwrap();
+        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. })) {
+            break;
+        }
+    }
+    session.abort();
+    let outcome = within(task).await.unwrap().unwrap();
+    assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
+
+    let ds_after_abort = session
+        .attach(None)
+        .await
+        .missed
+        .iter()
+        .rev()
+        .find_map(|seq| match &*seq.entry {
+            Entry::DriverState { base, .. } => Some(base.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    session
+        .append_custom("marker", Some(json!({ "n": 2 })))
+        .await
+        .unwrap();
+    std::fs::write(state_dir.join("reject_config"), "").unwrap();
+    let err = within(session.navigate(Some(ds_after_abort)))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("synthetic config rejection"),
+        "unexpected err: {err}"
+    );
+    assert!(
+        !closed_sessions_log(&state_dir).contains(&s1),
+        "unsettled-cancel fallback failure must not detach live S1"
+    );
+    std::fs::remove_file(state_dir.join("reject_config")).unwrap();
+    within(session.shutdown()).await;
+}
+
 async fn test_fork_lineage_invalidation_after_compaction() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("acp-state");
@@ -1983,6 +2662,21 @@ async fn handle_agent_request(
                 let id = format!("sess_{n}");
                 let marker = guard.session_marker(&id);
                 let _ = std::fs::write(marker, "created");
+                {
+                    use std::io::Write;
+                    let log_path = guard.state_dir.join("new_meta.log");
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log_path)
+                    {
+                        let _ = writeln!(
+                            file,
+                            "{}",
+                            json!({ "sessionId": id, "meta": params.get("_meta") })
+                        );
+                    }
+                }
                 if let Some(conn) = &mcp {
                     guard.last_mcp = Some(conn.clone());
                 }
@@ -2062,6 +2756,21 @@ async fn handle_agent_request(
                 }
                 if meta.is_some() && state_dir.join("reject_fork_meta").exists() {
                     return Err((-32602, "unknown fork messageId".to_owned()));
+                }
+                if meta.is_some() && state_dir.join("reject_fork_internal").exists() {
+                    return Err((-32603, "read 0 of its 960 steps".to_owned()));
+                }
+                if meta.is_some() && state_dir.join("reject_fork_invalid_request").exists() {
+                    return Err((-32600, "invalid request".to_owned()));
+                }
+                if meta.is_some() && state_dir.join("reject_fork_method_not_found").exists() {
+                    return Err((-32601, "method not found".to_owned()));
+                }
+                if meta.is_some() && state_dir.join("reject_fork_auth").exists() {
+                    return Err((-32000, "auth required".to_owned()));
+                }
+                if meta.is_some() && state_dir.join("close_on_fork").exists() {
+                    std::process::exit(1);
                 }
             }
             let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("/tmp"));
@@ -2633,6 +3342,9 @@ async fn handle_prompt(
             "stopReason": "end_turn",
             "usage": { "inputTokens": 7, "outputTokens": 5, "totalTokens": 12 }
         }))
+    } else if prompt_text.contains("scenario:hang_no_reply") {
+        std::future::pending::<()>().await;
+        unreachable!()
     } else if prompt_text.contains("scenario:hang_cancel") {
         send_update(
             out_tx,

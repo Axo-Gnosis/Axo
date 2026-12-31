@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axo::{
     AcceptResultOptions, ActiveModel, AgentSpec, ChangeScope, CompactionReason, CompletionRequest,
-    DeliveryMode, DriverAnswer, DriverCompleteRequest, DriverInitContext, DriverModel, DriverRun,
+    DeliveryMode, DriverAnswer, DriverCompleteRequest, DriverInitContext, DriverModel,
+    DriverNavigateMode, DriverNavigateOutcome, DriverNavigateRequest, DriverRun,
     DriverSideRequest, Entry, EntryId, Error, Exposure, ForkOutcome, GuidanceOptions, HostDelivery,
-    HostMessage, HostTool, MidTurnAck, ModeResult, ModeSpec, RecoveryPolicy, Registrations,
-    RequestedTarget, RestoreFile, RestoreRequest, RestoreResult, ResultAccepted, RunAs, RunCancel,
-    SelectionSkip, SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
-    SessionEvent, SessionOptions, SessionTools, SideRequest, SideUpdate, SkipReason, ToolFactory,
-    ToolInvocationStyle,
+    HostMessage, HostTool, MidTurnAck, ModeResult, ModeSpec, RecoveryPolicy,
+    Registrations, RequestedTarget, RestoreFile, RestoreRequest, RestoreResult, ResultAccepted,
+    RunAs, RunCancel, SelectionSkip, SessionBackend, SessionCapabilities, SessionDriver,
+    SessionDriverFactory, SessionEvent, SessionOptions, SessionTools, SideRequest, SideUpdate,
+    SkipReason, ToolFactory, ToolInvocationStyle,
 };
 use axo_agent::{
     AgentMessage, CancelReason, QueuedMessage, RunOutcome, Tool, ToolContext, ToolError, ToolOutput,
@@ -143,7 +144,7 @@ async fn driven_session_end_to_end_lifecycle() {
         Err(Error::UnsupportedByBackend { capability, .. }) if capability == "shake"
     ));
     assert!(matches!(
-        session.navigate(None, Default::default()).await,
+        session.navigate(None).await,
         Err(Error::UnsupportedByBackend { capability, .. }) if capability == "navigate"
     ));
     assert!(matches!(
@@ -508,6 +509,10 @@ struct FakeDriverState {
     fork_at_calls: Arc<Mutex<Vec<Value>>>,
     /// Override for `fork_at` return value (`Some(override)` bypasses lineage check).
     fork_at_override: Arc<Mutex<Option<Option<Value>>>>,
+    /// Optional delay inside `FakeDriver::shutdown()` before incrementing `shutdown_count`.
+    shutdown_delay: Arc<Mutex<Option<std::time::Duration>>>,
+    /// Ordered lifecycle markers (`create`, `resume`, `shutdown_done`) for teardown ordering checks.
+    lifecycle_log: Arc<Mutex<Vec<&'static str>>>,
 }
 
 #[derive(Clone, Default)]
@@ -645,6 +650,12 @@ impl FakeDriverFactory {
             .lock()
             .unwrap()
             .push(cx.compacted_context());
+        let marker = if saved_state.is_some() {
+            "resume"
+        } else {
+            "create"
+        };
+        self.state.lifecycle_log.lock().unwrap().push(marker);
         let conv_state = match saved_state {
             Some(saved) => Some(saved),
             None if self.state.emit_initial_state.load(Ordering::Acquire) => {
@@ -1012,7 +1023,9 @@ impl SessionDriver for FakeDriver {
                         take_deliveries: true,
                     })
                     .await?;
-                assert_eq!(acked.len(), 1);
+                assert!(acked.deliveries.is_empty());
+                assert_eq!(acked.steers.len(), 1);
+                assert!(acked.notices.is_empty());
                 assert!(run.peek_mid_turn().steers.is_empty());
 
                 let final_reply = self.assistant(
@@ -1131,7 +1144,16 @@ impl SessionDriver for FakeDriver {
     }
 
     async fn shutdown(&self) {
+        let delay = *self.state.shutdown_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.state.shutdown_count.fetch_add(1, Ordering::AcqRel);
+        self.state
+            .lifecycle_log
+            .lock()
+            .unwrap()
+            .push("shutdown_done");
     }
 }
 
@@ -2422,14 +2444,6 @@ async fn inplace_switch_driver_native_driver_seeds_after_native_turns_and_retire
             driver: "fake".into()
         }
     );
-    assert!(
-        state
-            .deleted
-            .lock()
-            .unwrap()
-            .contains(&json!({"conv": 1, "lineage": "L1"})),
-        "stale external conversation should be retired"
-    );
     let seed = state
         .seeds
         .lock()
@@ -2470,6 +2484,14 @@ async fn inplace_switch_driver_native_driver_seeds_after_native_turns_and_retire
         )
     }));
     session.shutdown().await;
+    assert!(
+        state
+            .deleted
+            .lock()
+            .unwrap()
+            .contains(&json!({"conv": 1, "lineage": "L1"})),
+        "stale external conversation should be retired before shutdown returns"
+    );
 }
 
 #[tokio::test]
@@ -2549,7 +2571,7 @@ async fn branch_navigation_on_native_marks_prior_driver_state_stale() {
 
     // Switch to native and navigate to root (appends Entry::Leaf, marking driver_state stale).
     session.select_model("test/m").await.unwrap();
-    session.navigate(None, Default::default()).await.unwrap();
+    session.navigate(None).await.unwrap();
 
     // Switching back to driver must NOT resume stale conv 1.
     session.select_model("fake/alpha").await.unwrap();
@@ -3877,4 +3899,746 @@ async fn driven_child_broadcast_skips_unsupported() {
     );
 
     parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn driver_to_native_is_instant_without_backend_switch_maintenance_and_shutdown_awaits_teardown()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(dir.path(), Vec::new()).await;
+    *state.shutdown_delay.lock().unwrap() = Some(std::time::Duration::from_millis(350));
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    let mut events = session.attach(None).await.events;
+
+    let started = std::time::Instant::now();
+    session.select_model("test/m").await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "Driver -> Native switch must not wait for old driver shutdown (took {elapsed:?})"
+    );
+    assert_eq!(session.backend(), SessionBackend::Native);
+    assert_eq!(
+        state.shutdown_count.load(Ordering::Acquire),
+        0,
+        "old driver shutdown should still be running detached"
+    );
+
+    let drained = drain(&mut events);
+    assert!(
+        drained.iter().any(|event| matches!(
+            &**event,
+            SessionEvent::BackendChanged {
+                backend: SessionBackend::Native,
+                ..
+            }
+        )),
+        "expected BackendChanged to Native"
+    );
+    assert!(
+        !drained.iter().any(|event| matches!(
+            &**event,
+            SessionEvent::MaintenanceStart {
+                kind: axo::MaintenanceKind::BackendSwitch
+            } | SessionEvent::MaintenanceEnd {
+                kind: axo::MaintenanceKind::BackendSwitch,
+                ..
+            }
+        )),
+        "Driver -> Native must not emit BackendSwitch maintenance events: {drained:?}"
+    );
+
+    session.shutdown().await;
+    assert_eq!(
+        state.shutdown_count.load(Ordering::Acquire),
+        1,
+        "Session::shutdown must await detached driver teardown"
+    );
+}
+
+#[tokio::test]
+async fn rapid_driver_native_driver_awaits_detached_teardown_before_starting_next_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, state) = cross_backend_host(dir.path(), Vec::new()).await;
+    state.emit_initial_state.store(true, Ordering::Release);
+    *state.shutdown_delay.lock().unwrap() = Some(std::time::Duration::from_millis(300));
+
+    let mut opts = options(dir.path());
+    opts.model = Some("fake/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    state.lifecycle_log.lock().unwrap().clear();
+
+    let started = std::time::Instant::now();
+    session.select_model("test/m").await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(100),
+        "Driver -> Native switch should return immediately"
+    );
+    assert_eq!(state.shutdown_count.load(Ordering::Acquire), 0);
+
+    session.select_model("fake/alpha").await.unwrap();
+    let log = state.lifecycle_log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec!["shutdown_done", "resume"],
+        "previous driver shutdown must finish before the next driver starts"
+    );
+
+    session.shutdown().await;
+    assert_eq!(
+        state.shutdown_count.load(Ordering::Acquire),
+        2,
+        "Session::shutdown must stop the restarted driver and await all teardowns"
+    );
+}
+
+#[derive(Debug, Clone)]
+struct RecordedNavCall {
+    mode: DriverNavigateMode,
+    has_history: bool,
+    history_seed: Option<String>,
+}
+
+#[derive(Default)]
+struct NavDriverState {
+    conv_seq: AtomicUsize,
+    nav_calls: Mutex<Vec<RecordedNavCall>>,
+    fail_next_nav: Mutex<Option<String>>,
+    hang_next_run: std::sync::atomic::AtomicBool,
+    run_started: Notify,
+    active_state: Mutex<Option<Value>>,
+}
+
+struct NavDriverFactory {
+    id: String,
+    state: Arc<NavDriverState>,
+}
+
+struct NavDriver {
+    id: String,
+    cx: DriverInitContext,
+    state: Arc<NavDriverState>,
+    conv_state: Mutex<Option<Value>>,
+}
+
+impl NavDriverFactory {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            state: Arc::new(NavDriverState::default()),
+        }
+    }
+
+    fn alloc_state(&self, conv: &str, lineage: &str) -> Value {
+        json!({ "acpSessionId": conv, "lineageId": lineage })
+    }
+}
+
+#[async_trait]
+impl SessionDriverFactory for NavDriverFactory {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn display_name(&self) -> &str {
+        "Nav Test Driver"
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        vec![driver_model(&self.id, "alpha")]
+    }
+
+    async fn create(&self, cx: DriverInitContext) -> Result<Arc<dyn SessionDriver>, Error> {
+        let n = self.state.conv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let id = format!("S{n}");
+        let conv = self.alloc_state(&id, &id);
+        *self.state.active_state.lock().unwrap() = Some(conv.clone());
+        Ok(Arc::new(NavDriver {
+            id: self.id.clone(),
+            cx,
+            state: Arc::clone(&self.state),
+            conv_state: Mutex::new(Some(conv)),
+        }))
+    }
+
+    async fn resume(
+        &self,
+        cx: DriverInitContext,
+        saved_state: Option<Value>,
+    ) -> Result<Arc<dyn SessionDriver>, Error> {
+        let conv = match saved_state {
+            Some(s) => s,
+            None => {
+                let n = self.state.conv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let id = format!("S{n}");
+                self.alloc_state(&id, &id)
+            }
+        };
+        *self.state.active_state.lock().unwrap() = Some(conv.clone());
+        Ok(Arc::new(NavDriver {
+            id: self.id.clone(),
+            cx,
+            state: Arc::clone(&self.state),
+            conv_state: Mutex::new(Some(conv)),
+        }))
+    }
+}
+
+#[async_trait]
+impl SessionDriver for NavDriver {
+    fn capabilities(&self) -> SessionCapabilities {
+        SessionCapabilities {
+            can_prompt: true,
+            can_steer_mid_turn: false,
+            can_compact: false,
+            can_shake: false,
+            can_navigate: true,
+            can_fork_leaf: true,
+            can_fork_at_entry: true,
+            can_fork_while_running: false,
+            can_side: false,
+            can_resume: true,
+            can_switch_model: true,
+            can_switch_thinking: false,
+            can_switch_tier: false,
+        }
+    }
+
+    fn initial_model(&self) -> Option<DriverModel> {
+        Some(driver_model(&self.id, "alpha"))
+    }
+
+    fn initial_state(&self) -> Option<Value> {
+        self.conv_state.lock().unwrap().clone()
+    }
+
+    fn state_conversation_id<'a>(&self, state: &'a Value) -> Option<&'a str> {
+        state.get("acpSessionId").and_then(Value::as_str)
+    }
+
+    async fn navigate(
+        &self,
+        mut req: DriverNavigateRequest,
+    ) -> Result<DriverNavigateOutcome, Error> {
+        let history_seed = match &req.mode {
+            DriverNavigateMode::Fresh => req.take_history_seed(),
+            DriverNavigateMode::Resume { .. } | DriverNavigateMode::ForkAt { .. } => None,
+        };
+        self.state.nav_calls.lock().unwrap().push(RecordedNavCall {
+            mode: req.mode.clone(),
+            has_history: req.has_history,
+            history_seed,
+        });
+        if let Some(msg) = self.state.fail_next_nav.lock().unwrap().take() {
+            return Err(Error::InvalidInput(msg));
+        }
+        let next = match req.mode {
+            DriverNavigateMode::Resume { state } => state,
+            DriverNavigateMode::ForkAt { checkpoint, .. } => {
+                let n = self.state.conv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let lineage = checkpoint
+                    .get("lineage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                json!({ "acpSessionId": format!("S{n}"), "lineageId": lineage })
+            }
+            DriverNavigateMode::Fresh => {
+                let n = self.state.conv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let id = format!("S{n}");
+                json!({ "acpSessionId": id, "lineageId": id })
+            }
+        };
+        *self.conv_state.lock().unwrap() = Some(next.clone());
+        *self.state.active_state.lock().unwrap() = Some(next.clone());
+        Ok(DriverNavigateOutcome {
+            state: Some(next),
+            fallback_notice: None,
+        })
+    }
+
+    async fn run(
+        &self,
+        run: Arc<DriverRun>,
+        input: Vec<QueuedMessage>,
+        cancel: RunCancel,
+    ) -> Result<RunOutcome, Error> {
+        let state = self.conv_state.lock().unwrap().clone();
+        let sub_id = input.first().and_then(|m| m.id.clone());
+        if self.state.hang_next_run.swap(false, Ordering::AcqRel) {
+            run.commit_user_messages_with_state(
+                input,
+                state.map(|s| (self.id.clone(), s, sub_id)),
+            )
+            .await?;
+            self.state.run_started.notify_one();
+            cancel.cancelled().await;
+            return Ok(RunOutcome::Aborted(
+                cancel.reason().unwrap_or(CancelReason::User),
+            ));
+        }
+
+        let conv_id = state
+            .as_ref()
+            .and_then(|s| s.get("acpSessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned();
+        let lineage = state
+            .as_ref()
+            .and_then(|s| s.get("lineageId"))
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned();
+        let turn_tokens = match input.first().map(|msg| &msg.message) {
+            Some(AgentMessage::Llm(Message::User(u)))
+                if u.content
+                    .iter()
+                    .any(|b| matches!(b, UserBlock::Text { text } if text.contains("turn 1"))) =>
+            {
+                1_000
+            }
+            Some(AgentMessage::Llm(Message::User(u)))
+                if u.content
+                    .iter()
+                    .any(|b| matches!(b, UserBlock::Text { text } if text.contains("turn 2"))) =>
+            {
+                5_000
+            }
+            _ => 2_000,
+        };
+        run.commit_user_messages_with_state(
+            input,
+            state.map(|s| (self.id.clone(), s, sub_id)),
+        )
+        .await?;
+        let mut reply = reply_text(&format!("reply from {conv_id}"));
+        reply.api = ApiKind::ProviderEncoded;
+        reply.provider = self.id.clone();
+        reply.model = "alpha".into();
+        reply.stop_reason = StopReason::Stop;
+        reply.timestamp = now_ms();
+        reply.usage.input = turn_tokens;
+        reply.usage.total_tokens = turn_tokens;
+        let cp = json!({ "lineage": lineage, "messageId": format!("step-{conv_id}") });
+        run.commit_round(reply, Vec::new(), Some(cp)).await?;
+        let _ = self.cx.session_id();
+        Ok(RunOutcome::Done)
+    }
+}
+
+fn assistant_ids(entries: &[axo::SeqEntry]) -> Vec<EntryId> {
+    entries
+        .iter()
+        .filter_map(|s| match &*s.entry {
+            Entry::Message {
+                base,
+                message: AgentMessage::Llm(Message::Assistant(_)),
+                ..
+            } => Some(base.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn navigate_driver_edit_turns_progression_switch_back_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(dir.path(), Vec::new()).await;
+    let factory = Arc::new(NavDriverFactory::new("nav"));
+    let state = Arc::clone(&factory.state);
+    host.axo.drivers().register(factory).unwrap();
+
+    let mut opts = options(dir.path());
+    opts.model = Some("nav/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    let path = session.path().to_path_buf();
+
+    // Turn 1 and Turn 2 on S1.
+    within(session.prompt("turn 1")).await.unwrap();
+    within(session.prompt("turn 2")).await.unwrap();
+    let ids = assistant_ids(&session.attach(None).await.missed);
+    assert_eq!(ids.len(), 2);
+    let (a1, a2) = (&ids[0], &ids[1]);
+
+    // Edit Turn 2 -> S1 progressed past a1 -> ForkAt(checkpoint, state=S1) -> S2 (lineage S1).
+    within(session.navigate(Some(a1.clone())))
+        .await
+        .unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    match &calls[0].mode {
+        DriverNavigateMode::ForkAt { state, .. } => {
+            assert_eq!(
+                state.as_ref().and_then(|s| s.get("acpSessionId")),
+                Some(&json!("S1"))
+            );
+        }
+        other => panic!("expected ForkAt, got {other:?}"),
+    }
+    assert!(calls[0].has_history);
+    assert!(calls[0].history_seed.is_none(), "ForkAt must not force lazy seed");
+    assert_eq!(
+        state.active_state.lock().unwrap().as_ref().unwrap(),
+        &json!({ "acpSessionId": "S2", "lineageId": "S1" })
+    );
+
+    // Run Turn 2b on Branch 2 (S2).
+    within(session.prompt("turn 2b")).await.unwrap();
+
+    // Switch < 1/2 > back to Branch 1 tip (a2) -> S1 did NOT progress outside Branch 1 -> Resume(S1).
+    within(session.navigate(Some(a2.clone())))
+        .await
+        .unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(matches!(calls[1].mode, DriverNavigateMode::Resume { .. }));
+    assert_eq!(
+        state.active_state.lock().unwrap().as_ref().unwrap(),
+        &json!({ "acpSessionId": "S1", "lineageId": "S1" })
+    );
+
+    // Edit Turn 1 (target = None) -> Fresh with has_history=false, history_seed=None.
+    within(session.navigate(None))
+        .await
+        .unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert!(matches!(calls[2].mode, DriverNavigateMode::Fresh));
+    assert!(!calls[2].has_history);
+    assert!(calls[2].history_seed.is_none());
+
+    // Reload sees driver_state.fresh == true!
+    session.shutdown().await;
+    let (_, entries) = host.axo.open_session_read(&path).await.unwrap();
+    let proj = axo::project(&entries, None);
+    let ds = proj.driver_state.expect("driver_state present after navigate");
+    assert!(ds.fresh, "reloaded session must see fresh driver_state");
+    assert_eq!(ds.state["acpSessionId"], "S3");
+}
+
+#[tokio::test]
+async fn navigate_driver_stop_before_reply_detects_dispatched_progression() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(dir.path(), Vec::new()).await;
+    let factory = Arc::new(NavDriverFactory::new("nav"));
+    let state = Arc::clone(&factory.state);
+    host.axo.drivers().register(factory).unwrap();
+
+    let mut opts = options(dir.path());
+    opts.model = Some("nav/alpha".into());
+    let session = Arc::new(host.axo.create_session(opts).await.unwrap());
+
+    within(session.prompt("turn 1")).await.unwrap();
+    let a1 = assistant_ids(&session.attach(None).await.missed)[0].clone();
+
+    // Start Turn 2 and cancel before reply -> DriverState(S1, last_dispatched_submission_id: Some).
+    state.hang_next_run.store(true, Ordering::Release);
+    let s = Arc::clone(&session);
+    let handle = tokio::spawn(async move { s.prompt("turn 2 aborted").await });
+    within(state.run_started.notified()).await;
+    session.abort();
+    let outcome = within(handle).await.unwrap().unwrap();
+    assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
+
+    // Edit Turn 2 -> S1 progressed via dispatched submission -> ForkAt!
+    within(session.navigate(Some(a1)))
+        .await
+        .unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0].mode, DriverNavigateMode::ForkAt { .. }));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn navigate_driver_cross_backend_preserved_and_failure_keeps_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_text("native t1")),
+            ScriptedTurn::Reply(reply_text("native t3")),
+        ],
+    )
+    .await;
+    let factory = Arc::new(NavDriverFactory::new("nav"));
+    let state = Arc::clone(&factory.state);
+    host.axo.drivers().register(factory).unwrap();
+
+    // Start Native, run Turn 1, switch in-place to nav driver, run Turn 2, then reload.
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    let path = session.path().to_path_buf();
+    within(session.prompt("native turn 1")).await.unwrap();
+    let native_a1 = assistant_ids(&session.attach(None).await.missed)[0].clone();
+    within(session.select_model("nav/alpha")).await.unwrap();
+    within(session.prompt("nav turn 2")).await.unwrap();
+    let nav_a2 = assistant_ids(&session.attach(None).await.missed)
+        .pop()
+        .unwrap();
+    session.shutdown().await;
+    drop(session);
+
+    let reopened = host
+        .axo
+        .open_session(
+            &path,
+            SessionOptions {
+                model: None,
+                recovery: RecoveryPolicy::Resume,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.backend(),
+        SessionBackend::Driver {
+            driver: "nav".into()
+        }
+    );
+
+    // Driver navigate failure must leave the journal untouched.
+    let before_len = reopened.attach(None).await.missed.len();
+    *state.fail_next_nav.lock().unwrap() = Some("boom".into());
+    let err = within(reopened.navigate(Some(nav_a2.clone())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+    let after_entries = reopened.attach(None).await.missed;
+    assert_eq!(after_entries.len(), before_len);
+
+    // No-op navigate to current leaf with resumable state does not call driver.navigate.
+    let leaf_id = after_entries
+        .iter()
+        .rev()
+        .find_map(|s| s.entry.id().map(|id| EntryId(id.to_owned())))
+        .unwrap();
+    state.nav_calls.lock().unwrap().clear();
+    within(reopened.navigate(Some(leaf_id)))
+        .await
+        .unwrap();
+    assert!(state.nav_calls.lock().unwrap().is_empty());
+
+    // Native -> Driver: navigating back to Native Turn 1 preserves live Driver backend
+    // with Fresh + lazy seed and appends Entry::BackendChange(Native -> Driver("nav")).
+    within(reopened.navigate(Some(native_a1))).await.unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0].mode, DriverNavigateMode::Fresh));
+    assert!(calls[0].has_history);
+    assert!(calls[0].history_seed.is_some());
+    assert_eq!(
+        reopened.backend(),
+        SessionBackend::Driver {
+            driver: "nav".into()
+        }
+    );
+    let entries = reopened.attach(None).await.missed;
+    assert!(matches!(
+        entries.iter().rev().find_map(|s| match &*s.entry {
+            Entry::BackendChange { from, to, seeded, .. } => Some((from.clone(), to.clone(), *seeded)),
+            _ => None,
+        }),
+        Some((SessionBackend::Native, SessionBackend::Driver { ref driver }, true)) if driver == "nav"
+    ));
+
+    // Navigating to None on Driver when initial backend was Native also records BackendChange.
+    within(reopened.navigate(None)).await.unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(matches!(calls[1].mode, DriverNavigateMode::Fresh));
+    assert!(!calls[1].has_history);
+    assert!(calls[1].history_seed.is_none());
+    reopened.shutdown().await;
+    drop(reopened);
+    let (_, loaded) = host.axo.open_session_read(&path).await.unwrap();
+    assert_eq!(
+        axo::project(&loaded, None).backend,
+        Some(SessionBackend::Driver {
+            driver: "nav".into()
+        })
+    );
+
+    // Driver -> Native: navigating back to earlier Driver turn emits BackendChange(Driver -> Native)
+    // and reopening restores SessionBackend::Native.
+    let reopened2 = host
+        .axo
+        .open_session(
+            &path,
+            SessionOptions {
+                model: None,
+                recovery: RecoveryPolicy::Resume,
+                ..options(dir.path())
+            },
+        )
+        .await
+        .unwrap();
+    within(reopened2.select_model("test/m")).await.unwrap();
+    within(reopened2.prompt("native turn 3")).await.unwrap();
+    within(reopened2.navigate(Some(nav_a2))).await.unwrap();
+    assert_eq!(reopened2.backend(), SessionBackend::Native);
+    reopened2.shutdown().await;
+    let (_, loaded2) = host.axo.open_session_read(&path).await.unwrap();
+    assert_eq!(axo::project(&loaded2, None).backend, Some(SessionBackend::Native));
+}
+
+#[tokio::test]
+async fn navigate_driver_syncs_context_usage_and_emits_context_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(dir.path(), Vec::new()).await;
+    let factory = Arc::new(NavDriverFactory::new("nav"));
+    host.axo.drivers().register(factory).unwrap();
+
+    let mut opts = options(dir.path());
+    opts.model = Some("nav/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("turn 1")).await.unwrap();
+    within(session.prompt("turn 2")).await.unwrap();
+    let ids = assistant_ids(&session.attach(None).await.missed);
+    let a1 = ids[0].clone();
+
+    let mut events = session.attach(None).await.events;
+    within(session.navigate(Some(a1))).await.unwrap();
+    let emitted = drain(&mut events);
+    assert!(
+        emitted.iter().any(|ev| matches!(
+            &**ev,
+            SessionEvent::Context(ctx) if ctx.tokens == 1_000 && ctx.window == 128_000
+        )),
+        "expected Context(1000, 128000) on navigate to turn 1, got: {emitted:?}"
+    );
+    let ctx = session.context_usage().expect("context usage present");
+    assert_eq!(ctx.tokens, 1_000);
+    assert_eq!(ctx.window, 128_000);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn navigate_driver_resumes_s1_after_native_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(dir.path(), vec![ScriptedTurn::Reply(reply_text("native mid"))]).await;
+    let factory = Arc::new(NavDriverFactory::new("nav"));
+    let state = Arc::clone(&factory.state);
+    host.axo.drivers().register(factory).unwrap();
+
+    let mut opts = options(dir.path());
+    opts.model = Some("nav/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("turn 1")).await.unwrap();
+    let a1 = assistant_ids(&session.attach(None).await.missed)[0].clone();
+
+    // Driver(S1) -> Native -> native turn -> Driver -> navigate back to a1.
+    // entry_active_conv_id must stop at Entry::BackendChange so native turn does not mark S1 progressed.
+    within(session.select_model("test/m")).await.unwrap();
+    within(session.prompt("native turn")).await.unwrap();
+    within(session.select_model("nav/alpha")).await.unwrap();
+    state.nav_calls.lock().unwrap().clear();
+
+    within(session.navigate(Some(a1))).await.unwrap();
+    let calls = state.nav_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    match &calls[0].mode {
+        DriverNavigateMode::Resume { state } => {
+            assert_eq!(state["acpSessionId"], "S1");
+        }
+        other => panic!("expected Resume(S1) after Native roundtrip, got {other:?}"),
+    }
+    session.shutdown().await;
+}
+
+struct DelayedDeleteDriverFactory {
+    inner: FakeDriverFactory,
+    delete_delay: std::time::Duration,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl SessionDriverFactory for DelayedDeleteDriverFactory {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    async fn create(&self, cx: DriverInitContext) -> Result<Arc<dyn SessionDriver>, Error> {
+        self.log.lock().unwrap().push("b_create".into());
+        self.inner.create(cx).await
+    }
+
+    async fn resume(
+        &self,
+        cx: DriverInitContext,
+        saved_state: Option<Value>,
+    ) -> Result<Arc<dyn SessionDriver>, Error> {
+        self.log.lock().unwrap().push("b_resume".into());
+        self.inner.resume(cx, saved_state).await
+    }
+
+    async fn delete_session(&self, saved_state: Value) -> Result<(), Error> {
+        tokio::time::sleep(self.delete_delay).await;
+        self.log.lock().unwrap().push("b_delete_done".into());
+        self.inner.delete_session(saved_state).await
+    }
+}
+
+#[tokio::test]
+async fn cross_driver_switch_retiring_stale_b_blocks_subsequent_b_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(dir.path(), Vec::new()).await;
+
+    let factory_a = FakeDriverFactory::new("a");
+    factory_a.state.emit_initial_state.store(true, Ordering::Release);
+    host.axo.drivers().register(Arc::new(factory_a)).unwrap();
+
+    let factory_b = FakeDriverFactory::new("b");
+    factory_b.state.emit_initial_state.store(true, Ordering::Release);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    host.axo
+        .drivers()
+        .register(Arc::new(DelayedDeleteDriverFactory {
+            inner: factory_b,
+            delete_delay: std::time::Duration::from_millis(300),
+            log: Arc::clone(&log),
+        }))
+        .unwrap();
+
+    // Start on Driver B, emit state B1, switch to A and run a turn so B1 is stale.
+    let mut opts = options(dir.path());
+    opts.model = Some("b/alpha".into());
+    let session = host.axo.create_session(opts).await.unwrap();
+    within(session.prompt("b turn 1")).await.unwrap();
+    within(session.select_model("a/alpha")).await.unwrap();
+    within(session.prompt("a turn 2")).await.unwrap();
+    log.lock().unwrap().clear();
+
+    // A -> B retires stale state B1 on a detached task tagged with both "a" and "b".
+    within(session.select_model("b/alpha")).await.unwrap();
+    // Rapid B -> Native -> B must await B1's detached deletion before starting B again.
+    within(session.select_model("test/m")).await.unwrap();
+    within(session.select_model("b/alpha")).await.unwrap();
+
+    let recorded = log.lock().unwrap().clone();
+    let delete_pos = recorded
+        .iter()
+        .position(|e| e == "b_delete_done")
+        .expect("b_delete_done recorded");
+    let last_start = recorded
+        .iter()
+        .rposition(|e| e == "b_create" || e == "b_resume")
+        .expect("second B start recorded");
+    assert!(
+        delete_pos < last_start,
+        "stale B retirement must finish before subsequent B start: {recorded:?}"
+    );
+    session.shutdown().await;
 }

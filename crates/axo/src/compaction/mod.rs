@@ -326,9 +326,6 @@ pub(crate) fn file_lists<'a>(
         let details = match entry {
             Entry::Compaction {
                 details, from_hook, ..
-            }
-            | Entry::BranchSummary {
-                details, from_hook, ..
             } if *from_hook != Some(true) => details.as_ref(),
             _ => None,
         };
@@ -485,7 +482,6 @@ pub(crate) fn plan_compaction(
             entry(at),
             Entry::Message { .. }
                 | Entry::CustomMessage { .. }
-                | Entry::BranchSummary { .. }
                 | Entry::Compaction { .. }
         )
     };
@@ -589,47 +585,4 @@ pub(crate) fn plan_compaction(
         preserved_user_ids: preserved,
         tokens_before: estimate(projection),
     })
-}
-
-/// Select the abandoned effective branch after its deepest common ancestor.
-pub(crate) fn prepare_branch(
-    projection: &Projection,
-    entries: &[SeqEntry],
-    target: Option<&EntryId>,
-) -> Option<(Vec<AgentMessage>, u64, FileLists)> {
-    let target_path: HashSet<usize> = target.map_or_else(HashSet::new, |target| {
-        crate::store::path_to(entries, target.as_str())
-            .into_iter()
-            .collect()
-    });
-    let common = projection
-        .path()
-        .iter()
-        .rev()
-        .copied()
-        .find(|at| target_path.contains(at));
-    let selected: Vec<_> = projection
-        .sources
-        .iter()
-        .filter(|source| common.is_none_or(|at| source.entry_index > at))
-        .collect();
-    let history: Vec<_> = selected
-        .iter()
-        .flat_map(|source| &projection.messages[source.messages.clone()])
-        .filter(|m| !system(m) && !matches!(m, AgentMessage::Llm(Message::ToolResult(_))))
-        .cloned()
-        .collect();
-    if history.is_empty() {
-        return None;
-    }
-    let history_tokens = tokens(&history);
-    let files = file_lists(
-        selected
-            .iter()
-            .flat_map(|source| &projection.messages[source.messages.clone()]),
-        selected
-            .iter()
-            .map(|source| &*entries[source.entry_index].entry),
-    );
-    Some((history, history_tokens, files))
 }

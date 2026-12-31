@@ -52,23 +52,14 @@ async fn session_names_are_file_wide_and_custom_state_follows_the_branch() {
         Err(axo::Error::InvalidInput(_))
     ));
 
-    session
-        .navigate(Some(ancestor), Default::default())
-        .await
-        .unwrap();
+    session.navigate(Some(ancestor)).await.unwrap();
     assert_eq!(session.custom("k"), None);
     assert_eq!(session.name().as_deref(), Some("a b"));
-    session
-        .navigate(Some(leaf.clone()), Default::default())
-        .await
-        .unwrap();
+    session.navigate(Some(leaf.clone())).await.unwrap();
     assert_eq!(session.custom("k"), Some(json!(1)));
     session.append_custom("k", None).await.unwrap();
     assert_eq!(session.custom("k"), None, "the latest empty value wins");
-    session
-        .navigate(Some(leaf), Default::default())
-        .await
-        .unwrap();
+    session.navigate(Some(leaf)).await.unwrap();
 
     let path = session.path().to_path_buf();
     session.shutdown().await;
@@ -947,275 +938,73 @@ async fn stranded_prompt_runs_when_the_session_reopens() {
     );
 }
 
-async fn navigation_host(
-    dir: &std::path::Path,
-    turns: Vec<ScriptedTurn>,
-) -> (axo::Axo, std::sync::Arc<axo_ai::ScriptedApi>, axo_ai::Model) {
-    let host = common::host_with(
-        dir,
-        json!([
-            {"id":"m", "contextWindow":131072, "maxTokens":4096, "reasoning":true},
-            {"id":"live", "contextWindow":131072, "maxTokens":4096, "reasoning":true},
-        ]),
-        json!({"compaction": {"enabled": false}}),
-        turns,
-    )
-    .await;
-    let live = host.models.find("test/live").unwrap().clone();
-    (host.axo, host.api, live)
-}
-
-// Seed an abandoned branch whose raw text differs from its effective contribution.
-// No active run exists: reopening must not answer these historical messages.
-async fn navigation_history(
-    host: &axo::Axo,
-    dir: &std::path::Path,
-) -> (std::path::PathBuf, EntryId) {
-    let session = host.create_session(options(dir)).await.unwrap();
-    within(session.prompt("shared ancestor")).await.unwrap();
-    let path = session.path().to_path_buf();
-    session.shutdown().await;
-    drop(session);
-    let sessions = JsonlStore::new(dir.join("sessions"));
-    let (_, entries, mut writer) = sessions.open_write(&path).await.unwrap();
-    let destination = EntryId::from(entries.last().unwrap().entry.id().unwrap().to_owned());
-    let mut parent = destination.clone();
-    for (id, message) in [
-        (
-            "abandoned-user",
-            AgentMessage::Llm(Message::User(axo_ai::UserMessage {
-                content: vec![UserBlock::Text {
-                    text: "RAW-ABANDONED-SECRET".repeat(1000),
-                }],
-                timestamp: 0,
-            })),
-        ),
-        ("hidden-failure", {
-            let mut failure = reply_text("HIDDEN-FAILURE-SECRET");
-            failure.stop_reason = axo_ai::StopReason::Error;
-            failure.error_message = Some("quota exhausted".into());
-            AgentMessage::Llm(Message::Assistant(failure))
-        }),
-    ] {
-        writer
-            .append(Entry::Message {
-                base: EntryBase::new(EntryId(id.into()), Some(parent)),
-                message,
-                submission_id: None,
-                admitted_jobs: Vec::new(),
-                delivered_jobs: Vec::new(),
-                setup: None,
-                prompt_estimate: None,
-                driver_checkpoint: None,
-            })
-            .await
-            .unwrap();
-        parent = EntryId(id.into());
-    }
-    writer
-        .append(Entry::ContextEdit {
-            base: EntryBase::new(EntryId("edited-abandoned".into()), Some(parent)),
-            target_id: EntryId("abandoned-user".into()),
-            replacement: Some(axo::ContextReplacement {
-                content: json!([{"type":"text", "text":"EDITED-BRANCH-FACT ".repeat(1000)}]),
-            }),
-        })
-        .await
-        .unwrap();
-    writer
-        .append(Entry::ContextEdit {
-            base: EntryBase::new(
-                EntryId("hidden-abandoned".into()),
-                Some(EntryId("edited-abandoned".into())),
-            ),
-            target_id: EntryId("hidden-failure".into()),
-            replacement: None,
-        })
-        .await
-        .unwrap();
-    (path, destination)
-}
-
 #[tokio::test]
-async fn summarized_navigation_uses_effective_branch_and_preserves_live_selection() {
+async fn legacy_branch_summary_entry_decodes_as_unknown_with_parent_chain_intact() {
     let dir = tempfile::tempdir().unwrap();
-    let (host, api, live_model) = navigation_host(
-        dir.path(),
-        vec![
-            ScriptedTurn::Reply(reply_text("ancestor")),
-            ScriptedTurn::Reply(reply_text("Learned EDITED-BRANCH-FACT.")),
-        ],
-    )
-    .await;
-    let (path, destination) = navigation_history(&host, dir.path()).await;
-    let session = host.open_session(&path, options(dir.path())).await.unwrap();
-    session
-        .set_model(axo::ActiveModel::Registry(live_model))
+    let host = common::host(dir.path(), vec![ScriptedTurn::Reply(reply_text("first"))]).await;
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    within(session.prompt("hello")).await.unwrap();
+    let path = session.path().to_path_buf();
+    let ancestor = session
+        .attach(None)
         .await
-        .unwrap();
-    let thinking = session
-        .set_thinking(axo_ai::ThinkingLevel::High)
-        .await
-        .unwrap();
-    let before = session.attach(None).await.missed;
-    let old_leaf = before.last().unwrap().entry.id().unwrap().to_owned();
-    within(session.navigate(
-        Some(destination.clone()),
-        axo::NavigateOptions {
-            summarize: true,
-            focus: None,
-        },
-    ))
-    .await
-    .unwrap();
-    let requests = api.requests();
-    assert_eq!(requests.len(), 2);
-    let request = requests.last().unwrap();
-    let input = serde_json::to_string(request.transcript.messages()).unwrap();
-    assert!(input.contains("EDITED-BRANCH-FACT"));
-    assert!(!input.contains("RAW-ABANDONED-SECRET"));
-    assert!(!input.contains("HIDDEN-FAILURE-SECRET"));
-    assert_eq!(request.model.id, "live");
-    assert_eq!(request.options.thinking, thinking);
-    let entries = session.attach(None).await.missed;
-    let branch_id = entries
-        .iter()
-        .find_map(|seq| match &*seq.entry {
-            Entry::BranchSummary {
-                base,
-                from_id,
-                summary,
-                ..
-            } => {
-                assert_eq!(base.parent_id.as_ref(), Some(&destination));
-                assert_eq!(from_id, &old_leaf);
-                assert!(summary.contains("EDITED-BRANCH-FACT"));
-                Some(base.id.clone())
-            }
-            _ => None,
-        })
-        .expect("one branch summary");
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|seq| matches!(*seq.entry, Entry::BranchSummary { .. }))
-            .count(),
-        1
-    );
-    let projected = axo::project(&entries, None);
-    assert_eq!(projected.model.as_deref(), Some("test/live"));
-    assert_eq!(projected.thinking, Some(thinking));
-    let forked = session.fork(&branch_id).await.unwrap().session;
-    let fork_projection = axo::project(&forked.attach(None).await.missed, None);
-    assert!(
-        serde_json::to_string(&fork_projection.messages)
-            .unwrap()
-            .contains("EDITED-BRANCH-FACT")
-    );
-    assert_eq!(fork_projection.model.as_deref(), Some("test/live"));
-    assert_eq!(fork_projection.thinking, Some(thinking));
+        .missed
+        .last()
+        .unwrap()
+        .entry
+        .id()
+        .unwrap()
+        .to_owned();
     session.shutdown().await;
     drop(session);
+
+    let mut content = std::fs::read_to_string(&path).unwrap();
+    let legacy = json!({
+        "type": "branch_summary",
+        "id": "legacy-branch-summary",
+        "parentId": ancestor,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "fromId": "abandoned-leaf",
+        "summary": "Legacy summary text"
+    });
+    let follow_up = json!({
+        "type": "custom",
+        "id": "after-legacy",
+        "parentId": "legacy-branch-summary",
+        "timestamp": "2026-01-01T00:00:01.000Z",
+        "customType": "marker",
+        "data": true
+    });
+    content.push_str(&format!("{legacy}\n{follow_up}\n"));
+    std::fs::write(&path, content).unwrap();
+
     let reopened = host
-        .open_session(
-            &path,
-            axo::SessionOptions {
-                model: None,
-                thinking: None,
-                ..options(dir.path())
-            },
-        )
+        .axo
+        .open_session(&path, options(dir.path()))
         .await
         .unwrap();
-    let projection = axo::project(&reopened.attach(None).await.missed, None);
+    let entries = reopened.attach(None).await.missed;
+    let unknown = entries
+        .iter()
+        .find(|seq| seq.entry.id() == Some("legacy-branch-summary"))
+        .expect("legacy branch_summary entry present");
+    assert!(matches!(
+        &*unknown.entry,
+        Entry::Unknown(value) if value["type"] == "branch_summary"
+    ));
+    assert_eq!(unknown.entry.parent_id(), Some(ancestor.as_str()));
+    let after = entries
+        .iter()
+        .find(|seq| seq.entry.id() == Some("after-legacy"))
+        .expect("follow-up entry present");
+    assert_eq!(after.entry.parent_id(), Some("legacy-branch-summary"));
+    let projected = axo::project(&entries, None);
     assert!(
-        serde_json::to_string(&projection.messages)
+        serde_json::to_string(&projected.messages)
             .unwrap()
-            .contains("EDITED-BRANCH-FACT")
+            .contains("hello")
     );
-    assert_eq!(projection.model.as_deref(), Some("test/live"));
-    assert_eq!(projection.thinking, Some(thinking));
-    within(reopened.navigate(
-        Some(destination.clone()),
-        axo::NavigateOptions {
-            summarize: false,
-            focus: Some(" \n".into()),
-        },
-    ))
-    .await
-    .unwrap();
-    let plain = reopened.attach(None).await.missed;
-    assert!(plain.iter().any(|seq| matches!(&*seq.entry, Entry::Leaf { base } if base.parent_id.as_ref() == Some(&destination))));
-    assert_eq!(api.requests().len(), 2, "plain navigation never summarizes");
-}
-
-#[tokio::test]
-async fn failed_cancelled_and_oversized_navigation_do_not_move_the_leaf() {
-    for scenario in ["failure", "cancel", "oversize"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut turns = vec![ScriptedTurn::Reply(reply_text("ancestor"))];
-        if scenario == "cancel" {
-            turns.push(ScriptedTurn::HangUntilCancel);
-        } else {
-            turns.extend((0..3).map(|_| ScriptedTurn::Reply(reply_text(" "))));
-        }
-        let (host, api, mut model) = navigation_host(dir.path(), turns).await;
-        let (path, destination) = navigation_history(&host, dir.path()).await;
-        let session = host.open_session(&path, options(dir.path())).await.unwrap();
-        if scenario == "oversize" {
-            model.context_window = 8192;
-            session
-                .set_model(axo::ActiveModel::Registry(model))
-                .await
-                .unwrap();
-        }
-        let before = session.attach(None).await.missed;
-        let messages = axo::project(&before, None).messages;
-        let operation = session.navigate(
-            Some(destination),
-            axo::NavigateOptions {
-                summarize: true,
-                focus: None,
-            },
-        );
-        let result = if scenario == "cancel" {
-            let cancel = async {
-                within(async {
-                    while api.requests().len() < 2 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                session.abort();
-            };
-            let (result, ()) = tokio::join!(within(operation), cancel);
-            result
-        } else {
-            within(operation).await
-        };
-        let error = result.expect_err(scenario);
-        if scenario == "oversize" {
-            assert!(matches!(error, axo::Error::Compaction(_)), "{error}");
-            assert_eq!(api.requests().len(), 1, "no doomed summary request");
-        }
-        if scenario == "cancel" {
-            assert!(matches!(error, axo::Error::MaintenanceAborted), "{error}");
-        }
-        let after = session.attach(None).await;
-        assert_eq!(
-            axo::project(&after.missed, None).messages,
-            messages,
-            "{scenario}"
-        );
-        assert!(
-            !after.missed[before.len()..]
-                .iter()
-                .any(|seq| matches!(*seq.entry, Entry::Leaf { .. } | Entry::BranchSummary { .. })),
-            "{scenario} must not move"
-        );
-        assert!(after.live.maintenance.is_none());
-        assert!(!after.live.running);
-    }
+    reopened.shutdown().await;
 }
 
 #[tokio::test]

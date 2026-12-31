@@ -792,7 +792,7 @@ impl Default for ReadSettings {
 }
 
 /// Overridable prompt names. Order is irrelevant.
-pub const PROMPT_NAMES: [&str; 9] = [
+pub const PROMPT_NAMES: [&str; 8] = [
     "SYSTEM",
     "WORK",
     "PROSE",
@@ -800,7 +800,6 @@ pub const PROMPT_NAMES: [&str; 9] = [
     "COMPACTION",
     "COMPACTION_UPDATE",
     "COMPACTION_SPLIT_TURN",
-    "BRANCH_SUMMARY",
     "SIDE",
 ];
 

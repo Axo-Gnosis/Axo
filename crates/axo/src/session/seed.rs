@@ -77,7 +77,7 @@ pub(super) fn history_seed(projection: &Projection, entries: &[SeqEntry]) -> Opt
         return None;
     }
     Some(format!(
-        "<conversation-history>\n{body}\n</conversation-history>\n\nThe previous external conversation could not be resumed, so this session was started fresh with the prior conversation history above. Continue naturally from the latest message."
+        "<conversation-history>\n{body}\n</conversation-history>\n\nContinuing this conversation in a fresh external session from the prior transcript below:"
     ))
 }
 
@@ -132,7 +132,7 @@ pub(super) fn has_conversation_messages(entries: &[SeqEntry]) -> bool {
             } if !matches!(message, AgentMessage::Llm(Message::System(_)))
         ) || matches!(
             &*seq.entry,
-            Entry::CustomMessage { .. } | Entry::Compaction { .. } | Entry::BranchSummary { .. }
+            Entry::CustomMessage { .. } | Entry::Compaction { .. }
         )
     })
 }

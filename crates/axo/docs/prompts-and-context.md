@@ -84,7 +84,7 @@ Host section names in `SessionOptions::host.sections` and `SessionOptions::layer
 
 ## Prompt Overrides (`EffectiveConfig::prompts`)
 
-axo discovers no prompt-override files of its own (agent definition bodies are separate, below). The host supplies overrides through `ConfigSource` as `ConfigLayer::prompts`, keyed by a `PROMPT_NAMES` entry (`SYSTEM`, `WORK`, `PROSE`, `SUMMARY`, `COMPACTION`, `COMPACTION_UPDATE`, `COMPACTION_SPLIT_TURN`, `BRANCH_SUMMARY`, `SIDE`), each a `PromptOverride { origin, text }`:
+axo discovers no prompt-override files of its own (agent definition bodies are separate, below). The host supplies overrides through `ConfigSource` as `ConfigLayer::prompts`, keyed by a `PROMPT_NAMES` entry (`SYSTEM`, `WORK`, `PROSE`, `SUMMARY`, `COMPACTION`, `COMPACTION_UPDATE`, `COMPACTION_SPLIT_TURN`, `SIDE`), each a `PromptOverride { origin, text }`:
 - `EffectiveConfig::resolve` trims every text and applies the user layer's overrides, then the project layer's when project access is `Read` or `Trust` and the user's `project.files.config` is `true`; the project wins per name. Under `Ignore`, or with `project.files.config: false`, the project layer is never requested.
 - A key outside `PROMPT_NAMES` fails session start with `Error::Config` naming that override's `origin`.
 - A missing key means no override. An unreadable prompt is the host's error to report from `ConfigSource`; axo never sees a file.
@@ -108,7 +108,6 @@ Taken from the session's override snapshot when a session starts (`crates/axo/sr
 | `COMPACTION` | `crates/axo/prompts/COMPACTION.md` | First compaction checkpoint |
 | `COMPACTION_UPDATE` | `crates/axo/prompts/COMPACTION_UPDATE.md` | Subsequent compaction checkpoints updating a previous summary |
 | `COMPACTION_SPLIT_TURN` | `crates/axo/prompts/COMPACTION_SPLIT_TURN.md` | Summarizing the prefix of a split turn |
-| `BRANCH_SUMMARY` | `crates/axo/prompts/BRANCH_SUMMARY.md` | Summarizing an abandoned branch during `Session::navigate` with `summarize: true` |
 
 ### Side-request rules (`SIDE`)
 

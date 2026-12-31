@@ -1,9 +1,10 @@
 //! Authenticated loopback hook bridge (`AgyHookBridge`) implementing [`axo_acp::HookBridge`].
 //!
-//! Receives `PreToolUse`, `PreInvocation`, and `Stop` callbacks from `axo-agy-hook`, routes
-//! strictly by `conversationId` (`Main` vs `Side` vs unknown), enforces built-in/MCP tool
-//! policy, correlates exact `toolCallId`s, and performs two-phase mid-turn steer, setup, and
-//! background-delivery injection with round-flush ordering.
+//! Receives `PreToolUse`, `PreInvocation`, `PostInvocation`, and `Stop` callbacks from
+//! `axo-agy-hook`, routes strictly by `conversationId` (`Main` vs `Side` vs unknown), enforces
+//! built-in/MCP tool policy, correlates exact `toolCallId`s, and immediately acknowledges and
+//! injects mid-turn steers, setup updates, and background deliveries with round-flush ordering
+//! and an exact `(run_id, phase, invocation_num)` retry cache.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -40,11 +41,17 @@ const POLICY_DENY_REASON: &str =
 const LATE_INPUT_CONTINUE_REASON: &str =
     "New input or background job results arrived; handle them before finishing.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookPhase {
+    PreInvocation,
+    PostInvocation,
+}
+
 #[derive(Debug, Clone)]
-struct PendingInjection {
+struct CachedInjection {
     run_id: String,
+    phase: HookPhase,
     invocation_num: u64,
-    ack: MidTurnAck,
     steps: Vec<Value>,
 }
 
@@ -53,11 +60,11 @@ struct BridgeState {
     mcp_server_name: String,
     allowed_builtins: HashSet<String>,
     conversations: Mutex<HashMap<String, ConversationRole>>,
-    pending: tokio::sync::Mutex<HashMap<String, PendingInjection>>,
+    cached_injections: tokio::sync::Mutex<HashMap<String, CachedInjection>>,
 }
 
 /// Loopback HTTP hook server consumed by `axo-agy-hook` on `PreToolUse`, `PreInvocation`,
-/// and `Stop` events.
+/// `PostInvocation`, and `Stop` events.
 pub struct AgyHookBridge {
     url: String,
     token: String,
@@ -92,7 +99,7 @@ impl AgyHookBridge {
             mcp_server_name,
             allowed_builtins,
             conversations: Mutex::new(HashMap::new()),
-            pending: tokio::sync::Mutex::new(HashMap::new()),
+            cached_injections: tokio::sync::Mutex::new(HashMap::new()),
         });
 
         let app = Router::new()
@@ -170,13 +177,13 @@ impl HookBridge for AgyHookBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(conversation_id);
-        if let Ok(mut pending) = self.state.pending.try_lock() {
-            pending.remove(conversation_id);
+        if let Ok(mut cached) = self.state.cached_injections.try_lock() {
+            cached.remove(conversation_id);
         } else {
             let state = Arc::clone(&self.state);
             let id = conversation_id.to_owned();
             tokio::spawn(async move {
-                state.pending.lock().await.remove(&id);
+                state.cached_injections.lock().await.remove(&id);
             });
         }
     }
@@ -191,7 +198,7 @@ impl HookBridge for AgyHookBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.state.pending.lock().await.clear();
+        self.state.cached_injections.lock().await.clear();
     }
 }
 
@@ -319,104 +326,16 @@ async fn handle_pre_invocation(
     let Some(run) = run_bridge.driver_run() else {
         return json!({});
     };
-    let run_id = run.run_id().to_owned();
-    let invocation_num = payload
-        .get("invocationNum")
-        .or_else(|| payload.get("invocation_num"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-
-    // Inspect/take pending state under a short lock — NEVER hold `state.pending` across disk I/O
-    // (`ack_mid_turn`, `flush_round_before_next_invocation`, `drain_mid_turn_state`) so concurrent
-    // or retried hook callbacks cannot stall behind slow journal writes and trip the 2.5s timeout.
-    let prev_to_ack = {
-        let mut pending_map = state.pending.lock().await;
-        if pending_map
-            .get(conversation_id)
-            .is_some_and(|prev| prev.run_id != run_id)
-        {
-            pending_map.remove(conversation_id);
-        }
-        if let Some(reply) =
-            retry_same_invocation(&mut pending_map, conversation_id, invocation_num, &run)
-        {
-            return reply;
-        }
-        if invocation_num > 0
-            && pending_map
-                .get(conversation_id)
-                .is_some_and(|prev| prev.invocation_num < invocation_num)
-        {
-            pending_map.remove(conversation_id)
-        } else {
-            None
-        }
-    };
-
-    if invocation_num > 0 {
-        if let Some(prev) = prev_to_ack
-            && !prev.ack.steer_ids.is_empty()
-            && let Err(err) = run.ack_mid_turn(prev.ack).await
-        {
-            warn!(%err, conversation_id, "failed to ACK previous PreInvocation steers");
-        }
-        if let Err(err) = run_bridge.flush_round_before_next_invocation().await {
-            warn!(%err, conversation_id, "fatal error flushing ACP round before PreInvocation");
-            state.pending.lock().await.remove(conversation_id);
-            return json!({ "terminationBehavior": "terminate" });
-        }
-    }
-
-    if run.end_run_requested() {
-        state.pending.lock().await.remove(conversation_id);
-        return json!({ "terminationBehavior": "terminate" });
-    }
-
-    let peeked = run.peek_mid_turn();
-    // Pause the current `session/prompt` before the next model call so queued tool
-    // images/oversized text or image-bearing steers ride a fresh ACP `session/prompt`.
-    if invocation_num > 0 && run_bridge.request_continuation(&peeked) {
-        state.pending.lock().await.remove(conversation_id);
-        return json!({ "terminationBehavior": "terminate" });
-    }
-
-    let setup_dirty = run_bridge.take_setup_dirty();
-    let mut steps = drain_mid_turn_state(
+    let invocation_num = payload_invocation_num(payload);
+    inject_mid_turn(
         state,
+        HookPhase::PreInvocation,
         conversation_id,
+        invocation_num,
         &run,
         run_bridge,
-        &peeked,
-        setup_dirty,
     )
-    .await;
-
-    if let Some(wrap_up) = run.take_budget_wrap_up() {
-        steps.push(system_step(wrap_up));
-    }
-
-    let mut steer_ids = Vec::new();
-    append_text_steers(&peeked.steers, &mut steer_ids, &mut steps);
-
-    if steps.is_empty() && steer_ids.is_empty() {
-        return json!({});
-    }
-
-    state.pending.lock().await.insert(
-        conversation_id.to_owned(),
-        PendingInjection {
-            run_id,
-            invocation_num,
-            ack: MidTurnAck {
-                steer_ids,
-                latch_setup: false,
-                take_deliveries: false,
-            },
-            steps: steps.clone(),
-        },
-    );
-
-    json!({ "injectSteps": steps })
+    .await
 }
 
 async fn handle_post_invocation(
@@ -428,183 +347,192 @@ async fn handle_post_invocation(
     let Some(run) = run_bridge.driver_run() else {
         return json!({});
     };
-    let run_id = run.run_id().to_owned();
-    let invocation_num = payload
+    let invocation_num = payload_invocation_num(payload);
+    inject_mid_turn(
+        state,
+        HookPhase::PostInvocation,
+        conversation_id,
+        invocation_num,
+        &run,
+        run_bridge,
+    )
+    .await
+}
+
+fn payload_invocation_num(payload: &Value) -> u64 {
+    payload
         .get("invocationNum")
         .or_else(|| payload.get("invocation_num"))
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
 
-    // An invocation just finished cleanly: ACK any steps injected for this or an earlier
-    // invocation before peeking for newly arrived steers.
-    let completed = {
-        let mut pending_map = state.pending.lock().await;
-        if pending_map
-            .get(conversation_id)
-            .is_some_and(|prev| prev.run_id == run_id && prev.invocation_num <= invocation_num)
-        {
-            pending_map.remove(conversation_id)
+fn injection_reply(phase: HookPhase, steps: Vec<Value>) -> Value {
+    match phase {
+        HookPhase::PreInvocation => json!({ "injectSteps": steps }),
+        HookPhase::PostInvocation => json!({
+            "injectSteps": steps,
+            "terminationBehavior": "force_continue",
+        }),
+    }
+}
+
+async fn inject_mid_turn(
+    state: &BridgeState,
+    phase: HookPhase,
+    conversation_id: &str,
+    invocation_num: u64,
+    run: &axo::DriverRun,
+    run_bridge: &AcpRunBridge,
+) -> Value {
+    let run_id = run.run_id().to_owned();
+    let allow_continuation = phase == HookPhase::PostInvocation || invocation_num > 0;
+
+    // Inspect/clear the retry cache under a short lock — NEVER hold `state.cached_injections`
+    // across disk I/O (`flush_round_before_next_invocation`, `ack_mid_turn`) so concurrent or
+    // retried hook callbacks cannot stall behind slow journal writes and trip the 2.5s timeout.
+    let cached_steps = {
+        let mut cache = state.cached_injections.lock().await;
+        if let Some(existing) = cache.get(conversation_id) {
+            if existing.run_id == run_id
+                && existing.phase == phase
+                && existing.invocation_num == invocation_num
+            {
+                Some(existing.steps.clone())
+            } else {
+                cache.remove(conversation_id);
+                None
+            }
         } else {
             None
         }
     };
-    if let Some(prev) = completed
-        && !prev.ack.steer_ids.is_empty()
-        && let Err(err) = run.ack_mid_turn(prev.ack).await
-    {
-        warn!(%err, conversation_id, "failed to ACK steers on PostInvocation");
-    }
 
-    if run.end_run_requested() {
-        return json!({ "terminationBehavior": "terminate" });
+    if let Some(steps) = cached_steps {
+        if run.end_run_requested() {
+            state.cached_injections.lock().await.remove(conversation_id);
+            return json!({ "terminationBehavior": "terminate" });
+        }
+        // Keep returning already-ACKed steps even if a late image steer arrived;
+        // the image steer stays queued in InputQueue and triggers continuation on the next hook.
+        return injection_reply(phase, steps);
     }
 
     let peeked = run.peek_mid_turn();
-    if run_bridge.request_continuation(&peeked) {
+    if run.end_run_requested() {
         return json!({ "terminationBehavior": "terminate" });
     }
-    if !has_injectable_mid_turn(&peeked) {
-        return json!({});
-    }
-
-    if let Err(err) = run_bridge.flush_round_before_next_invocation().await {
-        warn!(%err, conversation_id, "fatal error flushing ACP round on PostInvocation");
+    // Pause the current `session/prompt` so queued tool images/oversized text or image-bearing
+    // steers ride a fresh ACP `session/prompt`.
+    if allow_continuation && run_bridge.request_continuation(&peeked) {
         return json!({ "terminationBehavior": "terminate" });
     }
 
     let setup_dirty = run_bridge.take_setup_dirty();
-    let mut steps = drain_mid_turn_state(
-        state,
-        conversation_id,
-        &run,
-        run_bridge,
-        &peeked,
-        setup_dirty,
-    )
-    .await;
-    let mut steer_ids = Vec::new();
-    append_text_steers(&peeked.steers, &mut steer_ids, &mut steps);
-    if steps.is_empty() && steer_ids.is_empty() {
+    if phase == HookPhase::PostInvocation && !has_injectable_mid_turn(&peeked) && !setup_dirty {
         return json!({});
     }
 
-    let next_invocation = invocation_num.saturating_add(1);
-    state.pending.lock().await.insert(
-        conversation_id.to_owned(),
-        PendingInjection {
-            run_id,
-            invocation_num: next_invocation,
-            ack: MidTurnAck {
-                steer_ids,
-                latch_setup: false,
-                take_deliveries: false,
-            },
-            steps: steps.clone(),
-        },
-    );
-
-    // Inject late steers right after the invocation finishes and force continuation in one step,
-    // avoiding a wasted Stop -> generic continue -> PreInvocation round trip.
-    json!({
-        "injectSteps": steps,
-        "terminationBehavior": "force_continue",
-    })
-}
-
-fn retry_same_invocation(
-    pending_map: &mut HashMap<String, PendingInjection>,
-    conversation_id: &str,
-    invocation_num: u64,
-    run: &axo::DriverRun,
-) -> Option<Value> {
-    let existing = pending_map.get_mut(conversation_id)?;
-    if existing.invocation_num != invocation_num {
-        return None;
+    // Flush the previous round before any `ack_mid_turn` so the journal always records
+    // `[round N-1, steer/deliveries/setup, round N]`. On `PostInvocation`, only flush when we are
+    // actually injecting steps with `force_continue` so a normal turn ending leaves the active
+    // round for `finish_turn` (preserving its stop reason and `PromptResponse.usage`).
+    if allow_continuation
+        && let Err(err) = run_bridge.flush_round_before_next_invocation().await
+    {
+        if setup_dirty {
+            run_bridge.set_setup_dirty();
+        }
+        warn!(%err, conversation_id, ?phase, "fatal error flushing ACP round before hook injection");
+        return json!({ "terminationBehavior": "terminate" });
     }
-    if run.end_run_requested() {
-        pending_map.remove(conversation_id);
-        return Some(json!({ "terminationBehavior": "terminate" }));
+
+    // Leave image-bearing steers untouched in InputQueue so the next session/prompt
+    // delivers them with full multimodal blocks.
+    let mut steer_ids = Vec::new();
+    for msg in &peeked.steers {
+        let Some(id) = msg.id.as_ref() else {
+            continue;
+        };
+        if extract_text_only(msg).is_none() || steer_ids.iter().any(|existing| existing == id) {
+            continue;
+        }
+        steer_ids.push(id.clone());
     }
-    let peeked = run.peek_mid_turn();
-    append_text_steers(
-        &peeked.steers,
-        &mut existing.ack.steer_ids,
-        &mut existing.steps,
-    );
-    Some(if existing.steps.is_empty() {
-        json!({})
-    } else {
-        json!({ "injectSteps": existing.steps })
-    })
-}
 
-async fn drain_mid_turn_state(
-    state: &BridgeState,
-    conversation_id: &str,
-    run: &axo::DriverRun,
-    run_bridge: &AcpRunBridge,
-    peeked: &PendingMidTurn,
-    setup_dirty: bool,
-) -> Vec<Value> {
-    let mut steps = Vec::new();
-
-    // Always drain during PreInvocation so passive quiet notes piggyback on the model
-    // invocation that is already about to run without keeping `handle_stop` alive.
-    match run
+    let latch_setup = peeked.has_setup_change || peeked.mode_notice.is_some() || setup_dirty;
+    let acked = match run
         .ack_mid_turn(MidTurnAck {
-            steer_ids: Vec::new(),
-            latch_setup: false,
+            steer_ids,
+            latch_setup,
             take_deliveries: true,
         })
         .await
     {
-        Ok(committed) => {
-            for msg in &committed {
-                if let Some(text) = extract_delivery_text(msg) {
-                    steps.push(system_step(text));
-                }
-            }
-        }
+        Ok(acked) => acked,
         Err(err) => {
-            warn!(%err, conversation_id, "failed to drain mid-turn deliveries");
+            if setup_dirty {
+                run_bridge.set_setup_dirty();
+            }
+            warn!(%err, conversation_id, ?phase, "failed to ACK mid-turn state");
+            return json!({});
+        }
+    };
+
+    let mut steps = Vec::new();
+    for msg in &acked.deliveries {
+        if let Some(text) = extract_delivery_text(msg) {
+            steps.push(system_step(text));
         }
     }
 
-    let latch_setup = peeked.has_setup_change || peeked.mode_notice.is_some() || setup_dirty;
-    if latch_setup {
-        let mut emitted_setup_notice = false;
-        match run
-            .ack_mid_turn(MidTurnAck {
-                steer_ids: Vec::new(),
-                latch_setup: true,
-                take_deliveries: false,
-            })
-            .await
+    let mut emitted_setup_notice = false;
+    for msg in &acked.notices {
+        if let Some(text) = extract_delivery_text(msg) {
+            steps.push(system_step(text));
+            emitted_setup_notice = true;
+        }
+    }
+    if setup_dirty && !emitted_setup_notice {
+        let guidance = run_bridge.guidance(prompt::guidance_options());
+        let tools = run_bridge.tool_catalog_for(DeliveryMode::Push);
+        if let Some(notice) =
+            prompt::render_setup_update(&guidance, &tools, &state.mcp_server_name)
         {
-            Ok(committed) => {
-                for msg in &committed {
-                    if let Some(text) = extract_delivery_text(msg) {
-                        steps.push(system_step(text));
-                        emitted_setup_notice = true;
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(%err, conversation_id, "failed to latch mid-turn setup change");
-            }
+            steps.push(system_step(notice));
         }
-        if setup_dirty && !emitted_setup_notice {
-            let guidance = run_bridge.guidance(prompt::guidance_options());
-            let tools = run_bridge.tool_catalog_for(DeliveryMode::Push);
-            if let Some(notice) =
-                prompt::render_setup_update(&guidance, &tools, &state.mcp_server_name)
-            {
-                steps.push(system_step(notice));
+    }
+
+    if phase == HookPhase::PreInvocation
+        && let Some(wrap_up) = run.take_budget_wrap_up()
+    {
+        steps.push(system_step(wrap_up));
+    }
+
+    for msg in &acked.steers {
+        if let Some(text) = extract_text_only(msg) {
+            match &msg.message {
+                AgentMessage::Custom(_) => steps.push(system_step(text)),
+                _ => steps.push(json!({ "userMessage": text })),
             }
         }
     }
 
-    steps
+    if steps.is_empty() {
+        return json!({});
+    }
+
+    state.cached_injections.lock().await.insert(
+        conversation_id.to_owned(),
+        CachedInjection {
+            run_id,
+            phase,
+            invocation_num,
+            steps: steps.clone(),
+        },
+    );
+
+    injection_reply(phase, steps)
 }
 
 async fn handle_stop(
@@ -616,7 +544,6 @@ async fn handle_stop(
     let Some(run) = run_bridge.driver_run() else {
         return json!({});
     };
-    let run_id = run.run_id().to_owned();
 
     let termination_reason = payload
         .get("terminationReason")
@@ -634,15 +561,7 @@ async fn handle_stop(
         "ERROR" | "USER_CANCELED" | "USER_CANCELLED" | "CANCELLED" | "CANCELED" | "ABORTED"
     );
 
-    let prev = state.pending.lock().await.remove(conversation_id);
-    if !failed_or_cancelled
-        && let Some(prev) = prev
-        && prev.run_id == run_id
-        && !prev.ack.steer_ids.is_empty()
-        && let Err(err) = run.ack_mid_turn(prev.ack).await
-    {
-        warn!(%err, conversation_id, "failed to ACK pending mid-turn steers on Stop");
-    }
+    state.cached_injections.lock().await.remove(conversation_id);
 
     if failed_or_cancelled
         || termination_reason == "TERMINAL_CUSTOM_HOOK"
@@ -668,31 +587,6 @@ async fn handle_stop(
     }
 
     json!({})
-}
-
-fn append_text_steers(
-    steers: &[QueuedMessage],
-    steer_ids: &mut Vec<String>,
-    steps: &mut Vec<Value>,
-) {
-    for msg in steers {
-        let Some(id) = msg.id.as_ref() else {
-            continue;
-        };
-        if steer_ids.iter().any(|existing| existing == id) {
-            continue;
-        }
-        // Leave image-bearing steers untouched in InputQueue so the next session/prompt
-        // delivers them with full multimodal blocks.
-        let Some(text) = extract_text_only(msg) else {
-            continue;
-        };
-        steer_ids.push(id.clone());
-        match &msg.message {
-            AgentMessage::Custom(_) => steps.push(system_step(text)),
-            _ => steps.push(json!({ "userMessage": text })),
-        }
-    }
 }
 
 fn has_injectable_mid_turn(pending: &PendingMidTurn) -> bool {

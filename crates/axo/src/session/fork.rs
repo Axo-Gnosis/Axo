@@ -282,6 +282,7 @@ impl Session {
             inherited: Arc::new(inherited),
             layers,
             merged: None,
+            initial_backend: current_backend.clone(),
             backend: current_backend,
             driver_factory,
             driver_launch,
@@ -389,7 +390,7 @@ type PreparedFork = (
 );
 
 /// Whether `entry` advances the conversation state after an entry on the active path.
-fn advances_conversation(entry: &Entry) -> bool {
+pub(super) fn advances_conversation(entry: &Entry) -> bool {
     matches!(
         entry,
         Entry::Message { message, .. } if !matches!(message, AgentMessage::Llm(Message::System(_)))
@@ -397,7 +398,6 @@ fn advances_conversation(entry: &Entry) -> bool {
         entry,
         Entry::CustomMessage { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::HostToolCall { .. }
             | Entry::FileRestore { .. }
             | Entry::ContextEdit { .. }
@@ -407,9 +407,9 @@ fn advances_conversation(entry: &Entry) -> bool {
 }
 
 /// Returns the `driver_checkpoint` of the last completed assistant message on `entries`,
-/// provided no user message, custom message, context edit, backend switch, compaction, or
-/// branch summary appears after it.
-fn native_checkpoint_for_path(entries: &[SeqEntry]) -> Option<&Value> {
+/// provided no user message, custom message, context edit, backend switch, or compaction
+/// appears after it.
+pub(super) fn native_checkpoint_for_path(entries: &[SeqEntry]) -> Option<&Value> {
     let (pos, assistant, checkpoint) =
         entries
             .iter()
@@ -438,8 +438,7 @@ fn native_checkpoint_for_path(entries: &[SeqEntry]) -> Option<&Value> {
             | Entry::CustomMessage { .. }
             | Entry::ContextEdit { .. }
             | Entry::BackendChange { .. }
-            | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. } => return None,
+            | Entry::Compaction { .. } => return None,
             _ => {}
         }
     }

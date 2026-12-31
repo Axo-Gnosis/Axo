@@ -691,6 +691,7 @@ impl SessionHooks {
                         ..Default::default()
                     },
                     merged: None,
+                    initial_backend: backend.clone(),
                     backend,
                     driver_factory,
                     driver_launch: crate::session::DriverLaunch::Create,

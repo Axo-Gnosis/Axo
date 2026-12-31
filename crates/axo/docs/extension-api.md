@@ -77,7 +77,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | live |  | Takes a snapshot of the current live session state. |
 | compact | focus? | Summarizes eligible history without submitting an ordinary user turn; focus tells the summary what to prioritize (blank focus counts as none). |
 | shake | mode | Removes eligible blocks into recoverable session artifacts, without model calls. |
-| navigate | target?, options | Moves the session's position to target (None = before the first entry). Without options.summarize this appends a leaf entry; with it, the abandoned branch is summarized first (steered by options.focus) and a branch_summary entry at target replaces the leaf. The next prompt continues from there with the live model and thinking level, recorded on the branch when it implies others. |
+| navigate | target? | Moves the session's position to target (None = before the first entry) by appending a leaf entry. The next prompt continues from there with the live model and thinking level, recorded on the branch when it implies others. |
 | setMode | name? | Selects a root-session mode; its instructions, limits and model apply from the next request, immediately when no run is active. |
 | mode |  | The selected mode, including a selection waiting for the next request boundary. |
 | setup |  | The selected setup and the one requests run with. |

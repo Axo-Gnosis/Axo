@@ -26,8 +26,7 @@ use crate::input::{Prepared, PromptInput, PromptPart, SavedFiles, prepare, rende
 use crate::jobs::child::TURN_BUDGET;
 use crate::jobs::{JOB_RESULT, JobHost};
 use crate::store::{
-    self, BRANCH_SUMMARY_TYPE, COMPACTION_SUMMARY_TYPE, ChangeCause, Entry, SeqEntry,
-    SubmissionKind, SubmittedCustom,
+    self, COMPACTION_SUMMARY_TYPE, ChangeCause, Entry, SeqEntry, SubmissionKind, SubmittedCustom,
 };
 use crate::tools::output::YIELD_NUDGE;
 
@@ -183,14 +182,13 @@ pub(crate) const COORDINATION_FYI: &str = "axo_coordination_fyi";
 
 /// Custom types the engine writes or reads with special meaning; a host message
 /// using one would be mistaken for the engine's own.
-const RESERVED_CUSTOM_TYPES: [&str; 8] = [
+const RESERVED_CUSTOM_TYPES: [&str; 7] = [
     super::surface::TOOL_CATALOG,
     super::modes::MODE_NOTICE,
     JOB_RESULT,
     TURN_BUDGET,
     YIELD_NUDGE,
     COMPACTION_SUMMARY_TYPE,
-    BRANCH_SUMMARY_TYPE,
     COORDINATION_FYI,
 ];
 

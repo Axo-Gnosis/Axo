@@ -5,7 +5,7 @@ use std::process::Command;
 use axo::tools::FileLedger;
 use axo::{
     ChangeAnchor, ChangeOutcome, ChangeScope, ChangeSource, CommandExit, Entry, EntryId, Error,
-    ExpectedDisk, NavigateOptions, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget,
+    ExpectedDisk, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget,
     SessionEvent,
 };
 use axo_agent::AgentMessage;
@@ -1198,10 +1198,7 @@ async fn background_command_files_follow_the_starting_call() {
 
     // Move off the branch that started the command, then let it finish: its end is
     // journaled after `run1_end` and on the other branch.
-    session
-        .navigate(Some(run0_end.clone()), NavigateOptions::default())
-        .await
-        .unwrap();
+    session.navigate(Some(run0_end.clone())).await.unwrap();
     std::fs::write(&go, "").unwrap();
     entry(
         &session,
@@ -1336,10 +1333,7 @@ async fn range_navigate_and_fork_in_tree_collect() {
 
     // Navigating back abandons Run 2: b.txt and the child work it caused (extra.txt) leave
     // Session scope; both Run 1 contributions stay.
-    parent
-        .navigate(Some(run1_end_id), NavigateOptions::default())
-        .await
-        .unwrap();
+    parent.navigate(Some(run1_end_id)).await.unwrap();
     let after_nav = parent.collect_changes(ChangeScope::Session).await.unwrap();
     assert_eq!(names(&after_nav), ["shared.txt"]);
     let ids = contributors(&after_nav);

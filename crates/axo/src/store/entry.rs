@@ -497,22 +497,6 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         system_message: Option<SystemMessage>,
     },
-    BranchSummary {
-        #[serde(flatten)]
-        base: EntryBase,
-        /// The abandoned leaf's id, or `"root"`.
-        from_id: String,
-        summary: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        details: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<Usage>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from_hook: Option<bool>,
-        /// The user's focus for the summary.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        focus: Option<String>,
-    },
     /// Host state; never in context.
     Custom {
         #[serde(flatten)]
@@ -837,7 +821,6 @@ impl Entry {
             | Entry::ModeChange { .. }
             | Entry::Usage { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
             | Entry::ScriptStore { .. }
             | Entry::CustomMessage { .. }
@@ -871,7 +854,7 @@ impl Entry {
                 ..
             } => Some(&message.usage),
             Self::Usage { usage, .. } | Self::Side { usage, .. } => Some(usage),
-            Self::Compaction { usage, .. } | Self::BranchSummary { usage, .. } => usage.as_ref(),
+            Self::Compaction { usage, .. } => usage.as_ref(),
             _ => None,
         }
     }
@@ -911,7 +894,6 @@ impl Entry {
             | Entry::ModeChange { .. }
             | Entry::Usage { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
             | Entry::ScriptStore { .. }
             | Entry::CustomMessage { .. }
@@ -958,7 +940,6 @@ impl Entry {
             | Entry::ModeChange { .. }
             | Entry::Usage { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
             | Entry::ScriptStore { .. }
             | Entry::CustomMessage { .. }
@@ -998,7 +979,6 @@ impl Entry {
             | Entry::ModeChange { .. }
             | Entry::Usage { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
             | Entry::ScriptStore { .. }
             | Entry::ContextEdit { .. }
@@ -1051,7 +1031,6 @@ impl Entry {
             | Entry::ModeChange { .. }
             | Entry::Usage { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
             | Entry::ScriptStore { .. }
             | Entry::CustomMessage { .. }
@@ -1084,7 +1063,6 @@ impl Entry {
             Entry::Leaf { .. }
                 | Entry::ContextEdit { .. }
                 | Entry::Compaction { .. }
-                | Entry::BranchSummary { .. }
         )
     }
 
@@ -1100,7 +1078,6 @@ impl Entry {
             | Entry::ModeChange { base, .. }
             | Entry::Usage { base, .. }
             | Entry::Compaction { base, .. }
-            | Entry::BranchSummary { base, .. }
             | Entry::Custom { base, .. }
             | Entry::ScriptStore { base, .. }
             | Entry::CustomMessage { base, .. }
@@ -1139,7 +1116,6 @@ impl Entry {
             | Entry::ModeChange { base, .. }
             | Entry::Usage { base, .. }
             | Entry::Compaction { base, .. }
-            | Entry::BranchSummary { base, .. }
             | Entry::Custom { base, .. }
             | Entry::ScriptStore { base, .. }
             | Entry::CustomMessage { base, .. }

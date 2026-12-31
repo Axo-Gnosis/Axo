@@ -47,8 +47,6 @@ pub(crate) struct SummaryPrompts {
     update: String,
     /// `COMPACTION_SPLIT_TURN.md`: the summarized start of a turn whose rest is kept.
     split_turn: String,
-    /// `BRANCH_SUMMARY.md`: an abandoned branch.
-    branch: String,
 }
 
 impl SummaryPrompts {
@@ -75,10 +73,6 @@ impl SummaryPrompts {
             split_turn: load(
                 "COMPACTION_SPLIT_TURN",
                 include_str!("../../prompts/COMPACTION_SPLIT_TURN.md"),
-            ),
-            branch: load(
-                "BRANCH_SUMMARY",
-                include_str!("../../prompts/BRANCH_SUMMARY.md"),
             ),
         };
         (prompts, diagnostics)
@@ -501,23 +495,4 @@ pub(crate) async fn generate(
         });
     }
     Ok(combined)
-}
-
-#[allow(
-    clippy::result_large_err,
-    reason = "Failures retain billable usage inline; boxing adds an unnecessary allocation"
-)]
-pub(crate) async fn branch(
-    context: &SummaryContext<'_>,
-    messages: &[AgentMessage],
-    replaced_tokens: u64,
-    focus: Option<&str>,
-    cancel: &CancellationToken,
-) -> Result<GeneratedSummary, SummaryFailure> {
-    let prompt = separate_prompt(
-        &lowered(messages),
-        None,
-        &with_focus(&context.prompts.branch, focus),
-    );
-    separate(context, prompt, replaced_tokens, cancel).await
 }

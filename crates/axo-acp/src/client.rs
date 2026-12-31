@@ -21,8 +21,9 @@ use agent_client_protocol_schema::{
 use async_trait::async_trait;
 use axo::exec::host::{ExecSpec, Process, find_on_path};
 use axo::{
-    DeliveryMode, DriverAnswer, DriverInitContext, DriverModel, DriverRun, DriverSideRequest,
-    EnvMap, GuidanceOptions, MidTurnAck, RunCancel, SessionCapabilities, SessionDriver,
+    DeliveryMode, DriverAnswer, DriverInitContext, DriverModel, DriverNavigateMode,
+    DriverNavigateOutcome, DriverNavigateRequest, DriverRun, DriverSideRequest, EnvMap,
+    GuidanceOptions, MidTurnAck, RunCancel, SessionCapabilities, SessionDriver,
     SessionDriverFactory, SessionEvent, SessionGuidance, SessionToolInfo,
 };
 use axo_agent::{CancelReason, QueuedMessage, RunOutcome, ToolOutput};
@@ -59,6 +60,7 @@ const CANCEL_WAIT_USER: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_SHUTDOWN: Duration = Duration::from_millis(250);
 const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
 const JSONRPC_INVALID_PARAMS: i32 = -32602;
+const JSONRPC_INTERNAL_ERROR: i32 = -32603;
 
 /// Serializable resume state persisted in `Entry::DriverState.state` (NEVER secrets/tokens).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +343,8 @@ pub struct AcpDriver {
     session_cwd_override: Option<PathBuf>,
     capabilities: SessionCapabilities,
     supports_fork: bool,
+    supports_resume: bool,
+    supports_load: bool,
     supports_close: bool,
     supports_image: bool,
     config: Arc<Mutex<ConfigSnapshot>>,
@@ -352,6 +356,8 @@ pub struct AcpDriver {
     last_dispatched: Mutex<Option<String>>,
     /// Persisted as `AcpSavedState::needs_seed`; consumed by the next non-empty `run`.
     needs_seed: AtomicBool,
+    /// Set when a user cancel's prompt RPC failed to settle within grace period.
+    cancel_unsettled: AtomicBool,
     /// Protected by `tokio::sync::Mutex` for ordered async teardown in `shutdown()`.
     runtime: tokio::sync::Mutex<Option<LiveRuntime>>,
     /// Held separately so synchronous `Drop` kills the container even if `shutdown()` is skipped.
@@ -576,6 +582,8 @@ impl AcpDriver {
             session_cwd_override,
             capabilities,
             supports_fork,
+            supports_resume,
+            supports_load,
             supports_close,
             supports_image,
             config,
@@ -586,6 +594,7 @@ impl AcpDriver {
             hook_bridge,
             last_dispatched: Mutex::new(None),
             needs_seed: AtomicBool::new(needs_seed),
+            cancel_unsettled: AtomicBool::new(false),
             runtime: tokio::sync::Mutex::new(None),
             process: Mutex::new(res.process.take()),
         };
@@ -651,36 +660,44 @@ impl AcpDriver {
         consumer
     }
 
-    /// Best-effort teardown of one external conversation `axo` no longer uses: drops its router
-    /// entry and hook-bridge registration, sends `session/close`, and asks the adapter to
-    /// discard it.
-    async fn retire_session(&self, session_id: &str) {
+    /// Unregisters and best-effort closes `session_id` without deleting it on disk.
+    async fn detach_session(&self, session_id: &str) {
         self.connection.unregister_session(session_id);
         if self.supports_close {
             close_session(&self.connection, session_id, CLOSE_RPC_TIMEOUT).await;
-        }
-        if let Err(err) = self.adapter.discard_session(session_id).await {
-            warn!(%err, session_id, "failed to discard external ACP session");
         }
         if let Some(hb) = &self.hook_bridge {
             hb.unregister_conversation(session_id);
         }
     }
 
-    /// Configures the fresh conversation `new_id` and swaps it in as the main conversation,
-    /// armed for the compacted-context seed. Returns the replaced id. On error nothing was
-    /// swapped and `new_id` is still the caller's to retire.
+    /// Best-effort teardown of one external conversation `axo` no longer uses: drops its router
+    /// entry and hook-bridge registration, sends `session/close`, and asks the adapter to
+    /// discard it.
+    async fn retire_session(&self, session_id: &str) {
+        self.detach_session(session_id).await;
+        if let Err(err) = self.adapter.discard_session(session_id).await {
+            warn!(%err, session_id, "failed to discard external ACP session");
+        }
+    }
+
+    /// Configures `next_identity.acp_session_id` and swaps it in as the main conversation,
+    /// preserving `next_identity.lineage_id` and setting `needs_seed` explicitly. Returns the
+    /// replaced session id. On error nothing was swapped and the new id is still the caller's
+    /// to detach or retire.
     async fn adopt_session(
         &self,
-        new_id: &str,
+        next_identity: SessionIdentity,
         mut new_config: ConfigSnapshot,
         want_model: Option<&str>,
         want_thinking: Option<ThinkingLevel>,
+        needs_seed: bool,
     ) -> Result<String, axo::Error> {
+        let new_id = next_identity.acp_session_id.clone();
         apply_wanted_config(
             &self.connection,
             self.adapter.as_ref(),
-            new_id,
+            &new_id,
             &mut new_config,
             want_model,
             want_thinking,
@@ -693,21 +710,18 @@ impl AcpDriver {
         let (old_id, old_consumer) = {
             let mut live_guard = self.runtime.lock().await;
             let live = live_guard.as_mut().ok_or(axo::Error::SessionClosed)?;
-            let consumer = self.attach_main(new_id);
+            let consumer = self.attach_main(&new_id);
             *self.config.lock().unwrap_or_else(PoisonError::into_inner) = new_config;
             let old_id = {
                 let mut identity = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
-                identity.lineage_id = new_id.to_owned();
-                std::mem::replace(&mut identity.acp_session_id, new_id.to_owned())
+                std::mem::replace(&mut *identity, next_identity).acp_session_id
             };
             *self
                 .last_dispatched
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-            self.needs_seed.store(
-                !self.adapter.seeds_context_in_session_meta(),
-                Ordering::Release,
-            );
+            self.needs_seed.store(needs_seed, Ordering::Release);
+            self.cancel_unsettled.store(false, Ordering::Release);
             (old_id, live.main_consumer.replace(consumer))
         };
         if let Some(old_task) = old_consumer {
@@ -759,14 +773,16 @@ impl AcpDriver {
         target_cwd: &Path,
         identity: SessionIdentity,
         meta: Option<Meta>,
-        fallback_on_invalid_params: bool,
+        fallback_on_checkpoint_error: bool,
+        mcp_servers: Vec<McpServer>,
+        config_out: Option<&mut ConfigSnapshot>,
     ) -> Result<Option<Value>, axo::Error> {
         let cwd = self
             .session_cwd_override
             .clone()
             .unwrap_or_else(|| target_cwd.to_path_buf());
         let req = ForkSessionRequest::new(identity.acp_session_id, cwd)
-            .mcp_servers(Vec::new())
+            .mcp_servers(mcp_servers)
             .meta(meta);
         let res: ForkSessionResponse = match self
             .connection
@@ -774,19 +790,27 @@ impl AcpDriver {
             .await
         {
             Ok(res) => res,
-            Err(Error::Rpc {
-                code: JSONRPC_INVALID_PARAMS,
-                message,
-                ..
-            }) if fallback_on_invalid_params => {
+            Err(Error::Rpc { code, message, .. })
+                if fallback_on_checkpoint_error
+                    && matches!(code, JSONRPC_INVALID_PARAMS | JSONRPC_INTERNAL_ERROR) =>
+            {
+                // agy 1.6.4 returns -32603 ("read 0 of its 960 steps") on stale/corrupt
+                // checkpoints; -32601 (method not found) and -32000..-32099 (auth/quota)
+                // must remain fatal.
                 warn!(
+                    code,
                     %message,
-                    "ACP session/fork rejected checkpoint ({JSONRPC_INVALID_PARAMS}); falling back to seeded fork"
+                    "session/fork rejected checkpoint; falling back to seeded session"
                 );
                 return Ok(None);
             }
             Err(err) => return Err(err.into_axo()),
         };
+        if let Some(cfg) = config_out
+            && let Some(opts) = &res.config_options
+        {
+            cfg.apply_options(self.adapter.as_ref(), opts);
+        }
         let saved = AcpSavedState {
             acp_session_id: res.session_id.0.to_string(),
             lineage_id: Some(identity.lineage_id),
@@ -796,6 +820,55 @@ impl AcpDriver {
         serde_json::to_value(saved)
             .map(Some)
             .map_err(|err| Error::Json(err).into_axo())
+    }
+
+    fn prepare_fork_meta(
+        &self,
+        checkpoint: &Value,
+        target_identity: &SessionIdentity,
+    ) -> Option<Meta> {
+        if !self.supports_fork {
+            return None;
+        }
+        let cp = serde_json::from_value::<AcpForkCheckpoint>(checkpoint.clone()).ok()?;
+        if cp.lineage != target_identity.lineage_id {
+            return None;
+        }
+        self.adapter
+            .session_fork_meta(&cp.message_id, &self.agent_info)
+            .and_then(value_to_meta)
+    }
+
+    async fn open_fresh_session(
+        &self,
+        req: &mut DriverNavigateRequest,
+        fresh_cwd: &Path,
+        config: &mut ConfigSnapshot,
+    ) -> Result<(SessionIdentity, bool, bool), axo::Error> {
+        let seed = req.take_history_seed();
+        let was_seeded = req.has_history && seed.is_some();
+        let seed_cx = self.cx.with_explicit_seed(seed);
+        *config = ConfigSnapshot::initial(self.adapter.as_ref());
+        let new_id = new_session(
+            &self.connection,
+            self.adapter.as_ref(),
+            &seed_cx,
+            &self.agent_info,
+            fresh_cwd,
+            self.mcp_servers.clone(),
+            config,
+        )
+        .await
+        .map_err(Error::into_axo)?;
+        let needs_seed = req.has_history && !self.adapter.seeds_context_in_session_meta();
+        Ok((
+            SessionIdentity {
+                lineage_id: new_id.clone(),
+                acp_session_id: new_id,
+            },
+            needs_seed,
+            was_seeded,
+        ))
     }
 
     async fn apply_side_config(
@@ -1067,7 +1140,10 @@ impl SessionDriver for AcpDriver {
                         .finish_turn(map_stop_reason(stop_reason), prompt_usage)
                         .await
                     {
-                        Ok(()) => Ok(RunOutcome::Done),
+                        Ok(()) => {
+                            self.cancel_unsettled.store(false, Ordering::Release);
+                            Ok(RunOutcome::Done)
+                        }
                         Err(err) => Err(err),
                     };
                 }
@@ -1115,7 +1191,10 @@ impl SessionDriver for AcpDriver {
                         CancelReason::User => CANCEL_WAIT_USER,
                         CancelReason::Shutdown => CANCEL_WAIT_SHUTDOWN,
                     };
-                    let _ = tokio::time::timeout(grace, &mut prompt_fut).await;
+                    let waited = tokio::time::timeout(grace, &mut prompt_fut).await;
+                    if reason == CancelReason::User && waited.is_err() {
+                        self.cancel_unsettled.store(true, Ordering::Release);
+                    }
                     self.connection.barrier(&session_id).await;
                     break self.abort_run(&run, reason).await;
                 }
@@ -1223,12 +1302,204 @@ impl SessionDriver for AcpDriver {
         Ok(applied)
     }
 
+    fn state_conversation_id<'a>(&self, state: &'a Value) -> Option<&'a str> {
+        state.get("acpSessionId").and_then(Value::as_str)
+    }
+
+    async fn navigate(
+        &self,
+        mut req: DriverNavigateRequest,
+    ) -> Result<DriverNavigateOutcome, axo::Error> {
+        let (want_model, want_thinking) = {
+            let cfg = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                cfg.current_model.as_ref().map(|m| m.id.clone()),
+                cfg.current_thinking,
+            )
+        };
+        let old_id = self.current_session_id();
+        let fresh_cwd = self
+            .session_cwd_override
+            .clone()
+            .unwrap_or_else(|| req.target_cwd.clone());
+        let mut new_config = ConfigSnapshot::initial(self.adapter.as_ref());
+        let mut fallback_notice = None;
+        let mut created_or_forked = false;
+        let needs_seed;
+
+        let mode = std::mem::replace(&mut req.mode, DriverNavigateMode::Fresh);
+        let next_identity = match mode {
+            DriverNavigateMode::Resume { state } => {
+                let resume_target = serde_json::from_value::<AcpSavedState>(state).ok();
+                let unsettled_same_session = resume_target.as_ref().is_some_and(|saved| {
+                    saved.acp_session_id == old_id
+                        && self.cancel_unsettled.load(Ordering::Acquire)
+                });
+                let resumed = if let Some(saved) = resume_target.as_ref()
+                    && !unsettled_same_session
+                {
+                    let resume_cwd = self
+                        .session_cwd_override
+                        .clone()
+                        .or_else(|| saved.session_cwd.clone())
+                        .unwrap_or_else(|| req.target_cwd.clone());
+                    let resume_cx = self.cx.with_explicit_seed(None);
+                    try_resume_or_load_session(
+                        &self.connection,
+                        self.adapter.as_ref(),
+                        &resume_cx,
+                        &self.agent_info,
+                        &resume_cwd,
+                        self.mcp_servers.clone(),
+                        saved,
+                        self.supports_resume,
+                        self.supports_load,
+                        &mut new_config,
+                    )
+                    .await
+                    .map_err(Error::into_axo)?
+                } else {
+                    None
+                };
+
+                if let (Some(saved), Some(resumed_id)) = (resume_target, resumed) {
+                    needs_seed = saved.needs_seed;
+                    SessionIdentity {
+                        lineage_id: saved.lineage_id.unwrap_or_else(|| resumed_id.clone()),
+                        acp_session_id: resumed_id,
+                    }
+                } else {
+                    let (identity, fresh_needs_seed, was_seeded) = self
+                        .open_fresh_session(&mut req, &fresh_cwd, &mut new_config)
+                        .await?;
+                    created_or_forked = true;
+                    needs_seed = fresh_needs_seed;
+                    let suffix = if was_seeded {
+                        "started a fresh session seeded from conversation history."
+                    } else {
+                        "started a fresh session."
+                    };
+                    let reason = if unsettled_same_session {
+                        format!(
+                            "Previous {} conversation had an unsettled cancel",
+                            self.adapter.display_name()
+                        )
+                    } else {
+                        format!(
+                            "Previous {} conversation could not be found on disk",
+                            self.adapter.display_name()
+                        )
+                    };
+                    fallback_notice = Some(format!("{reason}; {suffix}"));
+                    identity
+                }
+            }
+            DriverNavigateMode::ForkAt { checkpoint, state } => {
+                let fork_source_identity = state
+                    .and_then(|s| serde_json::from_value::<AcpSavedState>(s).ok())
+                    .map(|saved| SessionIdentity {
+                        lineage_id: saved
+                            .lineage_id
+                            .unwrap_or_else(|| saved.acp_session_id.clone()),
+                        acp_session_id: saved.acp_session_id,
+                    })
+                    .unwrap_or_else(|| self.current_identity());
+                let fork_meta = self.prepare_fork_meta(&checkpoint, &fork_source_identity);
+                let forked = if let Some(meta) = fork_meta {
+                    self.fork_session(
+                        &req.target_cwd,
+                        fork_source_identity,
+                        Some(meta),
+                        true,
+                        self.mcp_servers.clone(),
+                        Some(&mut new_config),
+                    )
+                    .await?
+                    .and_then(|val| serde_json::from_value::<AcpSavedState>(val).ok())
+                } else {
+                    None
+                };
+
+                if let Some(saved) = forked {
+                    created_or_forked = true;
+                    needs_seed = false;
+                    SessionIdentity {
+                        lineage_id: saved
+                            .lineage_id
+                            .unwrap_or_else(|| saved.acp_session_id.clone()),
+                        acp_session_id: saved.acp_session_id,
+                    }
+                } else {
+                    let (identity, fresh_needs_seed, was_seeded) = self
+                        .open_fresh_session(&mut req, &fresh_cwd, &mut new_config)
+                        .await?;
+                    created_or_forked = true;
+                    needs_seed = fresh_needs_seed;
+                    let suffix = if was_seeded {
+                        "started a fresh session seeded from conversation history."
+                    } else {
+                        "started a fresh session."
+                    };
+                    fallback_notice = Some(format!(
+                        "Could not fork {} conversation at that checkpoint; {suffix}",
+                        self.adapter.display_name()
+                    ));
+                    identity
+                }
+            }
+            DriverNavigateMode::Fresh => {
+                let (identity, fresh_needs_seed, _) = self
+                    .open_fresh_session(&mut req, &fresh_cwd, &mut new_config)
+                    .await?;
+                created_or_forked = true;
+                needs_seed = fresh_needs_seed;
+                identity
+            }
+        };
+
+        let new_id = next_identity.acp_session_id.clone();
+        let replaced_id = match self
+            .adopt_session(
+                next_identity,
+                new_config,
+                want_model.as_deref(),
+                want_thinking,
+                needs_seed,
+            )
+            .await
+        {
+            Ok(replaced_id) => replaced_id,
+            Err(err) => {
+                if created_or_forked {
+                    self.retire_session(&new_id).await;
+                } else if new_id != old_id {
+                    self.detach_session(&new_id).await;
+                }
+                return Err(err);
+            }
+        };
+        if replaced_id != new_id {
+            self.detach_session(&replaced_id).await;
+        }
+        Ok(DriverNavigateOutcome {
+            state: Some(self.saved_state_value()),
+            fallback_notice,
+        })
+    }
+
     async fn fork_leaf(&self, target_cwd: &Path) -> Result<Option<Value>, axo::Error> {
         if !self.supports_fork {
             return Ok(None);
         }
-        self.fork_session(target_cwd, self.current_identity(), None, false)
-            .await
+        self.fork_session(
+            target_cwd,
+            self.current_identity(),
+            None,
+            false,
+            Vec::new(),
+            None,
+        )
+        .await
     }
 
     async fn fork_at(
@@ -1236,24 +1507,11 @@ impl SessionDriver for AcpDriver {
         checkpoint: &Value,
         target_cwd: &Path,
     ) -> Result<Option<Value>, axo::Error> {
-        if !self.supports_fork {
-            return Ok(None);
-        }
-        let Ok(cp) = serde_json::from_value::<AcpForkCheckpoint>(checkpoint.clone()) else {
-            return Ok(None);
-        };
         let identity = self.current_identity();
-        if cp.lineage != identity.lineage_id {
-            return Ok(None);
-        }
-        let Some(meta) = self
-            .adapter
-            .session_fork_meta(&cp.message_id, &self.agent_info)
-            .and_then(value_to_meta)
-        else {
+        let Some(meta) = self.prepare_fork_meta(checkpoint, &identity) else {
             return Ok(None);
         };
-        self.fork_session(target_cwd, identity, Some(meta), true)
+        self.fork_session(target_cwd, identity, Some(meta), true, Vec::new(), None)
             .await
     }
 
@@ -1439,7 +1697,16 @@ impl SessionDriver for AcpDriver {
         .map_err(Error::into_axo)?;
 
         let old_id = match self
-            .adopt_session(&new_id, new_config, want_model.as_deref(), want_thinking)
+            .adopt_session(
+                SessionIdentity {
+                    acp_session_id: new_id.clone(),
+                    lineage_id: new_id.clone(),
+                },
+                new_config,
+                want_model.as_deref(),
+                want_thinking,
+                !self.adapter.seeds_context_in_session_meta(),
+            )
             .await
         {
             Ok(old_id) => old_id,
@@ -1664,6 +1931,102 @@ fn is_missing_session_error(err: &Error) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn try_resume_or_load_session(
+    connection: &AcpConnection,
+    adapter: &dyn AcpAdapter,
+    cx: &DriverInitContext,
+    agent_info: &AgentVersionInfo,
+    session_cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+    saved: &AcpSavedState,
+    supports_resume: bool,
+    supports_load: bool,
+    config_snapshot: &mut ConfigSnapshot,
+) -> Result<Option<String>, Error> {
+    let resume_meta = adapter
+        .session_resume_meta(cx, agent_info)
+        .and_then(value_to_meta);
+    let mut try_load = !supports_resume && supports_load;
+
+    if supports_resume {
+        let req =
+            ResumeSessionRequest::new(saved.acp_session_id.clone(), session_cwd.to_path_buf())
+                .mcp_servers(mcp_servers.clone())
+                .meta(resume_meta.clone());
+        match connection
+            .request_with_timeout::<_, ResumeSessionResponse>(
+                "session/resume",
+                &req,
+                CONTROL_RPC_TIMEOUT,
+                Some(cx.cancel()),
+            )
+            .await
+        {
+            Ok(res) => {
+                adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
+                if let Some(opts) = &res.config_options {
+                    config_snapshot.apply_options(adapter, opts);
+                }
+                return Ok(Some(saved.acp_session_id.clone()));
+            }
+            Err(Error::Rpc {
+                code: JSONRPC_METHOD_NOT_FOUND,
+                ..
+            }) if supports_load => {
+                try_load = true;
+            }
+            Err(err) if is_missing_session_error(&err) => {
+                warn!(
+                    %err,
+                    session_id = %saved.acp_session_id,
+                    "ACP session/resume reported missing conversation; starting fresh seeded session"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        }
+    }
+
+    if try_load {
+        let req = LoadSessionRequest::new(saved.acp_session_id.clone(), session_cwd.to_path_buf())
+            .mcp_servers(mcp_servers)
+            .meta(resume_meta);
+        match connection
+            .request_with_timeout::<_, LoadSessionResponse>(
+                "session/load",
+                &req,
+                CONTROL_RPC_TIMEOUT,
+                Some(cx.cancel()),
+            )
+            .await
+        {
+            Ok(res) => {
+                adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
+                if let Some(opts) = &res.config_options {
+                    config_snapshot.apply_options(adapter, opts);
+                }
+                return Ok(Some(saved.acp_session_id.clone()));
+            }
+            Err(err) if is_missing_session_error(&err) => {
+                warn!(
+                    %err,
+                    session_id = %saved.acp_session_id,
+                    "ACP session/load reported missing conversation; starting fresh seeded session"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_or_resume_session(
     connection: &AcpConnection,
     adapter: &dyn AcpAdapter,
@@ -1677,86 +2040,25 @@ async fn open_or_resume_session(
     config_snapshot: &mut ConfigSnapshot,
 ) -> Result<(String, bool), Error> {
     let mut replaced_missing_session = false;
-    if let Some(saved) = parsed_saved {
-        let resume_meta = adapter
-            .session_resume_meta(cx, agent_info)
-            .and_then(value_to_meta);
-        let mut try_load = !supports_resume && supports_load;
-
-        if supports_resume {
-            let req =
-                ResumeSessionRequest::new(saved.acp_session_id.clone(), session_cwd.to_path_buf())
-                    .mcp_servers(mcp_servers.clone())
-                    .meta(resume_meta.clone());
-            match connection
-                .request_with_timeout::<_, ResumeSessionResponse>(
-                    "session/resume",
-                    &req,
-                    CONTROL_RPC_TIMEOUT,
-                    Some(cx.cancel()),
-                )
-                .await
-            {
-                Ok(res) => {
-                    adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
-                    if let Some(opts) = &res.config_options {
-                        config_snapshot.apply_options(adapter, opts);
-                    }
-                    return Ok((saved.acp_session_id.clone(), true));
-                }
-                Err(Error::Rpc {
-                    code: JSONRPC_METHOD_NOT_FOUND,
-                    ..
-                }) if supports_load => {
-                    try_load = true;
-                }
-                Err(err) if is_missing_session_error(&err) => {
-                    warn!(
-                        %err,
-                        session_id = %saved.acp_session_id,
-                        "ACP session/resume reported missing conversation; starting fresh seeded session"
-                    );
-                    replaced_missing_session = true;
-                }
-                Err(err) => {
-                    return Err(err);
-                }
-            }
-        }
-
-        if try_load {
-            let req =
-                LoadSessionRequest::new(saved.acp_session_id.clone(), session_cwd.to_path_buf())
-                    .mcp_servers(mcp_servers.clone())
-                    .meta(resume_meta);
-            match connection
-                .request_with_timeout::<_, LoadSessionResponse>(
-                    "session/load",
-                    &req,
-                    CONTROL_RPC_TIMEOUT,
-                    Some(cx.cancel()),
-                )
-                .await
-            {
-                Ok(res) => {
-                    adapter.on_session_meta(res.meta.map(Value::Object).as_ref());
-                    if let Some(opts) = &res.config_options {
-                        config_snapshot.apply_options(adapter, opts);
-                    }
-                    return Ok((saved.acp_session_id.clone(), true));
-                }
-                Err(err) if is_missing_session_error(&err) => {
-                    warn!(
-                        %err,
-                        session_id = %saved.acp_session_id,
-                        "ACP session/load reported missing conversation; starting fresh seeded session"
-                    );
-                    replaced_missing_session = true;
-                }
-                Err(err) => {
-                    return Err(err);
-                }
-            }
+    if let Some(saved) = parsed_saved
+        && (supports_resume || supports_load)
+    {
+        match try_resume_or_load_session(
+            connection,
+            adapter,
+            cx,
+            agent_info,
+            session_cwd,
+            mcp_servers.clone(),
+            saved,
+            supports_resume,
+            supports_load,
+            config_snapshot,
+        )
+        .await?
+        {
+            Some(id) => return Ok((id, true)),
+            None => replaced_missing_session = true,
         }
     }
 
@@ -1850,7 +2152,9 @@ async fn build_continuation_blocks(
                 take_deliveries: false,
             })
             .await?;
-        out.extend(build_prompt_blocks(&acked, supports_image));
+        out.extend(build_prompt_blocks(&acked.deliveries, supports_image));
+        out.extend(build_prompt_blocks(&acked.steers, supports_image));
+        out.extend(build_prompt_blocks(&acked.notices, supports_image));
     }
     Ok(out)
 }

@@ -378,10 +378,7 @@ async fn store_commits_only_successful_changes_on_the_current_branch() {
         session.script_store(),
         std::collections::BTreeMap::from([("k".into(), json!(1))])
     );
-    session
-        .navigate(Some(ancestor), Default::default())
-        .await
-        .unwrap();
+    session.navigate(Some(ancestor)).await.unwrap();
     assert!(session.script_store().is_empty());
     prompt(&session, "Load on the other branch").await;
     let lines = journal(&session);

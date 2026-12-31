@@ -16,11 +16,7 @@ use crate::session::SessionBackend;
 // custom messages lower to a user message with their content unchanged.
 const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
-const BRANCH_SUMMARY_PREFIX: &str =
-    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
-const BRANCH_SUMMARY_SUFFIX: &str = "</summary>";
 pub(crate) const COMPACTION_SUMMARY_TYPE: &str = "compactionSummary";
-pub(crate) const BRANCH_SUMMARY_TYPE: &str = "branchSummary";
 
 /// Provenance of one selected context entry, including entries hidden by edits.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
@@ -191,7 +187,6 @@ impl Projection {
                 });
             }
             Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Leaf { .. }
             | Entry::ContextEdit { .. } => {
                 if let Some(ds) = &mut self.driver_state {
@@ -472,17 +467,6 @@ fn entry_messages(entry: &Entry) -> Vec<AgentMessage> {
                 .parse::<jiff::Timestamp>()
                 .map_or(0, |timestamp| timestamp.as_millisecond()),
         })],
-        Entry::BranchSummary {
-            base,
-            from_id,
-            summary,
-            ..
-        } if !summary.is_empty() => vec![summary_message(
-            BRANCH_SUMMARY_TYPE,
-            format!("{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"),
-            json!({ "summary": summary, "fromId": from_id }),
-            &base.timestamp,
-        )],
         Entry::Compaction {
             base,
             summary,
@@ -505,7 +489,7 @@ fn entry_messages(entry: &Entry) -> Vec<AgentMessage> {
     }
 }
 
-/// pi's `branchSummary`/`compactionSummary` roles as a custom message whose
+/// pi's `compactionSummary` role as a custom message whose
 /// content is the text pi's `convertToLlm` sends.
 fn summary_message(
     custom_type: &str,

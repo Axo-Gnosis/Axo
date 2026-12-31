@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use super::{DriverToolOutcome, MidTurnAck, PendingMidTurn};
+use super::{AckedMidTurn, DriverToolOutcome, MidTurnAck, PendingMidTurn};
 use crate::error::Error;
 use crate::exec::host::ProcessSupervisor;
 use crate::jobs::child::turn_budget_wrap_up;
@@ -42,6 +42,7 @@ pub struct DriverInitContext {
     initial_model_id: Option<String>,
     initial_thinking: Option<ThinkingLevel>,
     seed_override: Option<(EntryId, String)>,
+    explicit_seed: Option<Option<String>>,
     cancel: CancellationToken,
 }
 
@@ -67,6 +68,7 @@ impl DriverInitContext {
             initial_model_id,
             initial_thinking,
             seed_override: None,
+            explicit_seed: None,
             cancel: CancellationToken::new(),
         }
     }
@@ -121,6 +123,15 @@ impl DriverInitContext {
         self.initial_thinking
     }
 
+    /// Returns a cloned context whose [`Self::history_seed`] and [`Self::compacted_context`]
+    /// unconditionally return `seed`, overriding journal reads.
+    #[ext(skip = "driver initialization context")]
+    pub fn with_explicit_seed(&self, seed: Option<String>) -> Self {
+        let mut next = self.clone();
+        next.explicit_seed = Some(seed);
+        next
+    }
+
     /// Cancellation token tripped if the host aborts an in-progress backend switch or shuts down
     /// the session while the driver is initializing or resuming.
     #[ext(skip = "driver initialization context")]
@@ -143,9 +154,14 @@ impl DriverInitContext {
     }
 
     /// Serialized compaction summary plus kept pre-compaction turns from the latest
-    /// `Entry::Compaction` on the active branch, if any.
+    /// `Entry::Compaction` on the active branch, if any. When [`Self::with_explicit_seed`] was
+    /// set, returns that value without reading the journal (including `Some(None)` suppressing
+    /// journal reads).
     #[ext(skip = "driver initialization context")]
     pub fn compacted_context(&self) -> Option<String> {
+        if let Some(seed) = &self.explicit_seed {
+            return seed.clone();
+        }
         let hooks = self.hooks.upgrade()?;
         if let Some((pending_id, text)) = &self.seed_override
             && !hooks.journal.view().has(pending_id.as_str())
@@ -156,10 +172,16 @@ impl DriverInitContext {
     }
 
     /// Best-effort conversation history seed for starting a fresh external conversation when
-    /// resuming a prior external session failed because it no longer exists. Prefers
+    /// resuming a prior external session failed because it no longer exists, or during
+    /// [`super::SessionDriver::navigate`] on `Fresh` and fallback paths. Prefers
     /// [`Self::compacted_context`], falling back to the active branch's serialized messages.
+    /// When [`Self::with_explicit_seed`] was set, returns that value without reading the
+    /// journal (including `Some(None)` suppressing journal reads).
     #[ext(skip = "driver initialization context")]
     pub fn history_seed(&self) -> Option<String> {
+        if let Some(seed) = &self.explicit_seed {
+            return seed.clone();
+        }
         if let Some(compacted) = self.compacted_context() {
             return Some(compacted);
         }
@@ -683,9 +705,9 @@ impl DriverRun {
     }
 
     /// Acknowledges and commits mid-turn steers, setup latches, and deliveries (phase 2 of
-    /// two-phase mid-turn ACK), returning the committed messages in delivery order.
+    /// two-phase mid-turn ACK), returning the committed messages grouped by stage.
     #[ext(skip = "driver run bridge")]
-    pub async fn ack_mid_turn(&self, ack: MidTurnAck) -> Result<Vec<QueuedMessage>, Error> {
+    pub async fn ack_mid_turn(&self, ack: MidTurnAck) -> Result<AckedMidTurn, Error> {
         let steers = if ack.steer_ids.is_empty() {
             Vec::new()
         } else {
@@ -702,19 +724,27 @@ impl DriverRun {
         if ack.latch_setup || !steers.is_empty() {
             self.hooks.latch().await?;
         }
-        let mut committed = Vec::new();
-        if ack.take_deliveries {
-            committed.extend(self.hooks.reserve_delivery());
-        }
-        committed.extend(steers);
+        let deliveries = if ack.take_deliveries {
+            self.hooks.reserve_delivery()
+        } else {
+            Vec::new()
+        };
+        let mut committed = Vec::with_capacity(deliveries.len() + steers.len());
+        committed.extend(deliveries.iter().cloned());
+        committed.extend(steers.iter().cloned());
         if !committed.is_empty() {
-            self.commit_user_messages(committed.clone()).await?;
+            self.commit_user_messages(committed).await?;
         }
-        if ack.latch_setup {
-            let notices = self.hooks.announce_for_driver().await?;
-            committed.extend(notices);
-        }
-        Ok(committed)
+        let notices = if ack.latch_setup {
+            self.hooks.announce_for_driver().await?
+        } else {
+            Vec::new()
+        };
+        Ok(AckedMidTurn {
+            deliveries,
+            steers,
+            notices,
+        })
     }
 
     #[ext(skip = "driver run bridge")]

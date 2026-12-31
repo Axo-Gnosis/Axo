@@ -577,7 +577,7 @@ pub trait AcpAdapter: Send + Sync {
             can_steer_mid_turn: has_hook_bridge,
             can_compact: self.supports_compaction(),
             can_shake: false,
-            can_navigate: false,
+            can_navigate: supports_resume,
             can_fork_leaf: true,
             can_fork_at_entry: true,
             can_fork_while_running: false,

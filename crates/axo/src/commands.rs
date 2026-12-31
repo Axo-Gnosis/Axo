@@ -48,8 +48,6 @@ pub enum Command {
     },
     Navigate {
         entry: EntryId,
-        summarize: bool,
-        focus: Option<String>,
     },
     /// A host-registered command; `args` is the rest of the line, trimmed.
     Registered {
@@ -126,7 +124,7 @@ pub struct CommandInfo {
 #[serde(deny_unknown_fields)]
 struct CompactArgs {
     /// What the summary should prioritize.
-    // `with = "String"` and `skip_serializing_if` (here and in `NavigateArgs`) give hosts a
+    // `with = "String"` and `skip_serializing_if` give hosts a
     // plain optional string: no `null` type, no `"default": null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", extend("format" = "text"))]
@@ -168,13 +166,6 @@ struct NavigateArgs {
     /// Entry to move to.
     #[schemars(extend("format" = "entry"))]
     entry: String,
-    /// Summarize the abandoned branch first.
-    #[serde(default)]
-    summarize: bool,
-    /// What the branch summary should prioritize; requires `summarize`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", extend("format" = "text"))]
-    focus: Option<String>,
 }
 
 /// `ThinkingLevel` as a plain string enum, built from `ThinkingLevel::ALL` so `axo-ai`
@@ -238,19 +229,9 @@ fn decode_tier(args: Value) -> Result<Command, serde_json::Error> {
 }
 
 fn decode_navigate(args: Value) -> Result<Command, serde_json::Error> {
-    let NavigateArgs {
-        entry,
-        summarize,
-        focus,
-    } = serde_json::from_value(args)?;
-    let focus = normalize_focus(focus);
-    if focus.is_some() && !summarize {
-        return Err(serde::de::Error::custom("focus requires summarize true"));
-    }
+    let NavigateArgs { entry } = serde_json::from_value(args)?;
     Ok(Command::Navigate {
         entry: EntryId(entry),
-        summarize,
-        focus,
     })
 }
 
@@ -665,29 +646,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse("/navigate e1 true").unwrap().unwrap(),
-            Command::Navigate {
-                entry: EntryId("e1".into()),
-                summarize: true,
-                focus: None,
-            }
-        );
-        assert_eq!(
             parse("/navigate e1").unwrap().unwrap(),
             Command::Navigate {
                 entry: EntryId("e1".into()),
-                summarize: false,
-                focus: None,
-            }
-        );
-        assert_eq!(
-            parse("/navigate e1 true why the \"cache\" idea failed")
-                .unwrap()
-                .unwrap(),
-            Command::Navigate {
-                entry: EntryId("e1".into()),
-                summarize: true,
-                focus: Some("why the \"cache\" idea failed".into()),
             }
         );
         assert_eq!(
@@ -717,8 +678,7 @@ mod tests {
             ("/shake", "shake"),
             ("/shake loud", "shake"),
             ("/shake elide now", "shake"),
-            ("/navigate e1 maybe", "navigate"),
-            ("/navigate e1 false keep the logs", "navigate"),
+            ("/navigate e1 extra", "navigate"),
             ("/model a b", "model"),
         ] {
             assert_eq!(invalid_command(parse(text)).0, name, "{text}");
@@ -728,12 +688,8 @@ mod tests {
             "takes at most 1 arguments"
         );
         assert_eq!(
-            invalid_command(parse("/navigate e1 maybe")).1,
-            "summarize must be true or false"
-        );
-        assert_eq!(
-            invalid_command(parse("/navigate e1 false keep the logs")).1,
-            "focus requires summarize true"
+            invalid_command(parse("/navigate e1 extra")).1,
+            "takes at most 1 arguments"
         );
     }
 
@@ -767,7 +723,7 @@ mod tests {
             Command::Compact { focus: None }
         );
         assert!(matches!(
-            Command::decode("navigate", json!({"entry": "e1", "focus": "logs"})),
+            Command::decode("navigate", json!({"entry": "e1", "summarize": true})),
             Err(Error::InvalidCommand { command, .. }) if command == "navigate"
         ));
         assert!(matches!(
@@ -778,10 +734,6 @@ mod tests {
         assert!(matches!(
             Command::decode("shake", json!({"mode": "images", "extra": 1})),
             Err(Error::InvalidCommand { command, .. }) if command == "shake"
-        ));
-        assert!(matches!(
-            Command::decode("navigate", json!({"entry": "e1", "summarize": "yes"})),
-            Err(Error::InvalidCommand { command, .. }) if command == "navigate"
         ));
     }
 
@@ -828,10 +780,9 @@ mod tests {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["entry", "summarize", "focus"]
+            ["entry"]
         );
         assert_eq!(navigate["required"], json!(["entry"]));
-        assert_eq!(navigate["properties"]["focus"]["format"], "text");
     }
 
     #[test]

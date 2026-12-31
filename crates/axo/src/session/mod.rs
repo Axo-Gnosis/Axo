@@ -32,7 +32,7 @@ pub(crate) mod team;
 pub(crate) mod transfer;
 pub(crate) mod wire;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -59,9 +59,10 @@ pub use self::delivery::{
     Activity, HostDelivery, HostMessage, PromptRequest, PromptResult, QueuedInput,
 };
 pub use self::driver::{
-    ActiveModel, DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext, DriverModel,
-    DriverRegistry, DriverRun, DriverSideRequest, DriverToolOutcome, MidTurnAck, PendingMidTurn,
-    RunCancel, SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
+    AckedMidTurn, ActiveModel, DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext,
+    DriverModel, DriverNavigateMode, DriverNavigateOutcome, DriverNavigateRequest, DriverRegistry,
+    DriverRun, DriverSideRequest, DriverToolOutcome, MidTurnAck, PendingMidTurn, RunCancel,
+    SessionBackend, SessionCapabilities, SessionDriver, SessionDriverFactory,
 };
 pub use self::events::{
     Attach, ContextUsage, LiveSnapshot, PendingNestedCall, ResultResolution, SessionEvent,
@@ -69,7 +70,7 @@ pub use self::events::{
 };
 use self::journal::Journal;
 use self::maintenance::Maintenance;
-pub use self::maintenance::{MaintenanceKind, NavigateOptions, ShakeMode};
+pub use self::maintenance::{MaintenanceKind, ShakeMode};
 pub(crate) use self::maintenance::{normalize_focus, normalize_single_line};
 pub(crate) use self::modes::MODE_NOTICE;
 pub use self::modes::{AcceptResultOptions, PendingResult, ResultAccepted};
@@ -248,6 +249,8 @@ pub struct Session {
 pub(crate) struct SessionHooks {
     events: broadcast::Sender<Arc<SessionEvent>>,
     inherited: Arc<Inherited>,
+    /// Original `Header.backend` from line 1, used as fallback when projecting pre-switch paths.
+    pub(super) initial_backend: SessionBackend,
     pub(super) backend_state: Mutex<BackendState>,
     pub(super) engine_slot: Weak<Mutex<Engine>>,
     pub(super) queue: Arc<InputQueue>,
@@ -257,6 +260,11 @@ pub(crate) struct SessionHooks {
     pub(super) run_active: AtomicBool,
     /// Currently executing external driver run handle + cancellation handle, if any.
     pub(super) active_driver_run: Mutex<Option<(Arc<DriverRun>, RunCancel)>>,
+    /// Detached external driver shutdowns and stale-state retirements, tagged with every
+    /// driver id they touch. Awaited before starting any tagged driver again (rapid
+    /// `Driver -> Native -> Driver` or cross-driver switch) and drained in full during
+    /// `Session::shutdown`.
+    detached_teardowns: tokio::sync::Mutex<Vec<(HashSet<String>, tokio::task::JoinHandle<()>)>>,
     /// Latest context usage reported by an external driver (or seeded from journal).
     pub(super) driver_context: Mutex<Option<ContextUsage>>,
     child: Option<ChildState>,
@@ -477,6 +485,44 @@ impl SessionHooks {
         Ok(prev)
     }
 
+    async fn await_handles(handles: Vec<tokio::task::JoinHandle<()>>) {
+        for handle in handles {
+            if let Err(err) = handle.await {
+                tracing::warn!(%err, "detached driver teardown task failed");
+            }
+        }
+    }
+
+    pub(super) async fn await_teardowns_for(&self, driver_id: &str) {
+        let handles = {
+            let mut list = self.detached_teardowns.lock().await;
+            let mut matched = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].0.contains(driver_id) {
+                    matched.push(list.swap_remove(i).1);
+                } else if list[i].1.is_finished() {
+                    list.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            matched
+        };
+        Self::await_handles(handles).await;
+    }
+
+    pub(super) async fn await_all_teardowns(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = self
+            .detached_teardowns
+            .lock()
+            .await
+            .drain(..)
+            .map(|(_, handle)| handle)
+            .collect();
+        Self::await_handles(handles).await;
+    }
+
     pub(super) fn is_run_active(&self) -> bool {
         self.run_active.load(Ordering::Acquire)
     }
@@ -611,7 +657,7 @@ impl SessionHooks {
         if appended.iter().any(|seq| {
             matches!(
                 &*seq.entry,
-                Entry::ModeChange { .. } | Entry::Leaf { .. } | Entry::BranchSummary { .. }
+                Entry::ModeChange { .. } | Entry::Leaf { .. }
             ) || seq.entry.yield_result().is_some()
         }) {
             self.sync_pending_result();
@@ -1200,14 +1246,7 @@ impl Session {
             Command::Model { model } => self.select_model(&model).await,
             Command::Thinking { level } => self.set_thinking(level).await.map(drop),
             Command::Tier { tier } => self.set_service_tier(tier).await.map(drop),
-            Command::Navigate {
-                entry,
-                summarize,
-                focus,
-            } => {
-                self.navigate(Some(entry), NavigateOptions { summarize, focus })
-                    .await
-            }
+            Command::Navigate { entry } => self.navigate(Some(entry)).await,
         }
     }
 
@@ -1280,6 +1319,7 @@ impl Session {
         if let Engine::External(driver) = self.engine() {
             driver.shutdown().await;
         }
+        self.hooks.await_all_teardowns().await;
     }
 
     /// Switches the root persona, applying its model selector when present: from the next

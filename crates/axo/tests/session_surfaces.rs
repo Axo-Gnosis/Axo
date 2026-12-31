@@ -96,10 +96,7 @@ async fn activity_and_effective_mode_follow_ownership_and_boundaries() {
     );
     assert!(!maintenance_states.last().unwrap().running);
     let mut navigation_events = session.attach(None).await.events;
-    session
-        .navigate(None, axo::NavigateOptions::default())
-        .await
-        .unwrap();
+    session.navigate(None).await.unwrap();
     let mut navigation_states = Vec::new();
     while let Ok(event) = navigation_events.try_recv() {
         if let SessionEvent::Activity(state) = &*event {
@@ -168,10 +165,7 @@ async fn inspection_distinguishes_loaded_built_and_recorded_without_disk_reads()
         session.context_files().projected_nested[0].content,
         "NESTED_SENTINEL"
     );
-    session
-        .navigate(None, axo::NavigateOptions::default())
-        .await
-        .unwrap();
+    session.navigate(None).await.unwrap();
     assert!(session.file_ledger().is_empty());
     assert!(session.context_files().projected_nested.is_empty());
     session.shutdown().await;

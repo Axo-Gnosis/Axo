@@ -1,22 +1,25 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axo_agent::{Agent, AgentMessage};
-use axo_ai::{ApiKind, Message, Model, Usage};
+use axo_ai::{ApiKind, Message, Model, Usage, UserBlock};
 use axo_macros::expose;
 use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEvent;
 use super::delivery::IdleClaim;
+use super::driver::{DriverNavigateMode, DriverNavigateRequest, SessionDriver};
+use super::events::ContextUsage;
 use super::journal::{self, View};
-use super::{Session, SessionBackend, SessionHooks, detached};
+use super::{Session, SessionBackend, SessionHooks, detached, fork, seed};
 use crate::compaction::elide::{Artifact, ElisionMode};
 use crate::compaction::summary::Summarizer;
 use crate::compaction::{self, ClearGoal, Limits, PreparedCompaction, TokenScale};
 use crate::config::{CompactionSettings, SummaryRequest};
 use crate::error::Error;
-use crate::store::{CompactionReason, Entry, EntryId, SeqEntry, project};
+use crate::store::{self, CompactionReason, Entry, EntryId, SeqEntry, project};
 
 #[derive(
     Debug,
@@ -38,14 +41,6 @@ pub enum ShakeMode {
     Thinking,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct NavigateOptions {
-    pub summarize: bool,
-    /// What the branch summary should prioritize (trimmed; blank counts as none); requires `summarize`.
-    pub focus: Option<String>,
-}
-
 /// Trims a user's summary focus in place; blank counts as none.
 pub(crate) fn normalize_focus(focus: Option<String>) -> Option<String> {
     let mut text = focus?;
@@ -65,7 +60,6 @@ pub(crate) fn normalize_single_line(text: Option<String>) -> Option<String> {
 pub enum MaintenanceKind {
     Compact,
     Shake,
-    BranchSummary,
     BackendSwitch,
 }
 
@@ -115,10 +109,6 @@ enum MaintenanceOperation {
         focus: Option<String>,
     },
     Shake(ShakeMode),
-    Navigate {
-        target: Option<EntryId>,
-        focus: Option<String>,
-    },
 }
 
 struct PreparedElision {
@@ -681,105 +671,6 @@ impl SessionHooks {
         }
     }
 
-    async fn navigate_inner(
-        &self,
-        target: Option<EntryId>,
-        focus: Option<String>,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        let model = self
-            .effective_registry_model()
-            .ok_or_else(|| Error::UnsupportedByBackend {
-                capability: "navigate".into(),
-                backend: self.backend().label(),
-            })?;
-        let limits = Limits::resolve(&model, &self.maintenance.settings)?;
-        let (prepared, revision, scale, from_id) = {
-            let view = self.journal.view();
-            if let Some(target) = &target
-                && !view.has(target.as_str())
-            {
-                return Err(Error::EntryNotFound(target.to_string()));
-            }
-            (
-                compaction::prepare_branch(&view.projection, &view.entries, target.as_ref()),
-                view.revision,
-                TokenScale::of(&view.projection),
-                view.entries
-                    .last()
-                    .and_then(|seq| seq.entry.id())
-                    .unwrap_or("root")
-                    .to_owned(),
-            )
-        };
-        let generated = if let Some((messages, replaced_tokens, files)) = prepared {
-            let mut candidate = None;
-            for action in 0..SUMMARY_ATTEMPTS {
-                match self
-                    .summarize(limits, scale, "branch_summary", true, async |context| {
-                        compaction::summary::branch(
-                            &context,
-                            &messages,
-                            replaced_tokens,
-                            focus.as_deref(),
-                            cancel,
-                        )
-                        .await
-                    })
-                    .await?
-                {
-                    Ok((summary, model)) => {
-                        candidate = Some((summary, model, files));
-                        break;
-                    }
-                    Err((error, terminal)) => {
-                        if terminal || action + 1 == SUMMARY_ATTEMPTS {
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-            candidate
-        } else {
-            None
-        };
-        let base = journal::base_at(target);
-        let (entry, usage) = match generated {
-            Some((summary, model, files)) => (
-                Entry::BranchSummary {
-                    base,
-                    from_id,
-                    summary: compaction::history_summary(&summary.text, &self.path, &files),
-                    details: Some(files.details()),
-                    usage: Some(summary.usage.clone()),
-                    from_hook: None,
-                    focus,
-                },
-                Some((summary.usage, model)),
-            ),
-            None => (Entry::Leaf { base }, None),
-        };
-        let origin = self.mode_origin();
-        let committed = match self.check_live(cancel) {
-            Ok(()) => self.append_if(revision, vec![entry]).await.map(drop),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = committed {
-            if let Some((usage, model)) = usage {
-                self.save_usage("branch_summary", &model, usage, Some(error.to_string()))
-                    .await?;
-            }
-            return Err(error);
-        }
-        self.rebase_mode(origin).await?;
-        self.latch().await?;
-        self.take_system();
-        self.rebase_promoted();
-        self.install_tools();
-        self.sync_sections().await?;
-        Ok(())
-    }
-
     /// The latest checkpoint on the active branch and every message the context keeps beside
     /// it, as text that seeds a fresh external driver session. `None` without a checkpoint.
     pub(super) fn compacted_context_for_driver(&self) -> Option<String> {
@@ -903,9 +794,6 @@ impl SessionHooks {
                         };
                         self.elide(mode, &cancel).await?;
                     }
-                    MaintenanceOperation::Navigate { target, focus } => {
-                        self.navigate_inner(target, focus, &cancel).await?
-                    }
                 }
                 Ok::<(), Error>(())
             },
@@ -917,6 +805,118 @@ impl SessionHooks {
         )
         .await
     }
+}
+
+/// Resolves the active external conversation id for `entries[idx]` via its `parent_id` chain.
+/// Uses memoization and cycle tracking so out-of-order entries never miscompute.
+fn entry_active_conv_id<'a>(
+    idx: usize,
+    entries: &'a [SeqEntry],
+    id_index: &HashMap<&'a str, usize>,
+    driver_id: &str,
+    driver: &dyn SessionDriver,
+    memo: &mut [Option<Option<&'a str>>],
+    visiting: &mut [bool],
+) -> Option<&'a str> {
+    if let Some(cached) = memo[idx] {
+        return cached;
+    }
+    if visiting[idx] {
+        return None;
+    }
+    visiting[idx] = true;
+    let entry = &*entries[idx].entry;
+    let active = match entry {
+        Entry::DriverState {
+            driver: d, state, ..
+        } if d == driver_id => driver.state_conversation_id(state),
+        Entry::DriverState { .. } | Entry::BackendChange { .. } => None,
+        _ => entry
+            .parent_id()
+            .and_then(|parent| id_index.get(parent).copied())
+            .and_then(|parent_idx| {
+                entry_active_conv_id(
+                    parent_idx, entries, id_index, driver_id, driver, memo, visiting,
+                )
+            }),
+    };
+    visiting[idx] = false;
+    memo[idx] = Some(active);
+    active
+}
+
+/// Returns true if any entry outside `target_path` belonging to `conv_id` either dispatched a
+/// submission or advanced the conversation (excluding bare `Entry::Leaf` navigation markers).
+fn conv_progressed_outside_target(
+    entries: &[SeqEntry],
+    target_indices: &[usize],
+    target_path: &[SeqEntry],
+    driver_id: &str,
+    driver: &dyn SessionDriver,
+    conv_id: &str,
+) -> bool {
+    let target_index_set: HashSet<usize> = target_indices.iter().copied().collect();
+    let target_ids: HashSet<&str> = target_path
+        .iter()
+        .filter_map(|seq| seq.entry.id())
+        .collect();
+    let id_index: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, seq)| seq.entry.id().map(|id| (id, idx)))
+        .collect();
+    let mut memo = vec![None; entries.len()];
+    let mut visiting = vec![false; entries.len()];
+
+    for (idx, seq) in entries.iter().enumerate() {
+        if target_index_set.contains(&idx)
+            || seq.entry.id().is_some_and(|id| target_ids.contains(id))
+        {
+            continue;
+        }
+        let active = entry_active_conv_id(
+            idx,
+            entries,
+            &id_index,
+            driver_id,
+            driver,
+            &mut memo,
+            &mut visiting,
+        );
+        if active != Some(conv_id) {
+            continue;
+        }
+        let advances = match &*seq.entry {
+            Entry::DriverState {
+                last_dispatched_submission_id: Some(_),
+                ..
+            } => true,
+            Entry::Leaf { .. } => false,
+            other => fork::advances_conversation(other),
+        };
+        if advances {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the latest `Entry::DriverState.state` for `driver_id` on `target_path` after any
+/// `Entry::BackendChange`.
+fn latest_driver_state_for_path(
+    target_path: &[SeqEntry],
+    driver_id: &str,
+) -> Option<serde_json::Value> {
+    for seq in target_path.iter().rev() {
+        match &*seq.entry {
+            Entry::DriverState { driver, state, .. } if driver == driver_id => {
+                return Some(state.clone());
+            }
+            Entry::BackendChange { .. } => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[expose(block = SESSION_MAINTENANCE, object = "session")]
@@ -968,55 +968,197 @@ impl Session {
             .await
     }
 
-    /// Moves the session's position to `target` (`None` = before the first entry). Without
-    /// `options.summarize` this appends a `leaf` entry; with it, the abandoned branch is
-    /// summarized first (steered by `options.focus`) and a `branch_summary` entry at `target`
-    /// replaces the leaf. The next prompt continues from there with the live model and
-    /// thinking level, recorded on the branch when it implies others.
+    /// Moves the session's position to `target` (`None` = before the first entry) by
+    /// appending a `leaf` entry. The next prompt continues from there with the live model
+    /// and thinking level, recorded on the branch when it implies others.
     #[ext]
-    pub async fn navigate(
-        &self,
-        target: Option<EntryId>,
-        options: NavigateOptions,
-    ) -> Result<(), Error> {
-        if !self.capabilities().can_navigate {
-            return Err(Error::UnsupportedByBackend {
-                capability: "navigate".into(),
-                backend: self.hooks.backend().label(),
-            });
-        }
-        let focus = normalize_focus(options.focus);
-        if options.summarize {
-            return self
-                .start_maintenance(
-                    MaintenanceKind::BranchSummary,
-                    MaintenanceOperation::Navigate { target, focus },
-                )
-                .await;
-        }
-        if focus.is_some() {
-            return Err(Error::InvalidInput(
-                "navigate focus requires summarize".into(),
-            ));
-        }
-        let (hooks, agent) = (self.hooks.clone(), self.hooks.native_agent());
+    pub async fn navigate(&self, target: Option<EntryId>) -> Result<(), Error> {
+        let hooks = self.hooks.clone();
         detached(async move {
             // Owns the session like a run, so no prompt starts from the old position.
             if !hooks.claim_idle() {
                 return Err(Error::Busy);
             }
             let _claim = IdleClaim(&hooks);
-            if let Some(target) = &target
-                && !hooks.journal.view().has(target.as_str())
-            {
-                return Err(Error::EntryNotFound(target.to_string()));
+            let (live_backend, capabilities) = hooks.backend_and_capabilities();
+            if !capabilities.can_navigate {
+                return Err(Error::UnsupportedByBackend {
+                    capability: "navigate".into(),
+                    backend: live_backend.label(),
+                });
             }
+            let (agent, external_driver) = (hooks.native_agent(), hooks.external_driver());
             let origin = hooks.mode_origin();
-            hooks
-                .append(vec![Entry::Leaf {
+            let (
+                target_indices,
+                target_path,
+                target_proj,
+                target_backend,
+                needs_backend_change,
+                current_leaf,
+            ) = {
+                let view = hooks.journal.view();
+                if let Some(target) = &target
+                    && !view.has(target.as_str())
+                {
+                    return Err(Error::EntryNotFound(target.to_string()));
+                }
+                let target_indices = match &target {
+                    Some(id) => store::path_to(&view.entries, id.as_str()),
+                    None => Vec::new(),
+                };
+                let target_path: Vec<SeqEntry> = target_indices
+                    .iter()
+                    .map(|&idx| view.entries[idx].clone())
+                    .collect();
+                let target_proj = project(&target_path, None);
+                let target_backend = target_proj
+                    .backend
+                    .clone()
+                    .unwrap_or_else(|| hooks.initial_backend.clone());
+                let needs_backend_change = target_backend != live_backend;
+                let current_leaf = view
+                    .entries
+                    .last()
+                    .and_then(|seq| seq.entry.id().map(str::to_owned));
+                (
+                    target_indices,
+                    target_path,
+                    target_proj,
+                    target_backend,
+                    needs_backend_change,
+                    current_leaf,
+                )
+            };
+            if let Some(driver) = external_driver {
+                let Some(driver_id) = live_backend.driver_id() else {
+                    return Err(Error::UnsupportedByBackend {
+                        capability: "navigate".into(),
+                        backend: live_backend.label(),
+                    });
+                };
+                let resumable = if needs_backend_change {
+                    None
+                } else {
+                    target_proj.resumable_driver_state(driver_id)
+                };
+                let is_noop = !needs_backend_change
+                    && target.as_ref().map(EntryId::as_str) == current_leaf.as_deref()
+                    && resumable.is_some();
+                if is_noop {
+                    return Ok(());
+                }
+                let progressed = resumable
+                    .and_then(|ds| driver.state_conversation_id(&ds.state))
+                    .is_some_and(|conv_id| {
+                        let view = hooks.journal.view();
+                        conv_progressed_outside_target(
+                            &view.entries,
+                            &target_indices,
+                            &target_path,
+                            driver_id,
+                            driver.as_ref(),
+                            conv_id,
+                        )
+                    });
+                let mode = if let Some(ds) = resumable
+                    && !progressed
+                {
+                    DriverNavigateMode::Resume {
+                        state: ds.state.clone(),
+                    }
+                } else if !needs_backend_change
+                    && let Some(cp) = fork::native_checkpoint_for_path(&target_path)
+                {
+                    let target_driver_state = latest_driver_state_for_path(&target_path, driver_id);
+                    DriverNavigateMode::ForkAt {
+                        checkpoint: cp.clone(),
+                        state: target_driver_state,
+                    }
+                } else {
+                    DriverNavigateMode::Fresh
+                };
+                let has_history = seed::has_conversation_messages(&target_path);
+                let target_cwd = hooks.inherited.cwd.clone();
+                let req = if has_history {
+                    let seed_hooks = Arc::clone(&hooks);
+                    let seed_target = target.clone();
+                    DriverNavigateRequest::with_lazy_seed(mode, target_cwd, true, move || {
+                        let view = seed_hooks.journal.view();
+                        let path: Vec<SeqEntry> = match &seed_target {
+                            Some(id) => store::path_to(&view.entries, id.as_str())
+                                .into_iter()
+                                .map(|idx| view.entries[idx].clone())
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        let proj = project(&path, None);
+                        seed::history_seed(&proj, &path)
+                    })
+                } else {
+                    DriverNavigateRequest::new(mode, target_cwd, false, None)
+                };
+                let outcome = driver.navigate(req).await?;
+                let mut batch = vec![Entry::Leaf {
                     base: journal::base_at(target),
-                }])
-                .await?;
+                }];
+                if needs_backend_change {
+                    batch.push(Entry::BackendChange {
+                        base: journal::base(),
+                        from: target_backend,
+                        to: live_backend.clone(),
+                        seeded: has_history,
+                    });
+                }
+                if let Some(state) = outcome.state {
+                    batch.push(Entry::DriverState {
+                        base: journal::base(),
+                        driver: driver_id.to_owned(),
+                        state,
+                        last_dispatched_submission_id: None,
+                    });
+                }
+                // Sync before append so `after_append` emits the target branch's context usage.
+                *hooks
+                    .driver_context
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = target_proj
+                    .driver_context_used
+                    .zip(target_proj.context_window)
+                    .map(|(tokens, window)| ContextUsage {
+                        tokens,
+                        window,
+                        trigger: None,
+                        reserve: None,
+                    });
+                hooks.append(batch).await?;
+                if let Some(notice) = outcome.fallback_notice
+                    && let Err(err) = hooks
+                        .append(vec![Entry::CustomMessage {
+                            base: journal::base(),
+                            custom_type: "driver_resume_fallback".to_owned(),
+                            content: vec![UserBlock::Text { text: notice }],
+                            display: true,
+                            details: None,
+                        }])
+                        .await
+                {
+                    tracing::warn!(%err, "failed to append driver resume fallback notice");
+                }
+            } else {
+                let mut batch = vec![Entry::Leaf {
+                    base: journal::base_at(target),
+                }];
+                if needs_backend_change {
+                    batch.push(Entry::BackendChange {
+                        base: journal::base(),
+                        from: target_backend,
+                        to: SessionBackend::Native,
+                        seeded: false,
+                    });
+                }
+                hooks.append(batch).await?;
+            }
             hooks.rebase_mode(origin).await?;
             hooks.latch().await?;
             // Pending diffs were relative to the old position; they are recomputed below.
@@ -1030,5 +1172,123 @@ impl Session {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::EntryBase;
+    use axo_ai::{UserMessage, now_ms};
+    use serde_json::{Value, json};
+
+    struct TestConvDriver;
+
+    #[async_trait::async_trait]
+    impl SessionDriver for TestConvDriver {
+        fn capabilities(&self) -> super::super::SessionCapabilities {
+            super::super::SessionCapabilities::default()
+        }
+
+        fn state_conversation_id<'a>(&self, state: &'a Value) -> Option<&'a str> {
+            state.get("acpSessionId").and_then(Value::as_str)
+        }
+
+        async fn run(
+            &self,
+            _run: Arc<super::super::DriverRun>,
+            _input: Vec<axo_agent::QueuedMessage>,
+            _cancel: super::super::RunCancel,
+        ) -> Result<axo_agent::RunOutcome, Error> {
+            unreachable!()
+        }
+    }
+
+    fn seq(n: u64, entry: Entry) -> SeqEntry {
+        SeqEntry {
+            seq: n,
+            entry: Arc::new(entry),
+        }
+    }
+
+    fn user_entry(id: &str, parent: Option<&str>, text: &str) -> Entry {
+        Entry::Message {
+            base: EntryBase::new(EntryId(id.into()), parent.map(|p| EntryId(p.into()))),
+            message: AgentMessage::Llm(Message::User(UserMessage {
+                content: vec![UserBlock::Text { text: text.into() }],
+                timestamp: now_ms(),
+            })),
+            prompt_estimate: None,
+            driver_checkpoint: None,
+            submission_id: None,
+            admitted_jobs: Vec::new(),
+            delivered_jobs: Vec::new(),
+            setup: None,
+        }
+    }
+
+    fn ds_entry(id: &str, parent: Option<&str>, conv: &str, lineage: &str, sub: Option<&str>) -> Entry {
+        Entry::DriverState {
+            base: EntryBase::new(EntryId(id.into()), parent.map(|p| EntryId(p.into()))),
+            driver: "acp".into(),
+            state: json!({ "acpSessionId": conv, "lineageId": lineage }),
+            last_dispatched_submission_id: sub.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn conv_progressed_handles_out_of_order_entries_and_shared_lineage() {
+        let driver = TestConvDriver;
+        let target_ds = seq(0, ds_entry("ds1", None, "S1", "S1", None));
+        let target_u1 = seq(1, user_entry("u1", Some("ds1"), "hi"));
+        let target_path = vec![target_ds.clone(), target_u1.clone()];
+
+        // Branch 2 shares lineageId="S1" with a new acpSessionId="S2", and its child appears
+        // before its parent in `entries`. Bare Entry::Leaf pointing at u1 does not progress S1.
+        let out_of_order = vec![
+            seq(4, user_entry("u2_b2", Some("ds2"), "branch 2")),
+            seq(3, ds_entry("ds2", Some("leaf1"), "S2", "S1", None)),
+            seq(2, Entry::Leaf { base: EntryBase::new(EntryId("leaf1".into()), Some(EntryId("u1".into()))) }),
+            target_u1.clone(),
+            target_ds.clone(),
+        ];
+        assert!(!conv_progressed_outside_target(
+            &out_of_order,
+            &[4, 3],
+            &target_path,
+            "acp",
+            &driver,
+            "S1",
+        ));
+
+        // Now place a progression entry for S1 BEFORE its parent `u1` in `entries`.
+        let progressed = vec![
+            seq(2, user_entry("u2_s1", Some("u1"), "continued on S1")),
+            target_u1.clone(),
+            target_ds.clone(),
+        ];
+        assert!(conv_progressed_outside_target(
+            &progressed,
+            &[2, 1],
+            &target_path,
+            "acp",
+            &driver,
+            "S1",
+        ));
+
+        // A bare DriverState with dispatched submission id marks S1 progressed even without a message.
+        let dispatched = vec![
+            seq(2, ds_entry("ds_sub", Some("u1"), "S1", "S1", Some("sub-2"))),
+            target_u1,
+            target_ds,
+        ];
+        assert!(conv_progressed_outside_target(
+            &dispatched,
+            &[2, 1],
+            &target_path,
+            "acp",
+            &driver,
+            "S1",
+        ));
     }
 }

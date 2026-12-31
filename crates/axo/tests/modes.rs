@@ -440,15 +440,13 @@ async fn navigation_out_of_removed_mode_restores_selection() {
         .unwrap();
     assert!(session.modes().is_empty());
     let inside = EntryId(inside.entry.id().unwrap().to_owned());
-    within(session.navigate(Some(inside), Default::default()))
-        .await
-        .unwrap();
+    within(session.navigate(Some(inside))).await.unwrap();
     assert!(Arc::ptr_eq(&pinned, &session.mode().unwrap()));
     assert_eq!(session.model().unwrap().id(), "planner");
     assert_eq!(session.thinking(), Some(ThinkingLevel::High));
     assert_eq!(session.service_tier(), Some(ServiceTier::Standard));
     let before = EntryId(before.entry.id().unwrap().to_owned());
-    within(session.navigate(Some(before), Default::default()))
+    within(session.navigate(Some(before)))
         .await
         .unwrap();
     assert_original_selection(&session);
@@ -498,7 +496,7 @@ async fn mode_follows_navigation_and_survives_reopening() {
     let entered_id = EntryId(conversation_leaf.entry.id().unwrap().to_owned());
     assert_eq!(entered.live.setup.selected.mode.as_deref(), Some("plan"));
     assert_eq!(session.mode().unwrap().name, "plan");
-    within(session.navigate(Some(before), Default::default()))
+    within(session.navigate(Some(before)))
         .await
         .unwrap();
     assert!(session.mode().is_none());
@@ -512,9 +510,7 @@ async fn mode_follows_navigation_and_survives_reopening() {
             .mode
             .is_none()
     );
-    within(session.navigate(Some(entered_id), Default::default()))
-        .await
-        .unwrap();
+    within(session.navigate(Some(entered_id))).await.unwrap();
     assert_eq!(session.mode().unwrap().name, "plan");
     assert_eq!(
         session
@@ -681,14 +677,12 @@ async fn navigation_across_a_mode_boundary_switches_its_model() {
         .find(|entry| entry["type"] == "message" && entry["message"]["role"] == "assistant")
         .expect("assistant entry");
     let entered = EntryId(entered["id"].as_str().unwrap().to_owned());
-    within(session.navigate(Some(before), Default::default()))
+    within(session.navigate(Some(before)))
         .await
         .unwrap();
     assert_eq!(session.model().unwrap().id(), "m");
     assert!(session.mode().is_none());
-    within(session.navigate(Some(entered), Default::default()))
-        .await
-        .unwrap();
+    within(session.navigate(Some(entered))).await.unwrap();
     assert_eq!(session.model().unwrap().id(), "planner");
     assert_eq!(session.mode().unwrap().name, "plan");
     session.set_mode(None).await.unwrap();
@@ -1253,9 +1247,7 @@ async fn accepted_result_stays_settled_across_navigation() {
         .unwrap();
     let mut events = session.attach(None).await.events;
     let marker = EntryId(marker.entry.id().unwrap().to_owned());
-    within(session.navigate(Some(marker), Default::default()))
-        .await
-        .unwrap();
+    within(session.navigate(Some(marker))).await.unwrap();
     assert_eq!(session.mode().unwrap().name, "plan");
     assert_eq!(pending_call(&session).await, None);
     while let Ok(event) = events.try_recv() {
@@ -1415,7 +1407,7 @@ async fn navigating_before_the_yield_clears_the_review() {
     within(session.prompt("Plan only.")).await.unwrap();
     let mut events = session.attach(None).await.events;
     let before = EntryId(before.entry.id().unwrap().to_owned());
-    within(session.navigate(Some(before), Default::default()))
+    within(session.navigate(Some(before)))
         .await
         .unwrap();
     result_resolved(&mut events, "final", ResultResolution::Superseded).await;

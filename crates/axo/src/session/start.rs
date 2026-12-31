@@ -97,6 +97,7 @@ pub(crate) struct SessionSetup {
     pub(crate) inherited: Arc<Inherited>,
     pub(crate) layers: Layers,
     pub(crate) merged: Option<(ResolvedDefinitions, Vec<Diagnostic>)>,
+    pub(crate) initial_backend: SessionBackend,
     pub(crate) backend: SessionBackend,
     pub(crate) driver_factory: Option<Arc<dyn SessionDriverFactory>>,
     pub(crate) driver_launch: DriverLaunch,
@@ -169,6 +170,7 @@ impl Session {
             inherited,
             mut layers,
             merged,
+            initial_backend,
             backend,
             driver_factory,
             driver_launch,
@@ -560,6 +562,7 @@ impl Session {
             SessionHooks {
                 events: events.clone(),
                 inherited: inherited.clone(),
+                initial_backend: initial_backend.clone(),
                 backend_state: Mutex::new(BackendState {
                     backend: backend.clone(),
                     capabilities: initial_caps,
@@ -569,6 +572,7 @@ impl Session {
                 runtime: runtime.clone(),
                 run_active: AtomicBool::new(false),
                 active_driver_run: Mutex::new(None),
+                detached_teardowns: tokio::sync::Mutex::new(Vec::new()),
                 driver_context: Mutex::new(initial_driver_context),
                 definitions: definitions.clone(),
                 session_id: session_id.clone(),

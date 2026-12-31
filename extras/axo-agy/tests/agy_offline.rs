@@ -13,18 +13,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axo::{
     Axo, ConfigLayer, ConfigSource, DeliveryMode, DriverInitContext, DriverModel, Exposure,
-    HostTool, JsonlStore, ModeGuidance, ProjectAccess, PromptInput, PromptPart, Registrations,
-    SessionGuidance, SessionOptions, SessionToolInfo, StaticEnv, ToolInvocationStyle, ToolLimits,
-    UserConfig,
+    HostDelivery, HostMessage, HostTool, JsonlStore, ModeGuidance, ProjectAccess, PromptInput,
+    PromptPart, Registrations, SessionGuidance, SessionOptions, SessionToolInfo, StaticEnv,
+    ToolInvocationStyle, ToolLimits, UserConfig,
 };
 use axo_acp::{
     AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, BuiltinToolPolicy,
     ConversationRole, HookBridge,
 };
-use axo_agent::{ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
+use axo_agent::{
+    AgentMessage, ExecutionMode, Replay, SteerSignal, Tool, ToolContext, ToolError, ToolOutput,
+};
 use axo_agy::{AgyHookBridge, plugin, prompt};
 use axo_ai::{
-    FileCredentialStore, Models, ModelsConfig, ModelsOptions, ThinkingLevel, ToolCall, UserBlock,
+    ApiKind, AssistantBlock, AssistantMessage, FileCredentialStore, Message, Models, ModelsConfig,
+    ModelsOptions, ServiceTier, StopReason, ThinkingLevel, ToolCall, Usage, UserBlock, now_ms,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -349,6 +352,78 @@ impl Tool for FinishRunTool {
     }
 }
 
+struct CaptureSteerSignalTool {
+    slot: Arc<std::sync::Mutex<Option<SteerSignal>>>,
+}
+
+#[async_trait]
+impl Tool for CaptureSteerSignalTool {
+    fn name(&self) -> &str {
+        "capture_steer"
+    }
+
+    fn description(&self) -> &str {
+        "Captures the live steering signal for test assertions"
+    }
+
+    fn parameters(&self) -> &Value {
+        static SCHEMA: std::sync::LazyLock<Value> =
+            std::sync::LazyLock::new(|| json!({"type": "object", "properties": {}}));
+        &SCHEMA
+    }
+
+    fn replay(&self, _call: &ToolCall) -> Replay {
+        Replay::Safe
+    }
+
+    async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        *self.slot.lock().unwrap() = Some(cx.steer);
+        Ok(ToolOutput::default())
+    }
+}
+
+fn test_assistant_text(text: &str) -> AssistantMessage {
+    AssistantMessage {
+        content: vec![AssistantBlock::Text {
+            text: text.into(),
+            text_signature: None,
+        }],
+        api: ApiKind::ProviderEncoded,
+        provider: "fake-agy".into(),
+        model: "test-model".into(),
+        response_model: None,
+        response_id: None,
+        provider_thinking_level: None,
+        thinking_level: None,
+        service_tier: ServiceTier::Standard,
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        failure: None,
+        raw_stop_reason: None,
+        timestamp: now_ms(),
+        duration_ms: Some(1),
+    }
+}
+
+fn message_text(msg: &AgentMessage) -> Option<String> {
+    let blocks: &[UserBlock] = match msg {
+        AgentMessage::Llm(Message::Assistant(a)) => {
+            return a.content.iter().find_map(|b| match b {
+                AssistantBlock::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+        }
+        AgentMessage::Llm(Message::User(u)) => &u.content,
+        AgentMessage::Custom(c) => &c.content,
+        _ => return None,
+    };
+    blocks.iter().find_map(|b| match b {
+        UserBlock::Text { text } => Some(text.clone()),
+        _ => None,
+    })
+}
+
 struct ControlledAcpAdapter {
     script: PathBuf,
     gate_file: PathBuf,
@@ -498,6 +573,15 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
     .build();
 
     let finish_tool = HostTool::direct(Arc::new(|_| Arc::new(FinishRunTool)));
+    let steer_slot = Arc::new(std::sync::Mutex::new(None));
+    let capture_tool = {
+        let slot = Arc::clone(&steer_slot);
+        HostTool::direct(Arc::new(move |_| {
+            Arc::new(CaptureSteerSignalTool {
+                slot: Arc::clone(&slot),
+            })
+        }))
+    };
     let session = Arc::new(
         axo.create_session(SessionOptions {
             cwd: work,
@@ -505,7 +589,7 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
             project_access: Some(ProjectAccess::Trust),
             exec_env: Some(Arc::new(StaticEnv::host())),
             host: Registrations {
-                tools: vec![finish_tool],
+                tools: vec![finish_tool, capture_tool],
                 ..Default::default()
             },
             ..Default::default()
@@ -548,7 +632,24 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
     assert_eq!(unknown_reply, json!({}));
 
     // 2. Side conversation denies even axo MCP calls, and never steals main steers.
+    let run = session.active_driver_run().expect("active driver run");
+    run.execute_tool(
+        "tc_cap".into(),
+        "capture_steer".into(),
+        Default::default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let steer_signal = steer_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured steer signal");
+
     session.steer("main text steer").await.unwrap();
+    assert!(steer_signal.is_pending());
+    assert_eq!(session.attach(None).await.live.queued.len(), 1);
     let env_clone = hook_env.clone();
     let (side_pre_tool, side_pre_inv, side_stop) = tokio::task::spawn_blocking(move || {
         let pre_tool = run_hook_binary(
@@ -611,14 +712,27 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
     assert_eq!(deny_foreign["decision"], "deny");
     assert_eq!(deny_builtin["decision"], "deny");
 
-    // 4. Text-only steer survives idempotent retries and ACKs on invocationNum 2.
+    // 4. Text-only steer ACKs immediately on PreInvocation(1), survives exact retry, and PreInvocation(2) is empty.
     let env_clone = hook_env.clone();
-    let (inv1_first, inv1_retry, inv2) = tokio::task::spawn_blocking(move || {
-        let inv1_first = run_hook_binary(
+    let inv1_first = tokio::task::spawn_blocking(move || {
+        run_hook_binary(
             "PreInvocation",
             &env_clone,
             br#"{"conversationId":"conv-main","invocationNum":1}"#,
-        );
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        inv1_first,
+        json!({ "injectSteps": [{ "userMessage": "main text steer" }] })
+    );
+    assert!(!steer_signal.is_pending());
+    assert!(session.attach(None).await.live.queued.is_empty());
+    assert!(run.peek_mid_turn().steers.is_empty());
+
+    let env_clone = hook_env.clone();
+    let (inv1_retry, inv2) = tokio::task::spawn_blocking(move || {
         let inv1_retry = run_hook_binary(
             "PreInvocation",
             &env_clone,
@@ -629,14 +743,10 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
             &env_clone,
             br#"{"conversationId":"conv-main","invocationNum":2}"#,
         );
-        (inv1_first, inv1_retry, inv2)
+        (inv1_retry, inv2)
     })
     .await
     .unwrap();
-    assert_eq!(
-        inv1_first,
-        json!({ "injectSteps": [{ "userMessage": "main text steer" }] })
-    );
     assert_eq!(inv1_retry, inv1_first);
     assert_eq!(inv2, json!({}));
 
@@ -710,7 +820,6 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
     assert_eq!(stop_terminal_hook, json!({}));
 
     // 6. Execute a tool returning `end_run: true` -> PreInvocation returns `terminate`.
-    let run = session.active_driver_run().expect("active driver run");
     run.execute_tool(
         "tc_end".into(),
         "finish_now".into(),
@@ -748,5 +857,433 @@ async fn hook_bridge_routes_main_side_unknown_and_two_phase_steers() {
         .unwrap()
         .unwrap();
     assert_eq!(outcome, axo_agent::RunOutcome::Done);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn hook_bridge_post_invocation_immediate_ack_dedup_and_journal_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let script = write_gated_acp_script(dir.path());
+    let gate_file = dir.path().join("release.gate");
+    let entered_file = dir.path().join("release.gate.entered");
+
+    let (bridge_tx, bridge_rx) = oneshot::channel();
+    let adapter = ControlledAcpAdapter {
+        script,
+        gate_file: gate_file.clone(),
+        policy: BuiltinToolPolicy::AllowList(Vec::new()),
+        bridge_tx: std::sync::Mutex::new(Some(bridge_tx)),
+    };
+
+    let models_config = ModelsConfig::parse_jsonc(&json!({"providers": {}}).to_string()).unwrap();
+    let models = Arc::new(
+        Models::load(ModelsOptions {
+            http_client: None,
+            websocket_client: None,
+            cache_dir: None,
+            config: models_config,
+            extended_context: false,
+            credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
+        })
+        .await
+        .unwrap(),
+    );
+
+    let axo = Axo::builder(
+        models,
+        Arc::new(JsonlStore::new(dir.path().join("sessions"))),
+    )
+    .config(Arc::new(MinimalConfig))
+    .driver(Arc::new(AcpDriverFactory::new(Arc::new(adapter))))
+    .unwrap()
+    .build();
+
+    let steer_slot = Arc::new(std::sync::Mutex::new(None));
+    let capture_tool = {
+        let slot = Arc::clone(&steer_slot);
+        HostTool::direct(Arc::new(move |_| {
+            Arc::new(CaptureSteerSignalTool {
+                slot: Arc::clone(&slot),
+            })
+        }))
+    };
+    let session = Arc::new(
+        axo.create_session(SessionOptions {
+            cwd: work,
+            model: Some("fake-agy/test-model".into()),
+            project_access: Some(ProjectAccess::Trust),
+            exec_env: Some(Arc::new(StaticEnv::host())),
+            host: Registrations {
+                tools: vec![capture_tool],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+
+    let bridge = bridge_rx.await.expect("hook bridge started");
+    let hook_env = bridge.env();
+
+    let prompt_task = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.prompt("hello post").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !entered_file.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("fake ACP entered session/prompt");
+
+    let run = session.active_driver_run().expect("active driver run");
+    run.execute_tool(
+        "tc_cap".into(),
+        "capture_steer".into(),
+        Default::default(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let steer_signal = steer_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured steer signal");
+
+    // Commit Round N-1 before PostInvocation(1).
+    run.commit_round(test_assistant_text("round 1"), Vec::new(), None)
+        .await
+        .unwrap();
+
+    // Queue a quiet delivery AND a text steer.
+    session
+        .post(HostMessage {
+            custom_type: "host_note".into(),
+            text: "quiet delivery".into(),
+            display: false,
+            delivery: HostDelivery::Quiet,
+        })
+        .await
+        .unwrap();
+    session.steer("post steer").await.unwrap();
+    assert!(steer_signal.is_pending());
+    assert_eq!(session.attach(None).await.live.queued.len(), 1);
+
+    // PostInvocation(1) injects delivery + steer with force_continue and ACKs immediately.
+    let env_clone = hook_env.clone();
+    let post1 = tokio::task::spawn_blocking(move || {
+        run_hook_binary(
+            "PostInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":1}"#,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        post1,
+        json!({
+            "injectSteps": [
+                { "systemMessage": { "systemMessage": "quiet delivery" } },
+                { "userMessage": "post steer" }
+            ],
+            "terminationBehavior": "force_continue"
+        })
+    );
+    assert!(!steer_signal.is_pending());
+    assert!(session.attach(None).await.live.queued.is_empty());
+    assert!(run.peek_mid_turn().is_empty());
+
+    // Exact same retry returns identical injectSteps + force_continue; PreInvocation(2) returns {}.
+    let env_clone = hook_env.clone();
+    let (post1_retry, pre2) = tokio::task::spawn_blocking(move || {
+        let post1_retry = run_hook_binary(
+            "PostInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":1}"#,
+        );
+        let pre2 = run_hook_binary(
+            "PreInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":2}"#,
+        );
+        (post1_retry, pre2)
+    })
+    .await
+    .unwrap();
+    assert_eq!(post1_retry, post1);
+    assert_eq!(pre2, json!({}));
+
+    // Commit Round N and verify strict journal order: [round 1, quiet delivery, post steer, round 2].
+    run.commit_round(test_assistant_text("round 2"), Vec::new(), None)
+        .await
+        .unwrap();
+    let texts: Vec<String> = session
+        .attach(None)
+        .await
+        .live
+        .messages
+        .iter()
+        .filter_map(message_text)
+        .collect();
+    let r1 = texts.iter().position(|t| t == "round 1").expect("round 1");
+    let deliv = texts
+        .iter()
+        .position(|t| t == "quiet delivery")
+        .expect("quiet delivery");
+    let steer = texts
+        .iter()
+        .position(|t| t == "post steer")
+        .expect("post steer");
+    let r2 = texts.iter().position(|t| t == "round 2").expect("round 2");
+    assert!(
+        r1 < deliv && deliv < steer && steer < r2,
+        "expected [round 1, quiet delivery, post steer, round 2], got {texts:?}"
+    );
+
+    // Late image steer arriving before a retry of PostInvocation(2) MUST still return the cached
+    // injectSteps (preserving already-ACKed text), while leaving the image steer queued so the
+    // next hook triggers `terminate`.
+    session.steer("text before image retry").await.unwrap();
+    let env_clone = hook_env.clone();
+    let post2 = tokio::task::spawn_blocking(move || {
+        run_hook_binary(
+            "PostInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":2}"#,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        post2,
+        json!({
+            "injectSteps": [{ "userMessage": "text before image retry" }],
+            "terminationBehavior": "force_continue"
+        })
+    );
+    assert!(!steer_signal.is_pending());
+
+    let tiny_png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    )
+    .expect("valid 1x1 PNG");
+    session
+        .steer(PromptInput {
+            parts: vec![
+                PromptPart::Text {
+                    text: "late image".into(),
+                },
+                PromptPart::Content {
+                    name: "dot.png".into(),
+                    bytes: tiny_png,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let env_clone = hook_env.clone();
+    let (post2_retry_with_image, pre3_image_terminate) = tokio::task::spawn_blocking(move || {
+        let retry = run_hook_binary(
+            "PostInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":2}"#,
+        );
+        let next = run_hook_binary(
+            "PreInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":3}"#,
+        );
+        (retry, next)
+    })
+    .await
+    .unwrap();
+    assert_eq!(post2_retry_with_image, post2);
+    assert_eq!(
+        pre3_image_terminate,
+        json!({ "terminationBehavior": "terminate" })
+    );
+    assert!(steer_signal.is_pending());
+    assert_eq!(session.attach(None).await.live.queued.len(), 1);
+
+    fs::write(&gate_file, "go\n").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), prompt_task)
+        .await
+        .expect("prompt finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, axo_agent::RunOutcome::Done);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn hook_bridge_idle_post_invocation_preserves_active_round_for_finish_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let script = dir.path().join("fake-acp-usage.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    id=""
+    case "$line" in
+        *'"id":'*)
+            rest=${line#*\"id\":}
+            id=${rest%%[!0-9]*}
+            ;;
+    esac
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-agy","version":"1.6.1"},"agentCapabilities":{"mcpCapabilities":{"http":true},"sessionCapabilities":{"close":{}}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"conv-main"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"conv-main","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final reply"}}}}\n'
+            printf 'ready\n' > "${FAKE_GATE_FILE}.entered"
+            while [ ! -f "$FAKE_GATE_FILE" ]; do
+                sleep 0.02
+            done
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens","usage":{"inputTokens":123,"outputTokens":45}}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let gate_file = dir.path().join("release.gate");
+    let entered_file = dir.path().join("release.gate.entered");
+    let (bridge_tx, bridge_rx) = oneshot::channel();
+    let adapter = ControlledAcpAdapter {
+        script,
+        gate_file: gate_file.clone(),
+        policy: BuiltinToolPolicy::AllowList(Vec::new()),
+        bridge_tx: std::sync::Mutex::new(Some(bridge_tx)),
+    };
+
+    let models_config = ModelsConfig::parse_jsonc(&json!({"providers": {}}).to_string()).unwrap();
+    let models = Arc::new(
+        Models::load(ModelsOptions {
+            http_client: None,
+            websocket_client: None,
+            cache_dir: None,
+            config: models_config,
+            extended_context: false,
+            credentials: Arc::new(FileCredentialStore::new(dir.path().join("auth.json"))),
+        })
+        .await
+        .unwrap(),
+    );
+    let axo = Axo::builder(
+        models,
+        Arc::new(JsonlStore::new(dir.path().join("sessions"))),
+    )
+    .config(Arc::new(MinimalConfig))
+    .driver(Arc::new(AcpDriverFactory::new(Arc::new(adapter))))
+    .unwrap()
+    .build();
+    let session = Arc::new(
+        axo.create_session(SessionOptions {
+            cwd: work,
+            model: Some("fake-agy/test-model".into()),
+            project_access: Some(ProjectAccess::Trust),
+            exec_env: Some(Arc::new(StaticEnv::host())),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+
+    let bridge = bridge_rx.await.expect("hook bridge started");
+    let hook_env = bridge.env();
+    let prompt_task = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.prompt("hello idle post").await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !entered_file.exists()
+            || session.attach(None).await.live.streaming.is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("fake ACP streamed assistant chunk");
+
+    // Idle PostInvocation(1) must return {} without flushing TurnCoordinator's active round.
+    let env_clone = hook_env.clone();
+    let post1 = tokio::task::spawn_blocking(move || {
+        run_hook_binary(
+            "PostInvocation",
+            &env_clone,
+            br#"{"conversationId":"conv-main","invocationNum":1}"#,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(post1, json!({}));
+
+    let mid_live = session.attach(None).await.live;
+    assert!(
+        mid_live.streaming.is_some(),
+        "active round should remain streaming after idle PostInvocation"
+    );
+    assert!(
+        !mid_live
+            .messages
+            .iter()
+            .any(|m| matches!(m, AgentMessage::Llm(Message::Assistant(_)))),
+        "idle PostInvocation must not commit assistant round early"
+    );
+
+    fs::write(&gate_file, "go\n").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), prompt_task)
+        .await
+        .expect("prompt finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, axo_agent::RunOutcome::Done);
+
+    let final_messages = session.attach(None).await.live.messages;
+    let assistant = final_messages
+        .iter()
+        .find_map(|m| match m {
+            AgentMessage::Llm(Message::Assistant(msg)) => Some(msg),
+            _ => None,
+        })
+        .expect("committed assistant message");
+    assert_eq!(assistant.stop_reason, StopReason::Length);
+    assert_eq!(assistant.usage.input, 123);
+    assert_eq!(assistant.usage.output, 45);
+    assert!(
+        assistant
+            .content
+            .iter()
+            .any(|b| matches!(b, AssistantBlock::Text { text, .. } if text == "final reply"))
+    );
+
     session.shutdown().await;
 }

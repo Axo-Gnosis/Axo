@@ -3,7 +3,7 @@
 //!
 //! `drive --dir <dir> [--cwd <path>] [--model <provider/id>] [--thinking <level>]
 //! [--answer recommended|first] [--resume <session.jsonl> [--fork <entry-id>]]
-//! [--navigate <entry-id|root> [--summarize]] [--request-id <id>] [--commands]
+//! [--navigate <entry-id|root>] [--request-id <id>] [--commands]
 //! [--attach <path>]... [--cgroup] [<prompt>]`
 //!
 //! A prompt naming a built-in command (`/compact`, `/shake images`, `/model <provider/id>`,
@@ -28,8 +28,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axo::{
-    Answer, AnswerValue, AskBlock, Command, NavigateOptions, PromptInput, PromptPart,
-    PromptRequest, PromptResult, Session, SessionEvent, SessionOptions, Supervision,
+    Answer, AnswerValue, AskBlock, Command, PromptInput, PromptPart, PromptRequest, PromptResult,
+    Session, SessionEvent, SessionOptions, Supervision,
 };
 use axo::{Entry, EntryId};
 use axo_agent::AgentEvent;
@@ -78,7 +78,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut resume = None;
     let mut fork = None;
     let mut navigate = None;
-    let mut summarize = false;
     let mut request_id = None;
     let mut commands = false;
     let mut attachments = Vec::new();
@@ -105,7 +104,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--navigate" => {
                 navigate = Some(args.next().ok_or("--navigate needs an entry id or root")?)
             }
-            "--summarize" => summarize = true,
             "--request-id" => request_id = Some(args.next().ok_or("--request-id needs an id")?),
             "--commands" => commands = true,
             "--cgroup" => cgroup = true,
@@ -145,9 +143,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if navigate.is_some() && resume.is_none() {
         return Err("--navigate needs --resume".into());
-    }
-    if summarize && navigate.is_none() {
-        return Err("--summarize needs --navigate".into());
     }
     if navigate.is_some() && fork.is_some() {
         return Err("--navigate cannot be combined with --fork".into());
@@ -210,17 +205,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(target) = navigate {
         let target = (target != "root").then(|| EntryId::from(target));
-        run_maintenance(
-            &session,
-            session.navigate(
-                target,
-                NavigateOptions {
-                    summarize,
-                    focus: None,
-                },
-            ),
-        )
-        .await?;
+        run_maintenance(&session, session.navigate(target)).await?;
     }
     if let Some(command) = command {
         run_maintenance(&session, session.run_command(command)).await?;

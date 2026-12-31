@@ -67,7 +67,7 @@ pub(crate) fn base_with_id(id: EntryId) -> EntryBase {
     EntryBase::new(id, None)
 }
 
-/// A base for a position move (`leaf`, `branch_summary`): its parent is `target`, not the
+/// A base for a position move (`leaf`): its parent is `target`, not the
 /// current position.
 pub(crate) fn base_at(target: Option<EntryId>) -> EntryBase {
     EntryBase::new(EntryId(String::new()), target)
@@ -75,7 +75,7 @@ pub(crate) fn base_at(target: Option<EntryId>) -> EntryBase {
 
 /// Entries whose parent is their own target rather than the current position.
 fn moves_position(entry: &Entry) -> bool {
-    matches!(entry, Entry::Leaf { .. } | Entry::BranchSummary { .. })
+    matches!(entry, Entry::Leaf { .. })
 }
 
 struct Append {

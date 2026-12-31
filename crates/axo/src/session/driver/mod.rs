@@ -8,7 +8,7 @@ mod runtime;
 pub use registry::{DriverRegistry, SessionDriverFactory};
 pub use runtime::{DriverInitContext, DriverRun};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -413,6 +413,104 @@ pub struct MidTurnAck {
     pub take_deliveries: bool,
 }
 
+/// Messages acknowledged and committed by [`DriverRun::ack_mid_turn`], grouped by stage.
+#[derive(Debug, Clone, Default)]
+pub struct AckedMidTurn {
+    pub deliveries: Vec<QueuedMessage>,
+    pub steers: Vec<QueuedMessage>,
+    pub notices: Vec<QueuedMessage>,
+}
+
+/// How an external [`SessionDriver`] should move its live conversation during
+/// `Session::navigate`.
+#[derive(Debug, Clone)]
+pub enum DriverNavigateMode {
+    Resume { state: Value },
+    ForkAt { checkpoint: Value, state: Option<Value> },
+    Fresh,
+}
+
+enum DriverNavigateSeed {
+    Ready(Option<String>),
+    Lazy(Box<dyn FnOnce() -> Option<String> + Send>),
+}
+
+/// Request handed to [`SessionDriver::navigate`].
+pub struct DriverNavigateRequest {
+    pub mode: DriverNavigateMode,
+    pub target_cwd: PathBuf,
+    pub has_history: bool,
+    seed: DriverNavigateSeed,
+}
+
+impl std::fmt::Debug for DriverNavigateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seed = match &self.seed {
+            DriverNavigateSeed::Ready(Some(_)) => "Ready(Some(..))",
+            DriverNavigateSeed::Ready(None) => "Ready(None)",
+            DriverNavigateSeed::Lazy(_) => "Lazy(..)",
+        };
+        f.debug_struct("DriverNavigateRequest")
+            .field("mode", &self.mode)
+            .field("target_cwd", &self.target_cwd)
+            .field("has_history", &self.has_history)
+            .field("seed", &seed)
+            .finish()
+    }
+}
+
+#[expose]
+impl DriverNavigateRequest {
+    /// Creates a request with an already-computed history seed.
+    #[ext(skip = "driver navigation request")]
+    pub fn new(
+        mode: DriverNavigateMode,
+        target_cwd: PathBuf,
+        has_history: bool,
+        history_seed: Option<String>,
+    ) -> Self {
+        Self {
+            mode,
+            target_cwd,
+            has_history,
+            seed: DriverNavigateSeed::Ready(history_seed),
+        }
+    }
+
+    /// Creates a request whose history seed is materialized only if [`Self::take_history_seed`]
+    /// is called, avoiding transcript serialization on `Resume` and `ForkAt` fast paths.
+    #[ext(skip = "driver navigation request")]
+    pub fn with_lazy_seed(
+        mode: DriverNavigateMode,
+        target_cwd: PathBuf,
+        has_history: bool,
+        make_seed: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> Self {
+        Self {
+            mode,
+            target_cwd,
+            has_history,
+            seed: DriverNavigateSeed::Lazy(Box::new(make_seed)),
+        }
+    }
+
+    /// Materializes and consumes the history seed. Subsequent calls return `None`.
+    #[ext(skip = "driver navigation request")]
+    pub fn take_history_seed(&mut self) -> Option<String> {
+        match std::mem::replace(&mut self.seed, DriverNavigateSeed::Ready(None)) {
+            DriverNavigateSeed::Ready(seed) => seed,
+            DriverNavigateSeed::Lazy(make_seed) => make_seed(),
+        }
+    }
+}
+
+/// Result returned by [`SessionDriver::navigate`] before `Entry::Leaf` is committed.
+#[derive(Debug, Clone)]
+pub struct DriverNavigateOutcome {
+    pub state: Option<Value>,
+    pub fallback_notice: Option<String>,
+}
+
 /// Summary metadata for a registered [`SessionDriverFactory`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -505,6 +603,21 @@ pub trait SessionDriver: Send + Sync {
     ) -> Result<DriverAnswer, Error> {
         Err(Error::UnsupportedByBackend {
             capability: "side".into(),
+            backend: "driver".into(),
+        })
+    }
+
+    /// Extracts the driver's conversation id from a serialized `Entry::DriverState.state`
+    /// payload for branch-progression checks during in-place navigation.
+    fn state_conversation_id<'a>(&self, _state: &'a Value) -> Option<&'a str> {
+        None
+    }
+
+    /// Moves the live external driver conversation in place to match a `Session::navigate`
+    /// target before `Entry::Leaf` is committed to the journal.
+    async fn navigate(&self, _req: DriverNavigateRequest) -> Result<DriverNavigateOutcome, Error> {
+        Err(Error::UnsupportedByBackend {
+            capability: "navigate".into(),
             backend: "driver".into(),
         })
     }

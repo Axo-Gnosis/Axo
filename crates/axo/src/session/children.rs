@@ -630,6 +630,7 @@ async fn revive(seed: &ChildSeed) -> Result<Arc<Session>, Error> {
             ..Default::default()
         },
         merged: None,
+        initial_backend: header.backend,
         backend,
         driver_factory,
         driver_launch,

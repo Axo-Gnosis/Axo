@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axo::schemes::artifact::Artifacts;
-use axo::{Axo, ConfigLayer, NavigateOptions, PromptOverride, Session, ShakeMode};
+use axo::{Axo, ConfigLayer, PromptOverride, Session, ShakeMode};
 use axo::{CompactionReason, Entry, EntryBase, EntryId, JsonlStore, SeqEntry, SessionStore};
 use axo_agent::{AgentMessage, RunOutcome};
 use axo_ai::estimate::estimate_message_tokens;
@@ -306,10 +306,7 @@ async fn elide_preserves_skills_malformed_regions_and_the_complete_4k_boundary()
     session.shake(ShakeMode::Elide).await.unwrap();
     assert_eq!(edits(&entries(&axo, &session).await).len(), 2);
     assert_eq!(entries(&axo, &session).await.len(), raw.len());
-    session
-        .navigate(ids.last().cloned(), NavigateOptions::default())
-        .await
-        .unwrap();
+    session.navigate(ids.last().cloned()).await.unwrap();
     assert_eq!(ordinary(&entries(&axo, &session).await), before);
     assert!(api.requests().is_empty());
 }
@@ -370,10 +367,7 @@ async fn image_and_thinking_shakes_are_recoverable_and_idempotent() {
     }
     assert_eq!(edits(&entries(&axo, &session).await).len(), 2);
     assert_eq!(entries(&axo, &session).await.len(), raw.len());
-    session
-        .navigate(ids.last().cloned(), NavigateOptions::default())
-        .await
-        .unwrap();
+    session.navigate(ids.last().cloned()).await.unwrap();
     assert_eq!(ordinary(&entries(&axo, &session).await), before);
     assert!(api.requests().is_empty());
 }
@@ -950,10 +944,7 @@ async fn clearing_counts_marker_overhead_and_uses_the_exact_headroom_boundary() 
         let shaken = llm(&entries(&offline, &session).await);
         assert!(shaken.iter().any(|m| text(m) == protected));
         let candidate = estimated(&shaken) + estimate_message_tokens(&user("continue"));
-        session
-            .navigate(ids.last().cloned(), NavigateOptions::default())
-            .await
-            .unwrap();
+        session.navigate(ids.last().cloned()).await.unwrap();
         let path = session.path().to_path_buf();
         session.shutdown().await;
         drop(session);
@@ -1465,56 +1456,6 @@ async fn user_carryover_stops_at_the_first_whole_message_that_will_not_fit() {
     assert!(!preserved_user_ids.contains(&ids[0]));
     // The cut is at the pending user, not inside a turn: only history is summarized.
     assert_eq!(api.requests().len(), 1);
-}
-
-#[tokio::test]
-async fn branch_tool_results_neither_require_a_summary_nor_inflate_its_budget() {
-    for tool_only in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let turns = if tool_only {
-            Vec::new()
-        } else {
-            (0..3)
-                .map(|_| ScriptedTurn::Reply(reply_text(&"oversized summary ".repeat(50))))
-                .collect()
-        };
-        let (axo, api) = harness(dir.path(), settings(0), 100_000, turns).await;
-        let (session, ids) = seed(
-            &axo,
-            dir.path(),
-            vec![
-                user("Inspect source."),
-                call("read", "read", json!({"path":"source.txt"})),
-                result("read", "read", "large output ".repeat(3000)),
-            ],
-        )
-        .await;
-        let before = ordinary(&entries(&axo, &session).await);
-        let result = session
-            .navigate(
-                tool_only.then(|| ids[1].clone()),
-                NavigateOptions {
-                    summarize: true,
-                    focus: None,
-                },
-            )
-            .await;
-        if tool_only {
-            result.unwrap();
-            assert!(api.requests().is_empty());
-            assert_eq!(ordinary(&entries(&axo, &session).await), before[..2]);
-        } else {
-            assert!(result.is_err());
-            assert_eq!(api.requests().len(), 3);
-            assert_eq!(ordinary(&entries(&axo, &session).await), before);
-        }
-        assert!(
-            !entries(&axo, &session)
-                .await
-                .iter()
-                .any(|entry| matches!(*entry.entry, Entry::BranchSummary { .. }))
-        );
-    }
 }
 
 #[tokio::test]

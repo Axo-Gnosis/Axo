@@ -611,7 +611,6 @@ fn remap(mut entry: Entry, map: &Map) -> Entry {
         | Entry::ModeChange { .. }
         | Entry::Usage { .. }
         | Entry::Compaction { .. }
-        | Entry::BranchSummary { .. }
         | Entry::Custom { .. }
         | Entry::ScriptStore { .. }
         | Entry::ContextEdit { .. }

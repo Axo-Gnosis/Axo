@@ -608,7 +608,7 @@ impl Axo {
             });
         }
         let projection = project(&entries, None);
-        let saved_backend = projection.backend.clone().unwrap_or(header.backend);
+        let initial_backend = header.backend;
         let recovery = options.recovery;
         self.start_existing(
             SessionOptions {
@@ -616,7 +616,7 @@ impl Axo {
                 ..options
             },
             header.id,
-            saved_backend,
+            initial_backend,
             writer,
             entries,
             projection,
@@ -842,6 +842,7 @@ impl Axo {
             inherited: resolved.inherited,
             layers: resolved.layers,
             merged: Some(resolved.merged),
+            initial_backend: resolved.backend.clone(),
             backend: resolved.backend,
             driver_factory: resolved.driver_factory,
             driver_launch: DriverLaunch::Create,
@@ -863,12 +864,16 @@ impl Axo {
         &self,
         options: SessionOptions,
         session_id: String,
-        saved_backend: SessionBackend,
+        initial_backend: SessionBackend,
         writer: Box<dyn SessionWriter>,
         entries: Vec<SeqEntry>,
         projection: Projection,
         recovery: RecoveryPolicy,
     ) -> Result<Session, Error> {
+        let saved_backend = projection
+            .backend
+            .clone()
+            .unwrap_or_else(|| initial_backend.clone());
         let resolved = self.resolve_start(options, Some(saved_backend), &projection)?;
         let driver_launch = if let SessionBackend::Driver { driver } = &resolved.backend {
             DriverLaunch::Resume(
@@ -883,6 +888,7 @@ impl Axo {
             inherited: resolved.inherited,
             layers: resolved.layers,
             merged: Some(resolved.merged),
+            initial_backend,
             backend: resolved.backend,
             driver_factory: resolved.driver_factory,
             driver_launch,

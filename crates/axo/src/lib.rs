@@ -65,12 +65,14 @@ pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_schem
 pub use session::transfer::{Packed, Unpacked};
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
-    AcceptResultOptions, ActiveModel, Activity, Attach, AttributedChange, ChangeAnchor,
+    AcceptResultOptions, AckedMidTurn, ActiveModel, Activity, Attach, AttributedChange,
+    ChangeAnchor,
     ChangeOutcome, ChangeScope, ChildHandle, CollectedChanges, ContextFilesInspection,
     ContextUsage, DeliveryMode, DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext,
-    DriverModel, DriverRegistry, DriverRun, DriverSideRequest, DriverToolOutcome, ExpectedDisk,
+    DriverModel, DriverNavigateMode, DriverNavigateOutcome, DriverNavigateRequest, DriverRegistry,
+    DriverRun, DriverSideRequest, DriverToolOutcome, ExpectedDisk,
     Fork, ForkOutcome, GuidanceOptions, HostDelivery, HostMessage, LiveSide, LiveSnapshot,
-    MaintenanceKind, MidTurnAck, ModeGuidance, NavigateOptions, PendingMidTurn, PendingNestedCall,
+    MaintenanceKind, MidTurnAck, ModeGuidance, PendingMidTurn, PendingNestedCall,
     PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput, RecoveryPolicy,
     Registrations, RequestSetup, RequestedTarget, RestoreConflict, RestoreError, RestoreFile,
     RestoreRequest, RestoreResult, RestoreTarget, ResultAccepted, ResultResolution, RunCancel,

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -328,6 +329,7 @@ impl SessionHooks {
         }
 
         let from = self.backend();
+        let from_driver_id = from.driver_id().map(str::to_owned);
         if from.is_driven() {
             return Err(Error::UnsupportedByBackend {
                 capability: "set_model".into(),
@@ -348,28 +350,52 @@ impl SessionHooks {
 
         let hooks = self.this.upgrade().ok_or(Error::SessionClosed)?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.reserve(
-            crate::session::MaintenanceKind::BackendSwitch,
-            false,
-            cancel.clone(),
-        )?;
+        let reserved = match &target {
+            ActiveModel::Registry(_) => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    return Err(Error::SessionClosed);
+                }
+                if self.activity.borrow().maintenance.is_some() {
+                    return Err(Error::Busy);
+                }
+                false
+            }
+            ActiveModel::Driver(_) => {
+                self.reserve(
+                    crate::session::MaintenanceKind::BackendSwitch,
+                    false,
+                    cancel.clone(),
+                )?;
+                true
+            }
+        };
         struct SwitchGuard<'a> {
             hooks: &'a SessionHooks,
+            reserved: bool,
             finished: bool,
+        }
+        impl SwitchGuard<'_> {
+            fn finish(&mut self, error: Option<String>, aborted: bool) {
+                if !self.finished {
+                    self.finished = true;
+                    if self.reserved {
+                        self.hooks.end_maintenance(false, error, aborted);
+                    }
+                }
+            }
         }
         impl Drop for SwitchGuard<'_> {
             fn drop(&mut self) {
-                if !self.finished {
-                    self.hooks.end_maintenance(false, None, true);
-                }
+                self.finish(None, true);
             }
         }
         let mut switch_guard = SwitchGuard {
             hooks: self,
+            reserved,
             finished: false,
         };
 
-        let result: Result<(Selection, bool), Error> = async {
+        let result: Result<((Selection, bool), Engine, Vec<(String, Value)>), Error> = async {
             let prepared = match &target {
                 ActiveModel::Registry(native_model) => {
                     let next_agent = hooks.build_native_engine(
@@ -455,6 +481,9 @@ impl SessionHooks {
                             (None, None, DriverLaunch::Create)
                         };
 
+                    // Wait for any detached teardown (e.g. session/close) from a prior instance
+                    // of this driver so rapid `Driver -> Native -> Driver` never races it.
+                    self.await_teardowns_for(&dm.driver).await;
                     self.check_live(&cancel)?;
 
                     // Start the new driver BEFORE writing any journal entries so a spawn failure
@@ -598,23 +627,46 @@ impl SessionHooks {
                 }
                 next_agent.set_messages(self.journal.view().projection.messages.clone());
             }
-            if let Engine::External(old_driver) = old_engine {
-                old_driver.shutdown().await;
-            }
-            if !stale_states.is_empty() {
-                self.retire_driver_states(stale_states).await;
-            }
-            Ok((applied, seeded))
+            Ok(((applied, seeded), old_engine, stale_states))
         }
         .await;
 
-        switch_guard.finished = true;
         match &result {
-            Ok(_) => self.end_maintenance(false, None, false),
-            Err(Error::MaintenanceAborted) => self.end_maintenance(false, None, true),
-            Err(err) => self.end_maintenance(false, Some(err.to_string()), false),
+            Ok(_) => switch_guard.finish(None, false),
+            Err(Error::MaintenanceAborted) => switch_guard.finish(None, true),
+            Err(err) => switch_guard.finish(Some(err.to_string()), false),
         }
-        result
+        match result {
+            Ok(((applied, seeded), old_engine, stale_states)) => {
+                let old_driver = match old_engine {
+                    Engine::External(driver) => Some(driver),
+                    Engine::Native(_) | Engine::Driven => None,
+                };
+                if old_driver.is_some() || !stale_states.is_empty() {
+                    let mut driver_ids = HashSet::new();
+                    if let Some(from) = from_driver_id {
+                        driver_ids.insert(from);
+                    }
+                    for (driver_id, _) in &stale_states {
+                        driver_ids.insert(driver_id.clone());
+                    }
+                    let teardown_hooks = hooks.clone();
+                    let handle = tokio::spawn(async move {
+                        if let Some(old_driver) = old_driver {
+                            old_driver.shutdown().await;
+                        }
+                        if !stale_states.is_empty() {
+                            teardown_hooks.retire_driver_states(stale_states).await;
+                        }
+                    });
+                    let mut list = self.detached_teardowns.lock().await;
+                    list.retain(|(_, existing)| !existing.is_finished());
+                    list.push((driver_ids, handle));
+                }
+                Ok((applied, seeded))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Records differences between the current branch and the selected setup,
