@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::context::prompt::escape_wrappers;
 use crate::error::Error;
-use crate::schemes::artifact::Artifacts;
+use crate::schemes::out::Outputs;
 use crate::session::children::SessionTable;
 use crate::session::{SessionEvent, journal};
 use crate::store::{Entry, Header, SeqEntry, TeamRef};
@@ -218,7 +218,7 @@ pub enum JobKind {
         command: String,
         tool: String,
         cwd: PathBuf,
-        artifact: u64,
+        output: u64,
         /// `None` for foreground commands retained for their helpers.
         promotion: Option<Promotion>,
         promoted_at: Option<i64>,
@@ -229,7 +229,7 @@ pub enum JobKind {
     Script {
         /// The display label supplied by the tool.
         label: String,
-        artifact: u64,
+        output: u64,
         promotion: Option<Promotion>,
         promoted_at: Option<i64>,
         ended_at: Option<i64>,
@@ -524,7 +524,7 @@ struct BgRun {
     tool: String,
     call_id: String,
     started_at: i64,
-    artifact: u64,
+    output: u64,
     promotion: Option<Promotion>,
     promoted_at: Option<i64>,
     ended_at: Option<i64>,
@@ -541,14 +541,14 @@ impl BgRun {
         tool: String,
         call_id: String,
         started_at: i64,
-        artifact: u64,
+        output: u64,
     ) -> Self {
         Self {
             label,
             tool,
             call_id,
             started_at,
-            artifact,
+            output,
             promotion: None,
             promoted_at: None,
             ended_at: None,
@@ -573,7 +573,7 @@ struct Register {
     tool: String,
     call_id: String,
     started_at: i64,
-    artifact: u64,
+    output: u64,
     control: Arc<JobControl>,
 }
 
@@ -643,7 +643,7 @@ impl Job {
                     promoted_at: bg.promoted_at,
                     ended_at: bg.ended_at,
                     exit: exit.clone(),
-                    artifact: bg.artifact,
+                    output: bg.output,
                 },
             ),
             Kind::Script(ScriptRun { bg, exit, .. }) => (
@@ -654,7 +654,7 @@ impl Job {
                     promoted_at: bg.promoted_at,
                     ended_at: bg.ended_at,
                     exit: exit.clone(),
-                    artifact: bg.artifact,
+                    output: bg.output,
                 },
             ),
             Kind::Child(run) => {
@@ -887,7 +887,7 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
                 session_id: owner,
                 job_id,
                 command,
-                artifact,
+                output,
                 script,
             } => {
                 let Some(id) = JobId::parse(job_id) else {
@@ -903,7 +903,7 @@ fn replay(session_id: &str, child_depth: u32, entries: &[SeqEntry]) -> Replayed 
                             tool.clone().unwrap_or_default(),
                             call_id.clone(),
                             *started_at,
-                            *artifact,
+                            *output,
                         )
                     };
                     jobs.insert(
@@ -1192,7 +1192,7 @@ impl JobRegistry {
         &self,
         unfinished: Vec<JobId>,
         entries: &[SeqEntry],
-        artifacts: &Artifacts,
+        outputs: &Outputs,
         host: &dyn JobHost,
     ) -> Result<(), Error> {
         for id in unfinished {
@@ -1200,16 +1200,16 @@ impl JobRegistry {
                 continue;
             };
             let (text, files) = match job.kind {
-                JobKind::Script { artifact, .. } => (
+                JobKind::Script { output, .. } => (
                     format!(
-                        "Script was interrupted when the session closed; it may have partially run. Output so far: artifact://{artifact}"
+                        "Script was interrupted when the session closed; it may have partially run. Output so far: out://{output}"
                     ),
                     interrupted_script_files(entries, &self.session_id, id),
                 ),
-                JobKind::Command { artifact, .. } => (
-                    if artifacts.find(artifact).is_some() {
+                JobKind::Command { output, .. } => (
+                    if outputs.find(output).is_some() {
                         format!(
-                            "Command was interrupted when the session closed; it may have partially run. Output so far: artifact://{artifact}"
+                            "Command was interrupted when the session closed; it may have partially run. Output so far: out://{output}"
                         )
                     } else {
                         "Command was interrupted when the session closed; it may have partially run. Its output is unavailable.".to_owned()
@@ -1368,7 +1368,7 @@ impl JobRegistry {
             tool,
             call_id,
             started_at,
-            artifact,
+            output,
             control,
         } = request;
         let mut state = self.lock();
@@ -1387,7 +1387,7 @@ impl JobRegistry {
                     mode: Mode::Foreground,
                     phase: Phase::Running,
                     control: Some(control),
-                    ..BgRun::replayed(label, tool, call_id, started_at, artifact)
+                    ..BgRun::replayed(label, tool, call_id, started_at, output)
                 }),
                 admission: Admission::Pending,
                 messages: BTreeMap::new(),
@@ -1428,7 +1428,7 @@ impl JobRegistry {
             job_id: id.to_string(),
             call_id: call_id.to_owned(),
             command: bg.label.clone(),
-            artifact: bg.artifact,
+            output: bg.output,
             started_at: bg.started_at,
             tool: Some(bg.tool.clone()),
             cwd,
@@ -2039,16 +2039,12 @@ impl JobRegistry {
             .collect()
     }
 
-    pub(crate) fn command_output(
-        &self,
-        call_id: &str,
-        artifacts_dir: &Path,
-    ) -> Option<CommandOutput> {
-        self.find_output(artifacts_dir, OutputKey::Call(call_id))
+    pub(crate) fn command_output(&self, call_id: &str, out_dir: &Path) -> Option<CommandOutput> {
+        self.find_output(out_dir, OutputKey::Call(call_id))
     }
 
-    pub(crate) fn job_output(&self, job_id: &str, artifacts_dir: &Path) -> Option<CommandOutput> {
-        self.find_output(artifacts_dir, OutputKey::Job(JobId::parse(job_id)?))
+    pub(crate) fn job_output(&self, job_id: &str, out_dir: &Path) -> Option<CommandOutput> {
+        self.find_output(out_dir, OutputKey::Job(JobId::parse(job_id)?))
     }
 
     pub(crate) fn command_jobs(&self, call_id: &str) -> Vec<String> {
@@ -2062,8 +2058,8 @@ impl JobRegistry {
             .collect()
     }
 
-    fn find_output(&self, artifacts_dir: &Path, key: OutputKey<'_>) -> Option<CommandOutput> {
-        let (id, artifact, path, progress) = {
+    fn find_output(&self, out_dir: &Path, key: OutputKey<'_>) -> Option<CommandOutput> {
+        let (id, output_id, path, progress) = {
             let state = self.lock();
             let (id, bg, output) = match key {
                 OutputKey::Job(id) => match &state.jobs.get(&id)?.kind {
@@ -2092,20 +2088,20 @@ impl JobRegistry {
             let (path, progress) = match output {
                 Some(output) => (output.path.clone(), Some(output.progress.subscribe())),
                 None => {
-                    let tail = crate::schemes::artifact::command_log_tail(&bg.tool, &bg.call_id);
-                    (artifacts_dir.join(format!("{}.{tail}", bg.artifact)), None)
+                    let tail = crate::schemes::out::command_log_tail(&bg.tool, &bg.call_id);
+                    (out_dir.join(format!("{}.{tail}", bg.output)), None)
                 }
             };
-            (id, bg.artifact, path, progress)
+            (id, bg.output, path, progress)
         };
         let Some(progress) = progress else {
-            return CommandOutput::open(id.to_string(), artifact, &path).ok();
+            return CommandOutput::open(id.to_string(), output_id, &path).ok();
         };
         let file = std::fs::File::open(&path).ok()?;
-        let index = std::fs::File::open(crate::schemes::artifact::stream_index_path(&path)).ok();
+        let index = std::fs::File::open(crate::schemes::out::stream_index_path(&path)).ok();
         Some(CommandOutput::new(
             id.to_string(),
-            artifact,
+            output_id,
             path,
             file,
             index,

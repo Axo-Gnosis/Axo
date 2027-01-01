@@ -21,7 +21,7 @@ use crate::{Command, Error, OutputChunk, OutputProgress, SeqEntry, SpawnReceipt}
 #[serde(rename_all = "camelCase")]
 pub struct OutputPage {
     pub job: String,
-    pub artifact: u64,
+    pub output: u64,
     pub progress: OutputProgress,
     pub bytes: Base64,
 }
@@ -51,7 +51,7 @@ impl<'a> SessionWire<'a> {
     ) -> Result<Option<CommandOutput>, Error> {
         let tools = self.session.hooks.tools.clone();
         tokio::task::spawn_blocking(move || {
-            lookup(&tools.runner.jobs, &id, tools.schemes.artifacts().dir())
+            lookup(&tools.runner.jobs, &id, tools.schemes.outputs().dir())
         })
         .await
         .map_err(|err| Error::Host(Box::new(err)))
@@ -266,7 +266,7 @@ async fn output_page(
         })?;
     Ok(Some(OutputPage {
         job: output.job().to_owned(),
-        artifact: output.artifact(),
+        output: output.output(),
         progress: *output.progress().borrow(),
         bytes: Base64(bytes),
     }))

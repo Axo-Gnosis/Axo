@@ -17,7 +17,7 @@ use crate::error::Error;
 use crate::input::{PromptPart, render};
 use crate::jobs::JobId;
 use crate::recovery::{self, RecoveryPlan, open_run, plan_recovery, unconsumed_submissions};
-use crate::schemes::artifact::{command_log_tail, command_logs};
+use crate::schemes::out::{command_log_tail, command_logs};
 use crate::store::{self, Entry, EntryId, SeqEntry, SubmissionKind};
 
 /// What `Session::start` runs after recovery.
@@ -95,7 +95,7 @@ impl SessionHooks {
             .reconcile(
                 unfinished,
                 &self.journal.view().entries,
-                self.tools.schemes.artifacts(),
+                self.tools.schemes.outputs(),
                 self,
             )
             .await
@@ -442,7 +442,7 @@ impl SessionHooks {
                 rerun,
                 requeue,
             } => {
-                let outputs = command_logs(self.tools.schemes.artifacts().dir());
+                let outputs = command_logs(self.tools.schemes.outputs().dir());
                 let routed = |call: ToolCall| match axo_agent::route(&tools, &catalog, &call) {
                     Ok(routed) => routed.call.into_owned(),
                     Err(_) => call,
@@ -451,10 +451,10 @@ impl SessionHooks {
                     .into_iter()
                     .map(&routed)
                     .map(|call| {
-                        let artifact = outputs
+                        let output = outputs
                             .get(&command_log_tail(&call.name, &call.id))
                             .copied();
-                        (call, artifact)
+                        (call, output)
                     })
                     .collect();
                 if policy == RecoveryPolicy::MarkInterrupted {
@@ -465,13 +465,13 @@ impl SessionHooks {
                 let mut admitted = Vec::new();
                 let results: Vec<Entry> = calls
                     .into_iter()
-                    .map(|(call, artifact)| {
+                    .map(|(call, output)| {
                         let mut text = format!(
                             "Tool {} was interrupted and may have partially run.",
                             call.name
                         );
-                        if let Some(n) = artifact {
-                            text.push_str(&format!(" Output so far: artifact://{n}"));
+                        if let Some(n) = output {
+                            text.push_str(&format!(" Output so far: out://{n}"));
                         }
                         self.journal.read(|view| {
                             report_finished_nested_calls(&mut text, &view.entries, &call.id);

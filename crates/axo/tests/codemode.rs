@@ -929,7 +929,7 @@ async fn clearing_stubs_an_old_script_and_its_result() {
         })
         .unwrap();
     assert!(
-        stub.starts_with("[shaken ~") && stub.contains("artifact://"),
+        stub.starts_with("[shaken ~") && stub.contains("out://"),
         "old code ({} bytes) was not stubbed",
         stub.len()
     );
@@ -941,7 +941,7 @@ async fn clearing_stubs_an_old_script_and_its_result() {
         })
         .unwrap();
     assert!(
-        cleared.starts_with("[shaken ~") && cleared.contains("artifact://"),
+        cleared.starts_with("[shaken ~") && cleared.contains("out://"),
         "old result ({} bytes) was not cleared",
         cleared.len()
     );

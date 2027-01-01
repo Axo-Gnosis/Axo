@@ -289,12 +289,6 @@ export type ApiKind = "anthropic-messages" | "openai-completions" | "openai-resp
 /**  Encoded and decoded by the provider's own `ProviderStream`; axo has no wire for it. */
 "provider-encoded";
 
-/**  The reserved numeric id and path for a session artifact. */
-export type ArtifactSlot = {
-	id: number,
-	path: string,
-};
-
 /**  One block of an `ask` document, in reading order. */
 export type AskBlock = AskBlock_Serialize | AskBlock_Deserialize;
 
@@ -1859,7 +1853,7 @@ export type Entry_Deserialize =
 	jobId: string,
 	callId: string,
 	command: string,
-	artifact: number,
+	output: number,
 	startedAt?: number,
 	tool?: string | null,
 	cwd?: string | null,
@@ -2226,7 +2220,7 @@ export type Entry_Serialize =
 	jobId: string,
 	callId: string,
 	command: string,
-	artifact: number,
+	output: number,
 	startedAt?: number,
 	tool?: string,
 	cwd?: string,
@@ -2918,13 +2912,13 @@ export type JobKind = JobKind_Serialize | JobKind_Deserialize;
 
 export type JobKind_Deserialize = { type: "command"; 
 /**  The display label supplied by the tool. */
-command: string; tool: string; cwd: string; artifact: number; 
+command: string; tool: string; cwd: string; output: number; 
 /**  `None` for foreground commands retained for their helpers. */
 promotion?: Promotion | null; promotedAt?: number | null; endedAt?: number | null; exit?: CommandExit | null } | 
 /**  A script running as a job (the `codemode` tool). */
 { type: "script"; 
 /**  The display label supplied by the tool. */
-label: string; artifact: number; promotion?: Promotion | null; promotedAt?: number | null; endedAt?: number | null; exit?: ScriptExit | null } | 
+label: string; output: number; promotion?: Promotion | null; promotedAt?: number | null; endedAt?: number | null; exit?: ScriptExit | null } | 
 /**  `model` is the expanded `provider/id`. */
 { type: "child"; sessionId: string; path: string; depth: number; agent?: string | null; model: string; team?: TeamRef_Deserialize | null; resident: boolean; 
 /**  Boxed so a child row stays near a command row's size. */
@@ -2941,13 +2935,13 @@ stopped?: boolean };
 
 export type JobKind_Serialize = { type: "command"; 
 /**  The display label supplied by the tool. */
-command: string; tool: string; cwd: string; artifact: number; 
+command: string; tool: string; cwd: string; output: number; 
 /**  `None` for foreground commands retained for their helpers. */
 promotion: Promotion | null; promotedAt: number | null; endedAt: number | null; exit: CommandExit | null } | 
 /**  A script running as a job (the `codemode` tool). */
 { type: "script"; 
 /**  The display label supplied by the tool. */
-label: string; artifact: number; promotion: Promotion | null; promotedAt: number | null; endedAt: number | null; exit: ScriptExit | null } | 
+label: string; output: number; promotion: Promotion | null; promotedAt: number | null; endedAt: number | null; exit: ScriptExit | null } | 
 /**  `model` is the expanded `provider/id`. */
 { type: "child"; sessionId: string; path: string; depth: number; agent: string | null; model: string; team: TeamRef_Serialize | null; resident: boolean; 
 /**  Boxed so a child row stays near a command row's size. */
@@ -3804,7 +3798,7 @@ export type OutputChunk_Serialize = {
 /**  A bounded page of raw command output and its latest progress. */
 export type OutputPage = {
 	job: string,
-	artifact: number,
+	output: number,
 	progress: OutputProgress,
 	bytes: Base64,
 };
@@ -3817,6 +3811,12 @@ export type OutputProgress = {
 	done: boolean,
 	/**  Capture failed or an indexed retained log was not cleanly closed. */
 	captureFailed: boolean,
+};
+
+/**  The reserved numeric id and path for a session output file. */
+export type OutputSlot = {
+	id: number,
+	path: string,
 };
 
 /**  Origin of replayed bytes; logs without a stream index are `Merged`. */
@@ -7218,13 +7218,11 @@ export type ToolUpdate_Serialize = {
 	details: Value | null,
 };
 
-export type ToolsAllocateArtifactArgs = {
+export type ToolsAllocateOutputArgs = {
 	tail: string,
 };
 
-export type ToolsAllocateArtifactResult = ArtifactSlot;
-
-export type ToolsArtifactDirResult = string;
+export type ToolsAllocateOutputResult = OutputSlot;
 
 export type ToolsAttachContextArgs = {
 	path: string,
@@ -7256,21 +7254,21 @@ export type ToolsExactUrlResult_Deserialize = SchemeUrl | null;
 
 export type ToolsExactUrlResult_Serialize = SchemeUrl | null;
 
-export type ToolsFindArtifactArgs = {
+export type ToolsFindOutputArgs = {
 	id: number,
 };
 
-export type ToolsFindArtifactResult = ToolsFindArtifactResult_Serialize | ToolsFindArtifactResult_Deserialize;
+export type ToolsFindOutputResult = ToolsFindOutputResult_Serialize | ToolsFindOutputResult_Deserialize;
 
-export type ToolsFindArtifactResult_Deserialize = string | null;
+export type ToolsFindOutputResult_Deserialize = string | null;
 
-export type ToolsFindArtifactResult_Serialize = string | null;
+export type ToolsFindOutputResult_Serialize = string | null;
 
 export type ToolsInvocationResult = ToolInvocationId;
 
 export type ToolsLedgerResult = { [key in string]: string };
 
-export type ToolsLiveArtifactsResult = string[];
+export type ToolsLiveOutputsResult = string[];
 
 export type ToolsLocateArgs = {
 	path: string,
@@ -7281,6 +7279,8 @@ export type ToolsLocateResult = ToolsLocateResult_Serialize | ToolsLocateResult_
 export type ToolsLocateResult_Deserialize = Located_Deserialize;
 
 export type ToolsLocateResult_Serialize = Located_Serialize;
+
+export type ToolsOutDirResult = string;
 
 export type ToolsParseUrlArgs = {
 	input: string,
@@ -7916,7 +7916,7 @@ export interface Session {
    */
   compact(focus?: SessionCompactArgs_Deserialize["focus"], signal?: AbortSignal): Promise<void>;
   /**
-   * Removes eligible blocks into recoverable session artifacts, without model calls.
+   * Removes eligible blocks into recoverable session outputs, without model calls.
    */
   shake(mode: SessionShakeArgs["mode"], signal?: AbortSignal): Promise<void>;
   /**
@@ -8094,21 +8094,21 @@ export interface Tools {
    */
   attachContext(path: ToolsAttachContextArgs["path"], signal?: AbortSignal): Promise<ToolsAttachContextResult>;
   /**
-   * The directory containing the session's artifacts.
+   * The directory containing the session's output files.
    */
-  artifactDir(signal?: AbortSignal): Promise<ToolsArtifactDirResult>;
+  outDir(signal?: AbortSignal): Promise<ToolsOutDirResult>;
   /**
-   * Reserves a numbered artifact path without creating the file.
+   * Reserves a numbered output path without creating the file.
    */
-  allocateArtifact(tail: ToolsAllocateArtifactArgs["tail"], signal?: AbortSignal): Promise<ToolsAllocateArtifactResult>;
+  allocateOutput(tail: ToolsAllocateOutputArgs["tail"], signal?: AbortSignal): Promise<ToolsAllocateOutputResult>;
   /**
-   * Finds a session artifact by numeric id.
+   * Finds a session output file by numeric id.
    */
-  findArtifact(id: ToolsFindArtifactArgs["id"], signal?: AbortSignal): Promise<ToolsFindArtifactResult_Serialize>;
+  findOutput(id: ToolsFindOutputArgs["id"], signal?: AbortSignal): Promise<ToolsFindOutputResult_Serialize>;
   /**
-   * Lists artifact paths still owned by writers, sorted by path.
+   * Lists output paths still owned by writers, sorted by path.
    */
-  liveArtifacts(signal?: AbortSignal): Promise<ToolsLiveArtifactsResult>;
+  liveOutputs(signal?: AbortSignal): Promise<ToolsLiveOutputsResult>;
   /**
    * Whether steering input is pending for this invocation.
    */

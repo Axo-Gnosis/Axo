@@ -110,13 +110,13 @@ async fn pack_unpack_moves_a_tree_to_a_new_cwd() {
         fs::read_to_string(side.join("local/note.md")).unwrap(),
         "note"
     );
-    let artifact = fs::read_dir(side.join("artifacts"))
+    let output = fs::read_dir(side.join("out"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    assert!(fs::read_to_string(artifact).unwrap().contains("5000"));
+    assert!(fs::read_to_string(output).unwrap().contains("5000"));
     assert!(matches!(&*entries.last().unwrap().entry,
         Entry::CustomMessage { custom_type, display: true, .. } if custom_type == "session_moved"));
     to.open_session(&unpacked.path, opts).await.unwrap();

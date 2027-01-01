@@ -34,7 +34,8 @@ pub(crate) async fn rewrite<'a>(
                 )));
             }
             Target::File { path, writable } => {
-                // Artifacts are read-only (forks hard-link them); refuse redirects with a clear error, even as root.
+                // All read-only file-backed schemes (out://, skill://, axo://, and read-only host schemes)
+                // refuse output redirects with a clear error, even as root.
                 if !writable && word.redirect == Some(Redirect::Output) {
                     return Err(ToolError(format!("{url} is read-only")));
                 }
@@ -430,8 +431,8 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::schemes::artifact::Artifacts;
     use crate::schemes::dir::DirScheme;
+    use crate::schemes::out::Outputs;
     use crate::schemes::{Scheme, SchemeContext};
 
     struct V;
@@ -463,7 +464,7 @@ mod tests {
                 session_dir: dir.path().into(),
                 cwd: dir.path().into(),
             },
-            Arc::new(Artifacts::new(dir.path().into())),
+            Arc::new(Outputs::new(dir.path().into())),
             vec![Arc::new(DirScheme::local(root.clone())), Arc::new(V)],
             &[],
         )
@@ -506,7 +507,7 @@ mod tests {
             ),
             ("ls local://", Ok("ls /L")),
             ("ls vv://", Ok("ls vv://")),
-            ("echo x > artifact://0", Err("artifact://0 is read-only")),
+            ("echo x > out://0", Err("out://0 is read-only")),
             (
                 "cat vv://thing",
                 Err("Cannot use vv://thing in bash: no file backs it. Use read vv://thing."),
@@ -547,8 +548,8 @@ mod tests {
                 "cat <<local://a\nlocal://b\nlocal://a",
                 Ok("cat <<local://a\nlocal://b\nlocal://a"),
             ),
-            ("cat <>artifact://0", Err("artifact://0 is read-only")),
-            ("echo x &>>artifact://0", Err("artifact://0 is read-only")),
+            ("cat <>out://0", Err("out://0 is read-only")),
+            ("echo x &>>out://0", Err("out://0 is read-only")),
             ("cat <<<local://a", Ok("cat <<</L/a")),
             ("echo local:/a", Ok("echo local:/a")),
         ];
@@ -575,7 +576,7 @@ mod tests {
                 session_dir: dir.path().into(),
                 cwd: dir.path().into(),
             },
-            Arc::new(Artifacts::new(dir.path().into())),
+            Arc::new(Outputs::new(dir.path().into())),
             vec![Arc::new(DirScheme::local(root.clone()))],
             &[],
         )

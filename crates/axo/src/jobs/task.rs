@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::command::{CommandRunner, JobControl, OutputState, Stop, StopOnDrop, lock, with_status};
 use super::{JobId, Killer, Promotion, Register, ScriptExit};
-use crate::schemes::artifact::command_log_tail;
+use crate::schemes::out::command_log_tail;
 use crate::tools::FileRecord;
 
 pub(crate) struct TaskRequest {
@@ -58,10 +58,10 @@ pub(crate) struct TaskScope {
     pub log: File,
     pub progress: Arc<Mutex<TaskProgress>>,
     pub job: String,
-    /// The log's artifact id; available before promotion for output shaping.
-    pub artifact: u64,
+    /// The log's output id; available before promotion for output shaping.
+    pub output: u64,
     /// Live byte progress for `Session::job_output` while running.
-    pub output: Arc<OutputState>,
+    pub output_state: Arc<OutputState>,
     /// Foreground streaming updates channel; no-op once promoted.
     pub updates: ForegroundUpdates,
 }
@@ -89,8 +89,8 @@ impl CommandRunner {
             return Err(ToolError("Script aborted".into()));
         }
         let jobs = &self.jobs;
-        let (artifact, path, live) = self
-            .artifacts
+        let (output_id, path, live) = self
+            .outputs
             .create(&command_log_tail(&cx.call.name, &cx.call.id))
             .await
             .map_err(|err| ToolError(err.to_string()))?;
@@ -116,7 +116,7 @@ impl CommandRunner {
                 tool: cx.call.name.clone(),
                 call_id: cx.call.id.clone(),
                 started_at,
-                artifact,
+                output: output_id,
                 control: control.clone(),
             },
             path.clone(),
@@ -130,8 +130,8 @@ impl CommandRunner {
             log,
             progress: progress.clone(),
             job: id.to_string(),
-            artifact,
-            output: output_state,
+            output: output_id,
+            output_state,
             updates: ForegroundUpdates {
                 updates: cx.updates.clone(),
                 promoted: promoted_flag.clone(),
@@ -258,14 +258,14 @@ impl CommandRunner {
                         promoted_flag.store(true, Ordering::Release);
                         abandon.0 = None;
                         let name = id.to_string();
-                        let artifact = format!("artifact://{artifact}");
+                        let output_url = format!("out://{output_id}");
                         let snapshot = if progress.text.is_empty() { "(no output yet)" } else { &progress.text };
                         let text = format!(
-                            "{snapshot}\n\nScript is still running in the background as {name}. Output so far: {artifact}. Its result is delivered automatically when it finishes; call wait if you have nothing else to do. Inspect with read proc://{name}; stop with kill."
+                            "{snapshot}\n\nScript is still running in the background as {name}. Output so far: {output_url}. Its result is delivered automatically when it finishes; call wait if you have nothing else to do. Inspect with read proc://{name}; stop with kill."
                         );
                         let details = Map::from_iter([
                             ("job".into(), json!(name)),
-                            ("fullOutput".into(), json!(artifact)),
+                            ("fullOutput".into(), json!(output_url)),
                             ("files".into(), json!(std::mem::take(&mut progress.files))),
                         ]);
                         return Ok(output(text, details, false));
@@ -311,7 +311,7 @@ mod tests {
     use super::*;
     use crate::exec::host::{ProcessSupervisor, Supervision};
     use crate::jobs::{CommandExit, JOB_RESULT, JobHost, JobKind, JobRegistry};
-    use crate::schemes::artifact::Artifacts;
+    use crate::schemes::out::Outputs;
     use crate::session::journal;
     use crate::store::{Entry, SeqEntry};
     use crate::tools::{FileAccess, FileLedger, LedgerRecord, file_records_in};
@@ -364,7 +364,7 @@ mod tests {
         let host = Arc::new(Journal::default());
         let runner = CommandRunner {
             jobs: registry(&[], &host).0,
-            artifacts: Arc::new(Artifacts::new(dir.path().to_path_buf())),
+            outputs: Arc::new(Outputs::new(dir.path().to_path_buf())),
             supervisor: ProcessSupervisor::new(Supervision::ProcessGroup),
             ci: false,
             promote_after: Duration::ZERO,
@@ -501,7 +501,7 @@ mod tests {
             async move {
                 finish.notified().await;
                 assert_eq!(scope.job, "bg_1");
-                assert_eq!(scope.artifact, 0);
+                assert_eq!(scope.output, 0);
                 scope.log.write_all(b"finished").await.unwrap();
                 scope.log.flush().await.unwrap();
                 lock(&scope.progress).files.push(record);
@@ -514,7 +514,7 @@ mod tests {
         .await
         .unwrap();
         assert!(text(&out.content).contains("Script is still running in the background as bg_1"));
-        assert_eq!(out.details.unwrap()["fullOutput"], "artifact://0");
+        assert_eq!(out.details.unwrap()["fullOutput"], "out://0");
         assert!(matches!(
             runner.jobs.list()[0].kind,
             JobKind::Script {
@@ -530,7 +530,7 @@ mod tests {
             matches!(&*entries[2].entry, Entry::JobEnd { files, .. } if files == std::slice::from_ref(&record))
         );
         assert_eq!(
-            std::fs::read(runner.artifacts.find(0).unwrap()).unwrap(),
+            std::fs::read(runner.outputs.find(0).unwrap()).unwrap(),
             b"finished"
         );
         let replay_host = Arc::new(Journal::default());
@@ -785,10 +785,10 @@ mod tests {
         let (reopened, unfinished) = registry(&entries, &host);
         assert_eq!(unfinished, vec![id()]);
         reopened
-            .reconcile(unfinished, &entries, &runner.artifacts, &*host)
+            .reconcile(unfinished, &entries, &runner.outputs, &*host)
             .await
             .unwrap();
-        let result = "Script was interrupted when the session closed; it may have partially run. Output so far: artifact://0";
+        let result = "Script was interrupted when the session closed; it may have partially run. Output so far: out://0";
         assert!(matches!(&*lock(&host.0)[0].entry, Entry::JobEnd {
             exit: Some(CommandExit::Interrupted), text, is_error: true, files, ..
         } if text == result && files == &recovered_files));

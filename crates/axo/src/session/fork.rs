@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::driver::{ActiveModel, SessionBackend, SessionDriver, SessionDriverFactory};
 use super::seed::{self, SeedCheckpoint, SeedOutcome};
-use super::{ARTIFACTS_DIR, DriverLaunch, Engine, LOCAL_DIR, Selection, Session, SessionSetup};
+use super::{DriverLaunch, Engine, LOCAL_DIR, OUT_DIR, Selection, Session, SessionSetup};
 use crate::error::Error;
 use crate::input::PromptPart;
 use crate::recovery::{RecoveryPlan, open_run, plan_recovery};
@@ -365,7 +365,7 @@ impl Session {
     }
 
     /// Copies this session's side files into `child_dir`, the new session holding a copy of
-    /// `entries`: artifacts, scratch files, and the blobs those entries reference, so their
+    /// `entries`: outputs, scratch files, and the blobs those entries reference, so their
     /// file changes and read snapshots stay reviewable.
     pub(super) async fn copy_side_files(
         &self,
@@ -375,7 +375,7 @@ impl Session {
         copy_for_fork(
             &self.hooks.path.with_extension(""),
             child_dir,
-            self.hooks.tools.schemes.artifacts().live(),
+            self.hooks.tools.schemes.outputs().live(),
             collect_snapshot_hashes(entries),
         )
         .await;
@@ -528,7 +528,7 @@ pub(super) fn close_open_run(
     })
 }
 
-/// Copies a session's side files into its fork. Finished artifacts are made read-only and
+/// Copies a session's side files into its fork. Finished outputs are made read-only and
 /// hard-linked (copy fallback); `live` spools, still being written by running jobs, are
 /// copied as a snapshot and only the copy is made read-only. Only the `snapshots` blobs the
 /// fork's path references are linked (copy fallback). Scratch files are copied under
@@ -544,11 +544,7 @@ async fn copy_for_fork(
     let parent = parent_dir.to_path_buf();
     let child = child_dir.to_path_buf();
     let files = tokio::task::spawn_blocking(move || {
-        link_artifacts(
-            &parent.join(ARTIFACTS_DIR),
-            &child.join(ARTIFACTS_DIR),
-            &live,
-        );
+        link_outputs(&parent.join(OUT_DIR), &child.join(OUT_DIR), &live);
         link_snapshots(
             &parent.join(SNAPSHOTS_DIR),
             &child.join(SNAPSHOTS_DIR),
@@ -591,7 +587,7 @@ fn skip(path: &Path, error: &io::Error) {
     }
 }
 
-fn link_artifacts(source: &Path, destination: &Path, live: &HashSet<PathBuf>) {
+fn link_outputs(source: &Path, destination: &Path, live: &HashSet<PathBuf>) {
     let entries = match fs::read_dir(source) {
         Ok(entries) => entries,
         Err(error) => return skip(source, &error),
@@ -636,13 +632,13 @@ fn link_artifacts(source: &Path, destination: &Path, live: &HashSet<PathBuf>) {
         let mut permissions = metadata.permissions();
         permissions.set_readonly(true);
         // A file we could not make read-only is copied, never linked: a writable shared inode
-        // would let the fork modify the parent's artifact.
+        // would let the fork modify the parent's output file.
         let shareable = match fs::set_permissions(&path, permissions) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => false,
         };
-        // ponytail: root ignores 0o444; bash_urls still refuses output redirects onto artifacts
+        // ponytail: root ignores 0o444; bash_urls still refuses output redirects onto out://
         if !(shareable && fs::hard_link(&path, &target).is_ok())
             && let Err(error) = fs::copy(&path, &target)
         {
@@ -719,11 +715,11 @@ mod tests {
 
         let parent = tempfile::tempdir().unwrap();
         let child = tempfile::tempdir().unwrap();
-        fs::create_dir_all(parent.path().join("artifacts")).unwrap();
+        fs::create_dir_all(parent.path().join("out")).unwrap();
         fs::create_dir_all(parent.path().join("local")).unwrap();
-        let finished = parent.path().join("artifacts/0.bash.x.log");
+        let finished = parent.path().join("out/0.bash.x.log");
         fs::write(&finished, "out").unwrap();
-        let live = parent.path().join("artifacts/1.bash.y.log");
+        let live = parent.path().join("out/1.bash.y.log");
         fs::write(&live, "partial").unwrap();
         let unreadable = parent.path().join("local/a.md");
         fs::write(&unreadable, "a").unwrap();
@@ -744,11 +740,8 @@ mod tests {
         .await;
 
         let ino = |path: &Path| fs::metadata(path).unwrap().ino();
-        assert_eq!(
-            ino(&finished),
-            ino(&child.path().join("artifacts/0.bash.x.log"))
-        );
-        let snapshot = child.path().join("artifacts/1.bash.y.log");
+        assert_eq!(ino(&finished), ino(&child.path().join("out/0.bash.x.log")));
+        let snapshot = child.path().join("out/1.bash.y.log");
         assert_ne!(ino(&live), ino(&snapshot));
         assert_eq!(fs::read_to_string(&snapshot).unwrap(), "partial");
         assert!(fs::metadata(&snapshot).unwrap().permissions().readonly());

@@ -116,8 +116,8 @@ use crate::error::Error;
 use crate::exec::ExecEnv;
 use crate::jobs::{JobHost, JobId, JobInfo, JobRegistry};
 use crate::schemes::agent::AgentScheme;
-use crate::schemes::artifact::Artifacts;
 use crate::schemes::dir::{DirScheme, ensure_bundled_docs};
+use crate::schemes::out::Outputs;
 use crate::schemes::proc::ProcScheme;
 use crate::schemes::skill::SkillScheme;
 use crate::schemes::{Scheme, SchemeContext, Schemes};
@@ -797,7 +797,7 @@ impl SessionHooks {
 }
 
 /// Session side folders, relative to `<session_dir>` (the session file path without `.jsonl`).
-const ARTIFACTS_DIR: &str = "artifacts";
+const OUT_DIR: &str = "out";
 const LOCAL_DIR: &str = "local";
 
 /// Where `send` routes parent and teammate messages from a session.
@@ -873,8 +873,8 @@ pub(crate) fn session_schemes(
             live.sessions,
         )));
     }
-    let artifacts = Arc::new(Artifacts::new(cx.session_dir.join(ARTIFACTS_DIR)));
-    let schemes = Schemes::new(cx, artifacts, builtins, host)?;
+    let outputs = Arc::new(Outputs::new(cx.session_dir.join(OUT_DIR)));
+    let schemes = Schemes::new(cx, outputs, builtins, host)?;
     Ok((schemes, diagnostics, docs))
 }
 
@@ -1062,18 +1062,18 @@ impl Session {
             .tools
             .runner
             .jobs
-            .command_output(call_id, self.hooks.tools.schemes.artifacts().dir())
+            .command_output(call_id, self.hooks.tools.schemes.outputs().dir())
     }
 
     /// Opens flushed command output or a finished script's log by job id (`bg_N`).
-    /// Foreground commands are included; use the artifact for a running script.
+    /// Foreground commands are included; use the output file for a running script.
     #[ext(skip = "live reader; the wire method reads one page")]
     pub fn job_output(&self, job_id: &str) -> Option<crate::jobs::CommandOutput> {
         self.hooks
             .tools
             .runner
             .jobs
-            .job_output(job_id, self.hooks.tools.schemes.artifacts().dir())
+            .job_output(job_id, self.hooks.tools.schemes.outputs().dir())
     }
 
     /// The job ids of the commands a tool call started, oldest first, foreground commands included.

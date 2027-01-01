@@ -79,7 +79,7 @@ pub(crate) use ledger::{
 };
 pub use shell::{ShellKind, ShellUnit, classify_bash};
 pub use snapshots::{MAX_SNAPSHOT_BYTES, SnapshotStore};
-pub use wire::{ArtifactSlot, ToolAccess};
+pub use wire::{OutputSlot, ToolAccess};
 pub(crate) use wire::{TOOLS_BASE_BLOCKS, TOOLS_BLOCKS};
 pub use writes::{FileRead, FileWrite, WriteRoot, WriteScope, Written};
 

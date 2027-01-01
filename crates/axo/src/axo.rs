@@ -765,7 +765,7 @@ impl Axo {
     }
 
     /// The URL schemes of a saved session that is not open, for hosts resolving links in
-    /// it: the file-backed schemes an open session has (`artifact://`, `local://`,
+    /// it: the file-backed schemes an open session has (`out://`, `local://`,
     /// `skill://` over the skills on disk now, `axo://` with a cache directory), plus
     /// `host`. Reads only the header, samples the configuration source, and materializes
     /// bundled docs when a cache directory is configured: no lock, recovery, or model.

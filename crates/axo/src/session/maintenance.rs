@@ -14,7 +14,7 @@ use super::driver::{DriverNavigateMode, DriverNavigateRequest, SessionDriver};
 use super::events::ContextUsage;
 use super::journal::{self, View};
 use super::{Session, SessionBackend, SessionHooks, detached, fork, seed};
-use crate::compaction::elide::{Artifact, ElisionMode};
+use crate::compaction::elide::{ElisionMode, Output};
 use crate::compaction::summary::Summarizer;
 use crate::compaction::{self, ClearGoal, Limits, PreparedCompaction, TokenScale};
 use crate::config::{CompactionSettings, SummaryRequest};
@@ -112,7 +112,7 @@ enum MaintenanceOperation {
 }
 
 struct PreparedElision {
-    artifacts: Vec<Artifact>,
+    outputs: Vec<Output>,
     pending: Vec<Entry>,
     revision: u64,
 }
@@ -457,7 +457,7 @@ impl SessionHooks {
         let elision = compaction::elide::prepare(
             &view.projection,
             &view.entries,
-            self.tools.schemes.artifacts(),
+            self.tools.schemes.outputs(),
             &self.definitions.get().skills,
             mode,
         )?;
@@ -483,7 +483,7 @@ impl SessionHooks {
             }
         }
         Ok(Some(PreparedElision {
-            artifacts: elision.artifacts,
+            outputs: elision.outputs,
             pending,
             revision: view.revision,
         }))
@@ -494,9 +494,9 @@ impl SessionHooks {
         prepared: PreparedElision,
         cancel: &CancellationToken,
     ) -> Result<bool, Error> {
-        let dir = self.tools.schemes.artifacts().dir();
-        if let Err(error) = compaction::elide::write_artifacts(dir, &prepared.artifacts).await {
-            compaction::elide::remove_artifacts(&prepared.artifacts).await;
+        let dir = self.tools.schemes.outputs().dir();
+        if let Err(error) = compaction::elide::write_outputs(dir, &prepared.outputs).await {
+            compaction::elide::remove_outputs(&prepared.outputs).await;
             return Err(error);
         }
         let committed = match self.check_live(cancel) {
@@ -508,9 +508,9 @@ impl SessionHooks {
         };
         match committed {
             Ok(()) => Ok(true),
-            // Refused before anything was written: nothing names these artifacts.
+            // Refused before anything was written: nothing names these outputs.
             Err(error @ (Error::ContextChanged | Error::MaintenanceAborted)) => {
-                compaction::elide::remove_artifacts(&prepared.artifacts).await;
+                compaction::elide::remove_outputs(&prepared.outputs).await;
                 Err(error)
             }
             // A failed write may have kept entries that name them.
@@ -955,7 +955,7 @@ impl Session {
         .await
     }
 
-    /// Removes eligible blocks into recoverable session artifacts, without model calls.
+    /// Removes eligible blocks into recoverable session outputs, without model calls.
     #[ext]
     pub async fn shake(&self, mode: ShakeMode) -> Result<(), Error> {
         if !self.capabilities().can_shake {

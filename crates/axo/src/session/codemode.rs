@@ -41,7 +41,7 @@ const DESCRIPTION: &str = "Run a JavaScript script that calls your tools and ret
 
 The script is the body of an async function in plain JavaScript: no TypeScript, imports, require, fetch, timers, Intl or filesystem access. Call any tool as `await tools.<name>(args)` with the arguments of a direct call. A tool with a typed result returns an object (shapes below); any other tool returns its text. A call rejects when the tool is blocked or fails without a result. A failing command still resolves: check `exitCode`.
 
-- `print(...values)` or `return value` produces the output; objects print as JSON. Output over the budget is cut in the middle and saved to an artifact.
+- `print(...values)` or `return value` produces the output; objects print as JSON. Output over the budget is cut in the middle and saved to an `out://` file.
 - `store(key, value)` and `load(key)` keep small JSON values for later scripts in this conversation; they are saved only if the script succeeds. Keep large data in files under local://.
 - `await searchTools(query)` lists tools by name or description; `await describeTool(name)` returns a tool's argument and result schemas. Both are async.
 - Each script starts fresh: no variables survive. Calls that completed are not undone when a script fails.
@@ -406,7 +406,7 @@ async fn run_script(
         log_error: Mutex::default(),
         progress: scope.progress,
         counts: Mutex::default(),
-        output_state: scope.output,
+        output_state: scope.output_state,
         updates: scope.updates,
         stream: Mutex::default(),
     });
@@ -433,7 +433,7 @@ async fn run_script(
     if let Some(hooks) = hooks.upgrade() {
         hooks.forget_nested(&root_call);
     }
-    let artifact = format!("artifact://{}", scope.artifact);
+    let output_url = format!("out://{}", scope.output);
     let log_error = driver
         .log_error
         .lock()
@@ -454,7 +454,7 @@ async fn run_script(
     let (mut text, cut) = shape_output(
         log.strip_suffix('\n').unwrap_or(&log),
         max_output_bytes,
-        &artifact,
+        &output_url,
     );
     let log_error = log_error.or_else(|| read.err());
     let io_failed = log_error.is_some();
@@ -471,7 +471,7 @@ async fn run_script(
         failure.push_str(part);
     };
     if cut || io_failed {
-        details.insert("fullOutput".into(), json!(artifact));
+        details.insert("fullOutput".into(), json!(output_url));
     }
     if let Some(error) = log_error {
         tracing::warn!(job = %scope.job, %error, "Script log I/O failed");
@@ -479,7 +479,7 @@ async fn run_script(
             &mut text,
             &mut failure,
             &format!(
-                "Script output could not be fully recorded or read: {error}. Output log: {artifact}"
+                "Script output could not be fully recorded or read: {error}. Output log: {output_url}"
             ),
         );
     } else if error.is_none()
@@ -536,7 +536,7 @@ async fn run_script(
     }
 }
 
-fn shape_output(body: &str, max_bytes: usize, artifact: &str) -> (String, bool) {
+fn shape_output(body: &str, max_bytes: usize, output_url: &str) -> (String, bool) {
     if body.len() <= max_bytes {
         return (body.into(), false);
     }
@@ -558,7 +558,7 @@ fn shape_output(body: &str, max_bytes: usize, artifact: &str) -> (String, bool) 
     };
     let omitted = body.len() - head.len() - tail.len();
     (
-        format!("{head}\n[… {omitted} bytes omitted; full output: {artifact} …]\n{tail}"),
+        format!("{head}\n[… {omitted} bytes omitted; full output: {output_url} …]\n{tail}"),
         true,
     )
 }

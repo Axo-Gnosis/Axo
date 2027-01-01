@@ -21,7 +21,7 @@ use super::{BgRun, CommandExit, JobId, JobRegistry, Killer, Promotion, Register}
 use crate::exec::host::{
     Container, ExecSpec, OutputChunk, OutputStream, Pipe, PipeChunk, Process, ProcessSupervisor,
 };
-use crate::schemes::artifact::{Artifacts, LiveArtifact, command_log_tail, stream_index_path};
+use crate::schemes::out::{LiveOutput, Outputs, command_log_tail, stream_index_path};
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, PROGRAM_COMMAND_BYTES, floor_char_boundary, format_size,
 };
@@ -180,7 +180,7 @@ pub struct OutputProgress {
 /// A command's raw merged stdout and stderr, readable while it runs.
 pub struct CommandOutput {
     job: String,
-    artifact: u64,
+    output: u64,
     path: PathBuf,
     file: Arc<std::fs::File>,
     index: Option<Arc<std::fs::File>>,
@@ -201,7 +201,7 @@ const INDEX_BATCH: u64 = 512;
 impl CommandOutput {
     pub(super) fn new(
         job: String,
-        artifact: u64,
+        output: u64,
         path: PathBuf,
         file: std::fs::File,
         index: Option<std::fs::File>,
@@ -209,7 +209,7 @@ impl CommandOutput {
     ) -> Self {
         Self {
             job,
-            artifact,
+            output,
             path,
             file: Arc::new(file),
             index: index.map(Arc::new),
@@ -228,7 +228,7 @@ impl CommandOutput {
     /// Opens a retained log, including copied fork logs and historical unlabelled logs.
     /// An absent terminal index record means capture may be partial.
     #[ext(skip = "construction or internal state rebuilding with no meaning across the wire")]
-    pub fn open(job: String, artifact: u64, path: impl AsRef<Path>) -> std::io::Result<Self> {
+    pub fn open(job: String, output: u64, path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref();
         let file = std::fs::File::open(path)?;
         let bytes = file.metadata()?.len();
@@ -255,7 +255,7 @@ impl CommandOutput {
         });
         Ok(Self::new(
             job,
-            artifact,
+            output,
             path.to_owned(),
             file,
             index,
@@ -370,10 +370,10 @@ impl CommandOutput {
         &self.job
     }
 
-    /// The artifact id backing the command's raw output.
+    /// The output id backing the command's raw output.
     #[ext(skip = "live reader; session.commandOutput returns them in one page")]
-    pub fn artifact(&self) -> u64 {
-        self.artifact
+    pub fn output(&self) -> u64 {
+        self.output
     }
 
     /// Subscribes to flushed output progress.
@@ -427,7 +427,7 @@ fn read_span(file: &std::fs::File, range: std::ops::Range<u64>) -> std::io::Resu
 
 pub(crate) struct CommandRunner {
     pub(crate) jobs: Arc<JobRegistry>,
-    pub(crate) artifacts: Arc<Artifacts>,
+    pub(crate) outputs: Arc<Outputs>,
     pub(crate) supervisor: Arc<ProcessSupervisor>,
     pub(crate) ci: bool,
     pub(crate) promote_after: Duration,
@@ -461,18 +461,18 @@ impl CommandRunner {
             return Err(ToolError("Command aborted".into()));
         }
         let jobs = &self.jobs;
-        let (artifact, artifact_path, mut live) = self
-            .artifacts
+        let (output_id, output_path, mut live) = self
+            .outputs
             .create(&command_log_tail(&call.name, &call.id))
             .await
             .map_err(|err| ToolError(err.to_string()))?;
         let spool = live.take_file();
-        let index_path = stream_index_path(&artifact_path);
+        let index_path = stream_index_path(&output_path);
         let index = match File::create(&index_path).await {
             Ok(index) => index,
             Err(err) => {
                 drop(spool);
-                let _ = tokio::fs::remove_file(&artifact_path).await;
+                let _ = tokio::fs::remove_file(&output_path).await;
                 return Err(ToolError(format!(
                     "Failed to create output stream index: {err}"
                 )));
@@ -502,7 +502,7 @@ impl CommandRunner {
             Ok(process) => process,
             Err(msg) => {
                 drop(spool);
-                let _ = tokio::fs::remove_file(&artifact_path).await;
+                let _ = tokio::fs::remove_file(&output_path).await;
                 let _ = tokio::fs::remove_file(&index_path).await;
                 return Err(ToolError(msg));
             }
@@ -514,7 +514,7 @@ impl CommandRunner {
             promote: Notify::new(),
         });
         let output = Arc::new(OutputState {
-            path: artifact_path,
+            path: output_path,
             progress: watch::Sender::new(OutputProgress::default()),
         });
         let id = jobs.register_command(
@@ -523,7 +523,7 @@ impl CommandRunner {
                 tool: call.name.clone(),
                 call_id: call.id.clone(),
                 started_at,
-                artifact,
+                output: output_id,
                 control: control.clone(),
             },
             cwd,
@@ -553,7 +553,7 @@ impl CommandRunner {
                     error: None,
                     output,
                 },
-                artifact,
+                output: output_id,
                 timeout,
                 started_at,
                 nested,
@@ -609,19 +609,19 @@ impl CommandRunner {
                         return Ok(ToolOutput {
                             content: vec![UserBlock::Text {
                                 text: format!(
-                                    "{snapshot}\n\nCommand is still running in the background as {name}. Full output: artifact://{artifact}. Its result is delivered automatically when it finishes; call wait if you have nothing else to do. Inspect with read proc://{name}; stop with kill."
+                                    "{snapshot}\n\nCommand is still running in the background as {name}. Full output: out://{output_id}. Its result is delivered automatically when it finishes; call wait if you have nothing else to do. Inspect with read proc://{name}; stop with kill."
                                 ),
                             }],
                             details: Some(json!({
                                 "job": name,
-                                "fullOutput": format!("artifact://{artifact}"),
+                                "fullOutput": format!("out://{output_id}"),
                             })),
                             structured_content: nested.then(|| CommandResult {
                                 output: snapshot,
                                 exit: None,
                                 exit_code: None,
                                 truncated: false,
-                                full_output: Some(format!("artifact://{artifact}")),
+                                full_output: Some(format!("out://{output_id}")),
                                 job: Some(name),
                                 duration_ms: axo_ai::now_ms() - started_at,
                             }.into_value()),
@@ -729,11 +729,11 @@ struct CommandTask {
     shared: Arc<CommandShared>,
     process: Process,
     capture: Capture,
-    artifact: u64,
+    output: u64,
     timeout: Option<Duration>,
     started_at: i64,
     nested: bool,
-    live: LiveArtifact,
+    live: LiveOutput,
     watch: CommandWatch,
     snapshots: SnapshotStore,
 }
@@ -749,7 +749,7 @@ impl CommandTask {
             shared,
             mut process,
             mut capture,
-            artifact,
+            output,
             timeout,
             started_at,
             nested,
@@ -823,7 +823,7 @@ impl CommandTask {
                 .send_modify(|p| p.capture_failed = true);
         }
         // Fixed before the spool decision: from here on the job cannot be promoted, and a
-        // promoted job's spool backs the artifact URL its call already returned.
+        // promoted job's spool backs the out:// URL its call already returned.
         let promoted = jobs.finishing(id);
 
         let truncated = {
@@ -834,7 +834,7 @@ impl CommandTask {
         // The model gets a log URL only for complete captures; retained and promoted rows
         // reference their log through the journal regardless, so partial logs stay readable there.
         let full_output = (truncated && capture.error.is_none() && !pipes_open)
-            .then(|| format!("artifact://{artifact}"));
+            .then(|| format!("out://{output}"));
         let raw = if nested && !promoted {
             Some(capture.program_tail().await)
         } else {
@@ -931,13 +931,11 @@ impl CommandTask {
                 "\n\nProcesses started by this command are still running as {name} (read proc://{name}; stop with kill)."
             ));
             if capture.error.is_none() {
-                text.push_str(&format!(
-                    " Their output continues in artifact://{artifact}."
-                ));
+                text.push_str(&format!(" Their output continues in out://{output}."));
             }
         }
-        let raw = raw.map(|(output, truncated)| CommandResult {
-            output,
+        let raw = raw.map(|(output_tail, truncated)| CommandResult {
+            output: output_tail,
             exit_code: match &exit {
                 Some(CommandExit::Exited { code }) => Some(*code),
                 Some(CommandExit::Signaled { signal }) => Some(128 + signal),
@@ -945,7 +943,7 @@ impl CommandTask {
             },
             exit: exit.clone(),
             truncated,
-            full_output: raw_full_output.then(|| format!("artifact://{artifact}")),
+            full_output: raw_full_output.then(|| format!("out://{output}")),
             job: retained.then(|| id.to_string()),
             duration_ms: ended_at - started_at,
         });
@@ -1081,7 +1079,7 @@ impl Capture {
             .await;
             if let Err(err) = result {
                 tracing::warn!(path = %self.output.path.display(), %err, "bash output capture failed");
-                // Discard an unflushed partial write so the raw artifact is exactly the
+                // Discard an unflushed partial write so the raw output is exactly the
                 // published prefix. A failed index remains a valid labeled prefix.
                 let prefix = self.output.progress.borrow().bytes + written;
                 let _ = file.set_len(prefix).await;

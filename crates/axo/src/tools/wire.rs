@@ -186,10 +186,10 @@ impl ToolAccess {
     }
 }
 
-/// The reserved numeric id and path for a session artifact.
+/// The reserved numeric id and path for a session output file.
 #[derive(Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
-pub struct ArtifactSlot {
+pub struct OutputSlot {
     pub id: u64,
     pub path: PathBuf,
 }
@@ -370,39 +370,39 @@ impl ToolsWire<'_> {
         self.access.tools.context.attach(&path).await
     }
 
-    /// The directory containing the session's artifacts.
+    /// The directory containing the session's output files.
     #[ext]
-    pub fn artifact_dir(&self) -> PathBuf {
-        self.access.tools.schemes.artifacts().dir().to_owned()
+    pub fn out_dir(&self) -> PathBuf {
+        self.access.tools.schemes.outputs().dir().to_owned()
     }
 
-    /// Reserves a numbered artifact path without creating the file.
+    /// Reserves a numbered output path without creating the file.
     #[ext]
-    pub fn allocate_artifact(&self, tail: String) -> Result<ArtifactSlot, Error> {
+    pub fn allocate_output(&self, tail: String) -> Result<OutputSlot, Error> {
         let (id, path) = self
             .access
             .tools
             .schemes
-            .artifacts()
+            .outputs()
             .allocate(&tail)
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
-        Ok(ArtifactSlot { id, path })
+        Ok(OutputSlot { id, path })
     }
 
-    /// Finds a session artifact by numeric id.
+    /// Finds a session output file by numeric id.
     #[ext]
-    pub fn find_artifact(&self, id: u64) -> Option<PathBuf> {
-        self.access.tools.schemes.artifacts().find(id)
+    pub fn find_output(&self, id: u64) -> Option<PathBuf> {
+        self.access.tools.schemes.outputs().find(id)
     }
 
-    /// Lists artifact paths still owned by writers, sorted by path.
+    /// Lists output paths still owned by writers, sorted by path.
     #[ext]
-    pub fn live_artifacts(&self) -> Vec<PathBuf> {
+    pub fn live_outputs(&self) -> Vec<PathBuf> {
         let mut paths: Vec<_> = self
             .access
             .tools
             .schemes
-            .artifacts()
+            .outputs()
             .live()
             .into_iter()
             .collect();

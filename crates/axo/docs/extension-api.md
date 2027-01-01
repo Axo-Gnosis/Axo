@@ -76,7 +76,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | callTool | name, arguments | Executes one top-level tool call directly through this session's tool pipeline. |
 | live |  | Takes a snapshot of the current live session state. |
 | compact | focus? | Summarizes eligible history without submitting an ordinary user turn; focus tells the summary what to prioritize (blank focus counts as none). |
-| shake | mode | Removes eligible blocks into recoverable session artifacts, without model calls. |
+| shake | mode | Removes eligible blocks into recoverable session outputs, without model calls. |
 | navigate | target? | Moves the session's position to target (None = before the first entry) by appending a leaf entry. The next prompt continues from there with the live model and thinking level, recorded on the branch when it implies others. |
 | setMode | name? | Selects a root-session mode; its instructions, limits and model apply from the next request, immediately when no run is active. |
 | mode |  | The selected mode, including a selection waiting for the next request boundary. |
@@ -154,10 +154,10 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | recorded | path | Returns the last recorded hash for a file, resolving the path as readFile does. |
 | readSnapshot | sha256 | Reads verified snapshot bytes as base64. |
 | attachContext | path | Attaches newly encountered nested project instructions for a file. |
-| artifactDir |  | The directory containing the session's artifacts. |
-| allocateArtifact | tail | Reserves a numbered artifact path without creating the file. |
-| findArtifact | id | Finds a session artifact by numeric id. |
-| liveArtifacts |  | Lists artifact paths still owned by writers, sorted by path. |
+| outDir |  | The directory containing the session's output files. |
+| allocateOutput | tail | Reserves a numbered output path without creating the file. |
+| findOutput | id | Finds a session output file by numeric id. |
+| liveOutputs |  | Lists output paths still owned by writers, sorted by path. |
 | steerPending |  | Whether steering input is pending for this invocation. |
 | steered |  | Waits until steering input is pending. |
 | invocation |  | The session-local invocation id for this tool execution. |

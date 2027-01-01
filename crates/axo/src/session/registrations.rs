@@ -22,7 +22,7 @@ pub struct Registrations {
     pub tool_policies: Vec<Arc<dyn ToolPolicy>>,
     /// Ordered spawn policies, inherited by children.
     pub spawn_hooks: Vec<Arc<dyn SpawnHook>>,
-    /// A scheme named like a built-in replaces it; artifact, file, and tool are reserved.
+    /// A scheme named like a built-in replaces it; out, file, and tool are reserved.
     pub schemes: Vec<Arc<dyn Scheme>>,
     /// Prompt sections, applied in order; `None` removes a section.
     pub sections: Vec<(String, Option<String>)>,

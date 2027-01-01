@@ -1,4 +1,4 @@
-//! Session artifacts: stable numeric URLs for full command and shaken output.
+//! Session outputs: stable numeric URLs for full command and shaken output.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -13,27 +13,27 @@ use tokio::fs::File;
 
 use super::{Scheme, SchemeContext, SchemeUrl, Target};
 
-/// Allocates and resolves numbered files in one session's artifact directory.
-pub struct Artifacts {
+/// Allocates and resolves numbered files in one session's output directory.
+pub struct Outputs {
     dir: PathBuf,
     next: Mutex<Option<u64>>,
     live: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
-/// Keeps a writable artifact live until its owner has closed its file and process.
-pub struct LiveArtifact {
+/// Keeps a writable output live until its owner has closed its file and process.
+pub struct LiveOutput {
     path: PathBuf,
     live: Arc<Mutex<HashSet<PathBuf>>>,
     file: Option<File>,
 }
 
-impl LiveArtifact {
+impl LiveOutput {
     pub(crate) fn take_file(&mut self) -> File {
-        self.file.take().expect("new artifact owns its file")
+        self.file.take().expect("new output owns its file")
     }
 }
 
-impl Drop for LiveArtifact {
+impl Drop for LiveOutput {
     fn drop(&mut self) {
         drop(self.file.take());
         self.live
@@ -44,7 +44,7 @@ impl Drop for LiveArtifact {
 }
 
 #[expose]
-impl Artifacts {
+impl Outputs {
     /// Uses `dir` without creating it; numbering is discovered on first allocation.
     #[ext(skip = "construction or internal state rebuilding with no meaning across the wire")]
     pub fn new(dir: PathBuf) -> Self {
@@ -55,19 +55,19 @@ impl Artifacts {
         }
     }
 
-    /// The directory containing this session's artifacts.
-    #[ext(skip = "served by tools.artifactDir")]
+    /// The directory containing this session's outputs.
+    #[ext(skip = "served by tools.outDir")]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// Reserves the next numeric ID and its path without creating either directory or file.
-    #[ext(skip = "served by tools.allocateArtifact")]
+    #[ext(skip = "served by tools.allocateOutput")]
     pub fn allocate(&self, tail: &str) -> io::Result<(u64, PathBuf)> {
         if tail == "streams" || tail.ends_with(".streams") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "artifact suffix .streams is reserved for command output indexes",
+                "output suffix .streams is reserved for command output indexes",
             ));
         }
         let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
@@ -75,22 +75,22 @@ impl Artifacts {
             // ponytail: an unreadable dir seeds 0; only collides if the dir is write-only
             self.ids()
                 .last()
-                .map_or(0, |n| n.checked_add(1).expect("artifact IDs exhausted"))
+                .map_or(0, |n| n.checked_add(1).expect("output IDs exhausted"))
         });
         let n = *next;
-        *next = n.checked_add(1).expect("artifact IDs exhausted");
+        *next = n.checked_add(1).expect("output IDs exhausted");
         Ok((n, self.dir.join(format!("{n}.{tail}"))))
     }
 
     /// Creates a numbered file, registering it as live before any filesystem mutation.
-    #[ext(skip = "live handle; tools.allocateArtifact")]
-    pub async fn create(&self, tail: &str) -> io::Result<(u64, PathBuf, LiveArtifact)> {
+    #[ext(skip = "live handle; tools.allocateOutput")]
+    pub async fn create(&self, tail: &str) -> io::Result<(u64, PathBuf, LiveOutput)> {
         let (id, path) = self.allocate(tail)?;
         self.live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.clone());
-        let mut guard = LiveArtifact {
+        let mut guard = LiveOutput {
             path: path.clone(),
             live: self.live.clone(),
             file: None,
@@ -111,7 +111,7 @@ impl Artifacts {
     }
 
     /// Paths still owned by writers, which forks must copy instead of hard-linking.
-    #[ext(skip = "served by tools.liveArtifacts")]
+    #[ext(skip = "served by tools.liveOutputs")]
     pub fn live(&self) -> HashSet<PathBuf> {
         let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         live.iter()
@@ -119,8 +119,8 @@ impl Artifacts {
             .collect()
     }
 
-    /// Finds the first artifact with exactly this numeric prefix.
-    #[ext(skip = "served by tools.findArtifact")]
+    /// Finds the first output with exactly this numeric prefix.
+    #[ext(skip = "served by tools.findOutput")]
     pub fn find(&self, n: u64) -> Option<PathBuf> {
         let prefix = format!("{n}.");
         std::fs::read_dir(&self.dir)
@@ -159,14 +159,14 @@ fn numeric_prefix(name: &str) -> Option<u64> {
     parse_id(name.split_once('.')?.0)
 }
 
-/// Sidecar span index; bytes themselves remain only in the original artifact.
+/// Sidecar span index; bytes themselves remain only in the original output.
 pub(crate) fn stream_index_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".streams");
     PathBuf::from(name)
 }
 
-/// A command artifact's suffix: unsafe call-ID bytes become uppercase `%XX` escapes.
+/// A command output's suffix: unsafe call-ID bytes become uppercase `%XX` escapes.
 /// The escaped ID is cut to 200 bytes before adding the tool name and `.log` framing.
 pub(crate) fn command_log_tail(tool: &str, call_id: &str) -> String {
     let mut name = String::with_capacity(tool.len() + call_id.len() + 5);
@@ -184,9 +184,9 @@ pub(crate) fn command_log_tail(tool: &str, call_id: &str) -> String {
     name
 }
 
-/// Each command artifact tail mapped to its newest artifact ID, from one scan.
+/// Each command output tail mapped to its newest output ID, from one scan.
 /// Newest wins because IDs only grow: a reused or empty call ID points at its latest command.
-// ponytail: a crash before the interrupted call created its file falls back to an older same-ID log; recording the artifact ID at call start would close that
+// ponytail: a crash before the interrupted call created its file falls back to an older same-ID log; recording the output ID at call start would close that
 pub(crate) fn command_logs(dir: &Path) -> HashMap<String, u64> {
     let mut map = HashMap::new();
     for entry in std::fs::read_dir(dir)
@@ -210,26 +210,26 @@ pub(crate) fn command_logs(dir: &Path) -> HashMap<String, u64> {
 }
 
 #[async_trait]
-impl Scheme for Artifacts {
+impl Scheme for Outputs {
     fn name(&self) -> &str {
-        "artifact"
+        "out"
     }
 
     fn prompt_doc(&self) -> &str {
-        "`artifact://<n>`: full text of truncated or shaken output; read-only."
+        "`out://<n>`: full text of truncated or shaken output; read-only."
     }
 
     async fn resolve(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<Target, ToolError> {
         if url.path.is_empty() {
             return Err(ToolError(
-                "artifact:// URL requires a numeric ID: artifact://0".into(),
+                "out:// URL requires a numeric ID: out://0".into(),
             ));
         }
-        let invalid = || ToolError(format!("artifact:// ID must be numeric, got: {}", url.path));
+        let invalid = || ToolError(format!("out:// ID must be numeric, got: {}", url.path));
         let n = parse_id(&url.path).ok_or_else(invalid)?;
         let path = self.find(n).ok_or_else(|| {
             ToolError(format!(
-                "Artifact {n} not found. Available: {}",
+                "Output {n} not found. Available: {}",
                 super::available(self.ids().iter().map(u64::to_string).collect())
             ))
         })?;
@@ -245,24 +245,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reserved_stream_suffix_does_not_consume_artifact_id() {
+    async fn reserved_stream_suffix_does_not_consume_output_id() {
         let dir = tempfile::tempdir().unwrap();
-        let artifacts = Artifacts::new(dir.path().join("artifacts"));
+        let outputs = Outputs::new(dir.path().join("out"));
         for tail in ["streams", "report.streams", "bash.call.log.streams"] {
-            let error = artifacts.allocate(tail).unwrap_err();
+            let error = outputs.allocate(tail).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(
                 error.to_string(),
-                "artifact suffix .streams is reserved for command output indexes"
+                "output suffix .streams is reserved for command output indexes"
             );
         }
-        assert!(artifacts.create("streams").await.is_err());
-        assert!(artifacts.live().is_empty());
-        assert!(!artifacts.dir().exists());
-        let (id, path, _guard) = artifacts.create("streams.log").await.unwrap();
+        assert!(outputs.create("streams").await.is_err());
+        assert!(outputs.live().is_empty());
+        assert!(!outputs.dir().exists());
+        let (id, path, _guard) = outputs.create("streams.log").await.unwrap();
         assert_eq!(id, 0);
         std::fs::write(stream_index_path(&path), []).unwrap();
-        assert_eq!(artifacts.find(id), Some(path));
+        assert_eq!(outputs.find(id), Some(path));
     }
 
     #[test]
@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn command_artifact_tails_escape_unsafe_call_ids() {
+    fn command_output_tails_escape_unsafe_call_ids() {
         assert_eq!(command_log_tail("bash", "a|b"), "bash.a%7Cb.log");
         assert_eq!(
             command_log_tail("bash", "toolu_01Ab"),

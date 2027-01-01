@@ -150,9 +150,9 @@ async fn reopen_marks_admitted_jobs_interrupted_once() {
     drop(session);
 
     // A host died while bg_1 (with output) and bg_2 (whose output is gone) ran.
-    let artifacts = path.with_extension("").join("artifacts");
-    std::fs::create_dir_all(&artifacts).unwrap();
-    std::fs::write(artifacts.join("0.bash.c1.log"), "partial").unwrap();
+    let outputs = path.with_extension("").join("out");
+    std::fs::create_dir_all(&outputs).unwrap();
+    std::fs::write(outputs.join("0.bash.c1.log"), "partial").unwrap();
     {
         let sessions = JsonlStore::new(dir.path().join("sessions"));
         let (_, entries, mut writer) = sessions.open_write(&path).await.unwrap();
@@ -196,7 +196,7 @@ async fn reopen_marks_admitted_jobs_interrupted_once() {
             job_id: format!("bg_{n}"),
             call_id: format!("c{n}"),
             command: format!("sleep {}", 299 + n),
-            artifact: n - 1,
+            output: n - 1,
             started_at: 0,
             tool: None,
             cwd: None,
@@ -232,7 +232,7 @@ async fn reopen_marks_admitted_jobs_interrupted_once() {
     assert_eq!(ends[0].0, "bg_1");
     assert!(
         ends[0].1.contains("interrupted when the session closed")
-            && ends[0].1.contains("Output so far: artifact://0"),
+            && ends[0].1.contains("Output so far: out://0"),
         "{}",
         ends[0].1
     );
@@ -306,7 +306,7 @@ async fn job_ids_skip_every_recorded_id() {
                 job_id: "bg_3".into(),
                 call_id: "c0".into(),
                 command: "sleep 300 &".into(),
-                artifact: 0,
+                output: 0,
                 started_at: 0,
                 tool: None,
                 cwd: None,

@@ -309,7 +309,7 @@ impl Session {
         );
         let runner = crate::jobs::command::CommandRunner {
             jobs: jobs.clone(),
-            artifacts: schemes.artifacts().clone(),
+            outputs: schemes.outputs().clone(),
             supervisor: inherited.supervisor.clone(),
             ci: settings.bash.ci,
             promote_after: Duration::from_millis(settings.bash.promote_after_ms),

@@ -172,9 +172,9 @@ async fn reopening_crashed_bash_preserves_partial_output_under_both_policies() {
                 .unwrap();
         }
         drop(writer);
-        let artifacts = path.with_extension("").join("artifacts");
-        std::fs::create_dir_all(&artifacts).unwrap();
-        std::fs::write(artifacts.join("0.bash.crashed.log"), "partial output\n").unwrap();
+        let outputs = path.with_extension("").join("out");
+        std::fs::create_dir_all(&outputs).unwrap();
+        std::fs::write(outputs.join("0.bash.crashed.log"), "partial output\n").unwrap();
 
         let session = axo.open_session(&path, options).await.unwrap();
         within(wait_end(&session)).await;
@@ -193,7 +193,7 @@ async fn reopening_crashed_bash_preserves_partial_output_under_both_policies() {
         let (result_seq, result) = results[0];
         assert!(result.is_error);
         assert!(result.content.iter().any(|block| {
-            matches!(block, UserBlock::Text { text } if text.contains("Output so far: artifact://0"))
+            matches!(block, UserBlock::Text { text } if text.contains("Output so far: out://0"))
         }));
         let ends: Vec<_> = entries
             .iter()

@@ -58,24 +58,24 @@ fn bash_options(dir: &Path) -> SessionOptions {
     options
 }
 
-fn artifact_id(text: &str) -> u64 {
-    artifact_after(text, "Full output: artifact://")
+fn output_id(text: &str) -> u64 {
+    output_after(text, "Full output: out://")
 }
 
-fn artifact_after(text: &str, marker: &str) -> u64 {
+fn output_after(text: &str, marker: &str) -> u64 {
     let (_, suffix) = text
         .split_once(marker)
         .unwrap_or_else(|| panic!("bash must report {marker}: {text}"));
     let end = suffix
         .find(|ch: char| !ch.is_ascii_digit())
         .unwrap_or(suffix.len());
-    suffix[..end].parse().expect("numeric artifact ID")
+    suffix[..end].parse().expect("numeric output ID")
 }
 
 #[tokio::test]
-async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
+async fn session_urls_preserve_outputs_and_isolate_fork_scratch_files() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, artifact) = {
+    let (path, output_n) = {
         let host = common::host(
             dir.path(),
             vec![
@@ -108,7 +108,7 @@ async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
         tool_text(&entries, "c1");
         let output = tool_text(&entries, "c2");
         assert!(output.contains("v1"), "{output}");
-        let artifact = artifact_id(&output);
+        let output_n = output_id(&output);
         let path = session.path().to_path_buf();
         let session_dir = path.with_extension("");
         assert_eq!(
@@ -117,8 +117,8 @@ async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
         );
         assert!(
             session_dir
-                .join("artifacts")
-                .join(format!("{artifact}.bash.c2.log"))
+                .join("out")
+                .join(format!("{output_n}.bash.c2.log"))
                 .is_file()
         );
         assert_eq!(
@@ -126,24 +126,24 @@ async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
             "v1"
         );
         session.shutdown().await;
-        (path, artifact)
+        (path, output_n)
     };
 
     // Script the dependent read only after parsing the URL returned by real bash.
-    let artifact_url = format!("artifact://{artifact}");
+    let out_url = format!("out://{output_n}");
     let host = common::host(
         dir.path(),
         vec![
             ScriptedTurn::Reply(reply_tool_calls(&[(
                 "c3",
                 "read",
-                json!({"path": format!("{artifact_url}:4999+3")}),
+                json!({"path": format!("{out_url}:4999+3")}),
             )])),
             ScriptedTurn::Reply(reply_text("read the full output")),
             ScriptedTurn::Reply(reply_tool_calls(&[(
                 "c4",
                 "read",
-                json!({"path": format!("{artifact_url}:4999+3")}),
+                json!({"path": format!("{out_url}:4999+3")}),
             )])),
             ScriptedTurn::Reply(reply_tool_calls(&[
                 ("c5", "read", json!({"path": "local://plan.md"})),
@@ -206,28 +206,28 @@ async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
         std::fs::read_to_string(fork_dir.join("local/plan.md")).unwrap(),
         "v2"
     );
-    let artifact_file = format!("artifacts/{artifact}.bash.c2.log");
-    let parent_metadata = std::fs::metadata(parent_dir.join(&artifact_file)).unwrap();
-    let fork_metadata = std::fs::metadata(fork_dir.join(&artifact_file)).unwrap();
+    let output_file = format!("out/{output_n}.bash.c2.log");
+    let parent_metadata = std::fs::metadata(parent_dir.join(&output_file)).unwrap();
+    let fork_metadata = std::fs::metadata(fork_dir.join(&output_file)).unwrap();
     assert_eq!(parent_metadata.dev(), fork_metadata.dev());
     assert_eq!(parent_metadata.ino(), fork_metadata.ino());
     assert!(parent_metadata.permissions().readonly());
     // Hosts resolve through each session's registry: one URL, one file per session.
     let url = fork
         .schemes()
-        .exact(&artifact_url)
-        .expect("artifact:// is registered");
+        .exact(&out_url)
+        .expect("out:// is registered");
     assert_eq!(
         fork.schemes().resolve(&url).await.unwrap(),
         Target::File {
-            path: fork_dir.join(&artifact_file),
+            path: fork_dir.join(&output_file),
             writable: false
         }
     );
     assert_eq!(
         session.schemes().resolve(&url).await.unwrap(),
         Target::File {
-            path: parent_dir.join(&artifact_file),
+            path: parent_dir.join(&output_file),
             writable: false
         }
     );
@@ -271,12 +271,12 @@ async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
         RunOutcome::Done
     );
     let entries = fork.attach(None).await.missed;
-    let next_artifact = artifact_id(&tool_text(&entries, "c7"));
-    assert!(next_artifact > artifact);
+    let next_output = output_id(&tool_text(&entries, "c7"));
+    assert!(next_output > output_n);
     assert!(
         fork_dir
-            .join("artifacts")
-            .join(format!("{next_artifact}.bash.c7.log"))
+            .join("out")
+            .join(format!("{next_output}.bash.c7.log"))
             .is_file()
     );
     fork.shutdown().await;
@@ -284,7 +284,7 @@ async fn session_urls_preserve_artifacts_and_isolate_fork_scratch_files() {
 }
 
 #[tokio::test]
-async fn forks_snapshot_live_spools_and_share_finished_artifacts() {
+async fn forks_snapshot_live_spools_and_share_finished_outputs() {
     let dir = tempfile::tempdir().unwrap();
     let host = common::host(
         dir.path(),
@@ -309,13 +309,10 @@ async fn forks_snapshot_live_spools_and_share_finished_artifacts() {
         RunOutcome::Done
     );
     let entries = session.attach(None).await.missed;
-    let finished = format!(
-        "artifacts/{}.bash.c1.log",
-        artifact_id(&tool_text(&entries, "c1"))
-    );
+    let finished = format!("out/{}.bash.c1.log", output_id(&tool_text(&entries, "c1")));
     let live = format!(
-        "artifacts/{}.bash.c2.log",
-        artifact_after(&tool_text(&entries, "c2"), "continues in artifact://")
+        "out/{}.bash.c2.log",
+        output_after(&tool_text(&entries, "c2"), "continues in out://")
     );
 
     let last_entry = EntryId(entries.last().unwrap().entry.id().unwrap().to_owned());
@@ -343,7 +340,7 @@ async fn forks_snapshot_live_spools_and_share_finished_artifacts() {
     }
     assert_eq!(std::fs::read(fork_dir.join(&live)).unwrap(), snapshot);
 
-    // Finished artifacts are immutable, so they stay hard-linked.
+    // Finished outputs are immutable, so they stay hard-linked.
     let parent_finished = std::fs::metadata(parent_dir.join(&finished)).unwrap();
     let fork_finished = std::fs::metadata(fork_dir.join(&finished)).unwrap();
     assert_eq!(

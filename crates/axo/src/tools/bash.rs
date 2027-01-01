@@ -79,7 +79,7 @@ impl BashTool {
             )
         };
         let description = format!(
-            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first), keeping the first {}KB and the last {}KB. If truncated, the full output is saved and its artifact:// URL is in the result. Optionally provide a timeout in seconds. A command still running {timed_promotion}{PUSH_WHEN_USER_SENDS}",
+            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first), keeping the first {}KB and the last {}KB. If truncated, the full output is saved and its out:// URL is in the result. Optionally provide a timeout in seconds. A command still running {timed_promotion}{PUSH_WHEN_USER_SENDS}",
             DEFAULT_MAX_BYTES / 1024,
             HEAD_BYTES / 1024,
             TAIL_BYTES / 1024,

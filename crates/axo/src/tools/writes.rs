@@ -497,7 +497,7 @@ mod tests {
             ("local://notes", "local://", true),
             ("local://notes/a", "local://notes", true),
             ("local://notes", "local://no", false),
-            ("local://x", "artifact://", false),
+            ("local://x", "out://", false),
         ] {
             assert_eq!(url_within(inner, outer), expected, "{inner} under {outer}");
         }

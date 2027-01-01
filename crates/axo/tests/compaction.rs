@@ -4,7 +4,7 @@ use crate::common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axo::schemes::artifact::Artifacts;
+use axo::schemes::out::Outputs;
 use axo::{Axo, ConfigLayer, PromptOverride, Session, ShakeMode};
 use axo::{CompactionReason, Entry, EntryBase, EntryId, JsonlStore, SeqEntry, SessionStore};
 use axo_agent::{AgentMessage, RunOutcome};
@@ -190,16 +190,16 @@ fn blocks_text(blocks: &[UserBlock]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-fn artifacts(text: &str) -> Vec<u64> {
+fn outputs(text: &str) -> Vec<u64> {
     text.split("; full ")
         .skip(1)
         .filter_map(|s| s.split_once(": "))
         .filter_map(|(_, s)| s.split_once(']'))
-        .map(|(url, _)| url.strip_prefix("artifact://").unwrap().parse().unwrap())
+        .map(|(url, _)| url.strip_prefix("out://").unwrap().parse().unwrap())
         .collect()
 }
-fn artifact_path(session: &Session, n: u64) -> PathBuf {
-    Artifacts::new(session.path().with_extension("").join("artifacts"))
+fn output_path(session: &Session, n: u64) -> PathBuf {
+    Outputs::new(session.path().with_extension("").join("out"))
         .find(n)
         .unwrap()
 }
@@ -286,9 +286,9 @@ async fn elide_preserves_skills_malformed_regions_and_the_complete_4k_boundary()
     assert!(text(replacement).contains("after"));
     let recovered: Vec<String> = projected
         .iter()
-        .flat_map(|m| artifacts(&text(m)))
+        .flat_map(|m| outputs(&text(m)))
         .map(|n| {
-            let p = artifact_path(&session, n);
+            let p = output_path(&session, n);
             assert!(
                 p.file_name()
                     .unwrap()
@@ -341,8 +341,8 @@ async fn image_and_thinking_shakes_are_recoverable_and_idempotent() {
     let raw = entries(&axo, &session).await;
     assert_eq!(edits(&raw), vec![&ids[0], &ids[1]]);
     let after = llm(&raw);
-    let artifacts_dir = session.path().with_extension("").join("artifacts");
-    let files: Vec<_> = std::fs::read_dir(artifacts_dir)
+    let out_dir = session.path().with_extension("").join("out");
+    let files: Vec<_> = std::fs::read_dir(out_dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
@@ -939,7 +939,7 @@ async fn clearing_counts_marker_overhead_and_uses_the_exact_headroom_boundary() 
         )
         .await;
         // Measure the real marker; this shake and the next clearing allocate
-        // single-digit IDs, so their artifact URLs have identical token cost.
+        // single-digit IDs, so their out:// URLs have identical token cost.
         session.shake(ShakeMode::Elide).await.unwrap();
         let shaken = llm(&entries(&offline, &session).await);
         assert!(shaken.iter().any(|m| text(m) == protected));
@@ -1102,9 +1102,9 @@ async fn clearing_stubs_aged_edit_arguments_and_replays_them() {
         assert_eq!(args["edits"][0]["newText"], "y");
         let stub = args["edits"][0]["oldText"].as_str().unwrap();
         assert!(stub.starts_with("[shaken ~"), "{stub}");
-        let n = artifacts(stub)[0];
+        let n = outputs(stub)[0];
         assert_eq!(
-            std::fs::read_to_string(artifact_path(&session, n)).unwrap(),
+            std::fs::read_to_string(output_path(&session, n)).unwrap(),
             old_text
         );
     }

@@ -100,7 +100,7 @@ fn assert_job_journaled(
     assert_eq!(lines[start]["sessionId"], session.id());
     assert_eq!(lines[start]["callId"], call_id);
     assert_eq!(lines[start]["command"], command);
-    assert!(lines[start]["artifact"].is_u64(), "{:#?}", lines[start]);
+    assert!(lines[start]["output"].is_u64(), "{:#?}", lines[start]);
 
     let admitted = only(lines, "admitting entry", |v| {
         v.get("admittedJobs").is_some()
@@ -510,8 +510,8 @@ async fn retained_drain_failure_follows_the_tool_result() {
     let output = session.job_output("bg_1").unwrap();
     let mut progress = output.progress();
     assert!(!progress.borrow().done);
-    let artifacts = session.schemes().artifacts();
-    assert!(artifacts.live().contains(output.path()));
+    let outputs = session.schemes().outputs();
+    assert!(outputs.live().contains(output.path()));
 
     let pid_file = cwd.join("helper.pid");
     until(|| std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))).await;
@@ -526,8 +526,8 @@ async fn retained_drain_failure_follows_the_tool_result() {
 
     assert!(progress.borrow().capture_failed);
     assert_eq!(output.read(0..u64::MAX).await.unwrap(), b"root\nlate");
-    assert!(!artifacts.live().contains(output.path()));
-    let replay = axo::CommandOutput::open("bg_1".into(), output.artifact(), output.path()).unwrap();
+    assert!(!outputs.live().contains(output.path()));
+    let replay = axo::CommandOutput::open("bg_1".into(), output.output(), output.path()).unwrap();
     assert!(replay.progress().borrow().capture_failed);
     session.shutdown().await;
 }
@@ -1015,7 +1015,7 @@ async fn host_job_api_reports_and_kills() {
     let jobs = session.jobs();
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     let JobKind::Command {
-        artifact,
+        output,
         command,
         tool,
         cwd,
@@ -1096,7 +1096,7 @@ async fn host_job_api_reports_and_kills() {
             && detail.contains("\nStatus: failed (")
             && detail.contains("\nStarted via: async")
             && detail.contains("\nExit: killed by host")
-            && detail.contains(&format!("\nOutput: artifact://{artifact}")),
+            && detail.contains(&format!("\nOutput: out://{output}")),
         "{detail}"
     );
     // Result and transcript paths belong to subagents only.

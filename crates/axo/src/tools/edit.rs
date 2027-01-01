@@ -403,8 +403,8 @@ pub(super) mod tests {
     use crate::ext::Caller;
     use crate::jobs::JobRegistry;
     use crate::jobs::command::CommandRunner;
-    use crate::schemes::artifact::Artifacts;
     use crate::schemes::dir::DirScheme;
+    use crate::schemes::out::Outputs;
     use crate::schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target};
     use crate::tools::{
         FileAccess, FileChange, FileLedger, FileRead, SessionTools, ToolAccess, lock_file, squash,
@@ -439,7 +439,7 @@ pub(super) mod tests {
         pub(in crate::tools) fn new() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let env = Arc::new(BTreeMap::new());
-            let artifacts = Arc::new(Artifacts::new(dir.path().join("artifacts")));
+            let outputs = Arc::new(Outputs::new(dir.path().join("out")));
             let session = Arc::new(SessionTools::new(
                 dir.path().to_path_buf(),
                 Arc::new(StaticEnv(env)),
@@ -450,7 +450,7 @@ pub(super) mod tests {
                         session_dir: dir.path().into(),
                         cwd: dir.path().into(),
                     },
-                    artifacts.clone(),
+                    outputs.clone(),
                     vec![
                         Arc::new(DirScheme::local(dir.path().join("local"))),
                         Arc::new(Vv),
@@ -467,7 +467,7 @@ pub(super) mod tests {
                         broadcast::channel(16).0,
                     )
                     .0,
-                    artifacts,
+                    outputs,
                     supervisor: ProcessSupervisor::new(Supervision::default()),
                     ci: false,
                     promote_after: Duration::from_secs(60),

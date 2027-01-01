@@ -1,9 +1,9 @@
 //! Per-session URL schemes for files and host-provided virtual resources.
 
 pub(crate) mod agent;
-pub mod artifact;
 pub(crate) mod board;
 pub(crate) mod dir;
+pub mod out;
 pub(crate) mod proc;
 pub(crate) mod skill;
 pub(crate) mod tool;
@@ -36,7 +36,7 @@ pub(crate) fn check_harness_name(name: &str) -> Result<(), crate::Error> {
     }
     if matches!(
         name,
-        "artifact" | "file" | "skill" | "local" | "proc" | "agent" | "tool" | "board"
+        "out" | "file" | "skill" | "local" | "proc" | "agent" | "tool" | "board"
     ) {
         return Err(crate::Error::Scheme(format!(
             "Harness name {name} is reserved"
@@ -125,9 +125,9 @@ pub trait Scheme: Send + Sync {
 }
 
 /// Whether a host may register a scheme under `name`: lowercase, at least two characters
-/// of `a-z0-9+.-` starting with a letter, and not the reserved `artifact`, `file` or `tool`.
+/// of `a-z0-9+.-` starting with a letter, and not the reserved `out`, `file` or `tool`.
 pub fn valid_scheme_name(name: &str) -> bool {
-    HOST_NAME.is_match(name) && !matches!(name, "artifact" | "file" | "tool")
+    HOST_NAME.is_match(name) && !matches!(name, "out" | "file" | "tool")
 }
 
 /// An immutable, ordered scheme list, swapped whole when host schemes change.
@@ -155,8 +155,8 @@ fn layered(base: &[Arc<dyn Scheme>], host: &[Arc<dyn Scheme>]) -> Result<SchemeL
 #[derive(Clone)]
 pub struct Schemes {
     context: SchemeContext,
-    artifacts: Arc<artifact::Artifacts>,
-    /// `artifact://` first, then the built-ins.
+    outputs: Arc<out::Outputs>,
+    /// `out://` first, then the built-ins.
     base: SchemeList,
     entries: Arc<Mutex<SchemeList>>,
 }
@@ -164,21 +164,21 @@ pub struct Schemes {
 #[expose]
 impl Schemes {
     /// Applies host handlers in order, replacing matching built-ins in place.
-    /// `artifact://` is always registered first and backed by `artifacts`;
-    /// `artifact`, `file` and `tool` are reserved and cannot be supplied by a host.
+    /// `out://` is always registered first and backed by `outputs`;
+    /// `out`, `file` and `tool` are reserved and cannot be supplied by a host.
     #[ext(skip = "construction or internal state rebuilding with no meaning across the wire")]
     pub fn new(
         context: SchemeContext,
-        artifacts: Arc<artifact::Artifacts>,
+        outputs: Arc<out::Outputs>,
         builtins: Vec<Arc<dyn Scheme>>,
         host: &[Arc<dyn Scheme>],
     ) -> Result<Self, crate::Error> {
-        let mut base: Vec<Arc<dyn Scheme>> = vec![artifacts.clone()];
+        let mut base: Vec<Arc<dyn Scheme>> = vec![outputs.clone()];
         base.extend(builtins);
         let entries = layered(&base, host)?;
         Ok(Self {
             context,
-            artifacts,
+            outputs,
             base: base.into(),
             entries: Arc::new(Mutex::new(entries)),
         })
@@ -204,10 +204,10 @@ impl Schemes {
         &self.context
     }
 
-    /// The artifact store backing `artifact://` in this session.
-    #[ext(skip = "live handle; tools.allocateArtifact")]
-    pub fn artifacts(&self) -> &Arc<artifact::Artifacts> {
-        &self.artifacts
+    /// The output store backing `out://` in this session.
+    #[ext(skip = "live handle; tools.allocateOutput")]
+    pub fn outputs(&self) -> &Arc<out::Outputs> {
+        &self.outputs
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<Arc<dyn Scheme>> {
@@ -433,16 +433,14 @@ mod tests {
         Arc::new(Named { name, doc: name })
     }
 
-    fn artifacts() -> Arc<artifact::Artifacts> {
-        Arc::new(artifact::Artifacts::new(PathBuf::from(
-            "/session/artifacts",
-        )))
+    fn outputs() -> Arc<out::Outputs> {
+        Arc::new(out::Outputs::new(PathBuf::from("/session/out")))
     }
 
     fn registry() -> Schemes {
         Schemes::new(
             context(),
-            artifacts(),
+            outputs(),
             vec![named("local"), named("skill")],
             &[],
         )
@@ -465,7 +463,7 @@ mod tests {
             ("local:/a.md", Some(url("local", "a.md"))),
             ("/repo/local://a.md", Some(url("local", "a.md"))),
             ("./local://a.md", Some(url("local", "a.md"))),
-            ("artifact://3", Some(url("artifact", "3"))),
+            ("out://3", Some(url("out", "3"))),
             ("file:///tmp/x", None),
             ("src/main.rs", None),
             ("C:/x", None),
@@ -481,7 +479,7 @@ mod tests {
         }
         assert_eq!(
             schemes.parse("https://x").unwrap_err().0,
-            "Unknown scheme: https://. Supported: artifact://, local://, skill://"
+            "Unknown scheme: https://. Supported: out://, local://, skill://"
         );
     }
 
@@ -507,14 +505,16 @@ mod tests {
 
     #[test]
     fn host_schemes_are_validated_and_replaced_in_place() {
+        assert!(valid_scheme_name("artifact"));
+        assert!(!valid_scheme_name("out"));
         for (name, message) in [
-            ("artifact", "Scheme artifact:// is reserved"),
+            ("out", "Scheme out:// is reserved"),
             ("file", "Scheme file:// is reserved"),
             ("x", "Invalid scheme name: x"),
             ("Local", "Invalid scheme name: Local"),
             ("local/path", "Invalid scheme name: local/path"),
         ] {
-            let error = Schemes::new(context(), artifacts(), vec![], &[named(name)])
+            let error = Schemes::new(context(), outputs(), vec![], &[named(name)])
                 .err()
                 .expect("invalid host scheme");
             assert_eq!(error.to_string(), message);
@@ -525,24 +525,25 @@ mod tests {
         });
         let schemes = Schemes::new(
             context(),
-            artifacts(),
+            outputs(),
             vec![named("local"), named("skill")],
-            &[replacement.clone(), named("custom")],
+            &[replacement.clone(), named("artifact"), named("custom")],
         )
         .unwrap();
         assert!(Arc::ptr_eq(&schemes.get("local").unwrap(), &replacement));
         assert_eq!(
             schemes.prompt_docs(),
             [
-                "`artifact://<n>`: full text of truncated or shaken output; read-only.",
+                "`out://<n>`: full text of truncated or shaken output; read-only.",
                 "host local",
                 "skill",
+                "artifact",
                 "custom",
             ]
         );
         let hidden = Schemes::new(
             context(),
-            artifacts(),
+            outputs(),
             vec![Arc::new(Named {
                 name: "local",
                 doc: "",

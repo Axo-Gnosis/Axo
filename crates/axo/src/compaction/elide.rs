@@ -1,4 +1,4 @@
-//! Recoverable local shrinking. Selection is complete before artifact I/O begins.
+//! Recoverable local shrinking. Selection is complete before output I/O begins.
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use super::{ClearGoal, Limits, TokenScale};
 use crate::Error;
 use crate::context::skills::Skill;
-use crate::schemes::artifact::Artifacts;
+use crate::schemes::out::Outputs;
 use crate::session::{MODE_NOTICE, TOOL_CATALOG};
 use crate::store::{
     COMPACTION_SUMMARY_TYPE, ContextReplacement, Entry, EntryId, Projection, SeqEntry,
@@ -37,29 +37,29 @@ pub(crate) enum ElisionMode {
     },
 }
 
-pub(crate) struct Artifact {
+pub(crate) struct Output {
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
 }
 
 pub(crate) struct Elision {
     pub edits: Vec<(EntryId, ContextReplacement)>,
-    pub artifacts: Vec<Artifact>,
+    pub outputs: Vec<Output>,
 }
 
-fn artifact(artifacts: &Artifacts, extension: &str, bytes: Vec<u8>) -> (u64, Artifact) {
-    // Discarded preparations may leave harmless gaps in the artifact IDs.
-    let (n, path) = artifacts
+fn output(outputs: &Outputs, extension: &str, bytes: Vec<u8>) -> (u64, Output) {
+    // Discarded preparations may leave harmless gaps in the output IDs.
+    let (n, path) = outputs
         .allocate(&format!("shake.{extension}"))
         .expect("built-in shake extensions are not reserved");
-    (n, Artifact { path, bytes })
+    (n, Output { path, bytes })
 }
 
 /// Select only original ordinary sources, never synthetic summaries.
 pub(crate) fn prepare(
     projection: &Projection,
     entries: &[SeqEntry],
-    artifacts: &Artifacts,
+    outputs: &Outputs,
     skills: &[Skill],
     mode: ElisionMode,
 ) -> Result<Option<Elision>, Error> {
@@ -176,7 +176,7 @@ pub(crate) fn prepare(
                     &message.content,
                     mode,
                     &aged_calls,
-                    artifacts,
+                    outputs,
                     &mut recoveries,
                 ) else {
                     continue;
@@ -195,7 +195,7 @@ pub(crate) fn prepare(
                     _ => continue,
                 };
                 let Some(blocks) =
-                    elide_user_blocks(blocks, mode, tool_result, artifacts, &mut recoveries)?
+                    elide_user_blocks(blocks, mode, tool_result, outputs, &mut recoveries)?
                 else {
                     continue;
                 };
@@ -223,15 +223,15 @@ pub(crate) fn prepare(
     }
     Ok(Some(Elision {
         edits: replacements,
-        artifacts: recoveries,
+        outputs: recoveries,
     }))
 }
 
 fn elide_text(
     text: &str,
     ranges: impl IntoIterator<Item = Range<usize>, IntoIter: DoubleEndedIterator>,
-    artifacts: &Artifacts,
-    recoveries: &mut Vec<Artifact>,
+    outputs: &Outputs,
+    recoveries: &mut Vec<Output>,
 ) -> Option<String> {
     let mut updated = None;
     for range in ranges.into_iter().rev() {
@@ -240,8 +240,8 @@ fn elide_text(
         if tokens < MIN_ELIDE_TOKENS || original.contains("[shaken ") {
             continue;
         }
-        let (n, recovery) = artifact(artifacts, "txt", original.as_bytes().to_vec());
-        let marker = format!("[shaken ~{tokens} tokens; full text: artifact://{n}]");
+        let (n, recovery) = output(outputs, "txt", original.as_bytes().to_vec());
+        let marker = format!("[shaken ~{tokens} tokens; full text: out://{n}]");
         if estimate_text_tokens(&marker) >= tokens {
             continue;
         }
@@ -257,8 +257,8 @@ fn elide_user_blocks(
     blocks: &[UserBlock],
     mode: ElisionMode,
     tool_result: bool,
-    artifacts: &Artifacts,
-    recoveries: &mut Vec<Artifact>,
+    outputs: &Outputs,
+    recoveries: &mut Vec<Output>,
 ) -> Result<Option<Vec<UserBlock>>, Error> {
     let has_skill = blocks
         .iter()
@@ -272,17 +272,17 @@ fn elide_user_blocks(
                 } else {
                     block_ranges(text)
                 };
-                elide_text(text, ranges, artifacts, recoveries).map(|text| UserBlock::Text { text })
+                elide_text(text, ranges, outputs, recoveries).map(|text| UserBlock::Text { text })
             }
             (ElisionMode::Images, UserBlock::Image { data, mime_type }) if !has_skill => Some(
-                image_stub(data, mime_type, artifacts, recoveries)
+                image_stub(data, mime_type, outputs, recoveries)
                     .map_err(|error| Error::Compaction(format!("cannot recover image: {error}")))?,
             ),
             // Clearing skips an undecodable image instead of failing the pass.
             (ElisionMode::Clearing { .. }, UserBlock::Image { data, mime_type })
                 if tool_result && !has_skill =>
             {
-                image_stub(data, mime_type, artifacts, recoveries).ok()
+                image_stub(data, mime_type, outputs, recoveries).ok()
             }
             _ => None,
         };
@@ -296,8 +296,8 @@ fn elide_user_blocks(
 fn image_stub(
     data: &str,
     mime_type: &str,
-    artifacts: &Artifacts,
-    recoveries: &mut Vec<Artifact>,
+    outputs: &Outputs,
+    recoveries: &mut Vec<Output>,
 ) -> Result<UserBlock, base64::DecodeError> {
     let bytes = STANDARD.decode(data)?;
     let extension = match mime_type {
@@ -312,10 +312,10 @@ fn image_stub(
         "image/x-icon" => "ico",
         _ => "bin",
     };
-    let (n, recovery) = artifact(artifacts, extension, bytes);
+    let (n, recovery) = output(outputs, extension, bytes);
     recoveries.push(recovery);
     Ok(UserBlock::Text {
-        text: format!("[shaken image; full image: artifact://{n}]"),
+        text: format!("[shaken image; full image: out://{n}]"),
     })
 }
 
@@ -323,8 +323,8 @@ fn elide_assistant_blocks(
     blocks: &[AssistantBlock],
     mode: ElisionMode,
     aged_calls: &HashSet<&str>,
-    artifacts: &Artifacts,
-    recoveries: &mut Vec<Artifact>,
+    outputs: &Outputs,
+    recoveries: &mut Vec<Output>,
 ) -> Option<Vec<AssistantBlock>> {
     let has_skill = blocks.iter().any(
         |block| matches!(block, AssistantBlock::Text { text, .. } if !skill_spans(text).is_empty()),
@@ -333,7 +333,7 @@ fn elide_assistant_blocks(
     for (index, block) in blocks.iter().enumerate() {
         let replacement = match (mode, block) {
             (ElisionMode::Elide, AssistantBlock::Text { text, .. }) => {
-                elide_text(text, block_ranges(text), artifacts, recoveries).map(|text| {
+                elide_text(text, block_ranges(text), outputs, recoveries).map(|text| {
                     AssistantBlock::Text {
                         text,
                         text_signature: None,
@@ -341,14 +341,14 @@ fn elide_assistant_blocks(
                 })
             }
             (ElisionMode::Thinking, AssistantBlock::Thinking { .. }) if !has_skill => {
-                let (n, recovery) = artifact(
-                    artifacts,
+                let (n, recovery) = output(
+                    outputs,
                     "json",
                     serde_json::to_vec(&block).expect("content blocks serialize"),
                 );
                 recoveries.push(recovery);
                 Some(AssistantBlock::Text {
-                    text: format!("[shaken thinking; full thinking: artifact://{n}]"),
+                    text: format!("[shaken thinking; full thinking: out://{n}]"),
                     text_signature: None,
                 })
             }
@@ -356,7 +356,7 @@ fn elide_assistant_blocks(
                 if matches!(call.name.as_str(), "edit" | "write" | "codemode")
                     && aged_calls.contains(call.id.as_str()) =>
             {
-                stub_arguments(call, artifacts, recoveries).map(AssistantBlock::ToolCall)
+                stub_arguments(call, outputs, recoveries).map(AssistantBlock::ToolCall)
             }
             _ => None,
         };
@@ -370,15 +370,15 @@ fn elide_assistant_blocks(
 /// `call` with large tool arguments elided; the JSON shape stays.
 fn stub_arguments(
     call: &ToolCall,
-    artifacts: &Artifacts,
-    recoveries: &mut Vec<Artifact>,
+    outputs: &Outputs,
+    recoveries: &mut Vec<Output>,
 ) -> Option<ToolCall> {
     let mut stubbed = call.clone();
     let mut changed = false;
     let mut stub = |value: &mut Value| {
         if let Value::String(text) = value
             && let Some(marker) =
-                elide_text(text, std::iter::once(0..text.len()), artifacts, recoveries)
+                elide_text(text, std::iter::once(0..text.len()), outputs, recoveries)
         {
             *text = marker;
             changed = true;
@@ -410,8 +410,8 @@ fn stub_arguments(
     changed.then_some(stubbed)
 }
 
-pub(crate) async fn write_artifacts(dir: &Path, artifacts: &[Artifact]) -> Result<(), Error> {
-    if !artifacts.is_empty() {
+pub(crate) async fn write_outputs(dir: &Path, outputs: &[Output]) -> Result<(), Error> {
+    if !outputs.is_empty() {
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|source| Error::Io {
@@ -419,34 +419,34 @@ pub(crate) async fn write_artifacts(dir: &Path, artifacts: &[Artifact]) -> Resul
                 source,
             })?;
     }
-    for artifact in artifacts {
+    for output in outputs {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&artifact.path)
+            .open(&output.path)
             .await
             .map_err(|source| Error::Io {
-                path: artifact.path.clone(),
+                path: output.path.clone(),
                 source,
             })?;
-        file.write_all(&artifact.bytes)
+        file.write_all(&output.bytes)
             .await
             .map_err(|source| Error::Io {
-                path: artifact.path.clone(),
+                path: output.path.clone(),
                 source,
             })?;
         file.sync_all().await.map_err(|source| Error::Io {
-            path: artifact.path.clone(),
+            path: output.path.clone(),
             source,
         })?;
     }
     Ok(())
 }
 
-/// Best-effort removal of artifacts no committed entry names.
-pub(crate) async fn remove_artifacts(artifacts: &[Artifact]) {
-    for artifact in artifacts {
-        let _ = tokio::fs::remove_file(&artifact.path).await;
+/// Best-effort removal of outputs no committed entry names.
+pub(crate) async fn remove_outputs(outputs: &[Output]) {
+    for output in outputs {
+        let _ = tokio::fs::remove_file(&output.path).await;
     }
 }
 

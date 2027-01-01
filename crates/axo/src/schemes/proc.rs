@@ -58,7 +58,7 @@ impl ProcScheme {
                 command,
                 tool,
                 cwd,
-                artifact,
+                output,
                 promotion,
                 ended_at,
                 exit,
@@ -77,14 +77,14 @@ impl ProcScheme {
                     now,
                     *promotion,
                     exit.as_ref().map(format_command_exit),
-                    *artifact,
+                    *output,
                     pending.as_deref(),
                 );
                 text
             }
             JobKind::Script {
                 label,
-                artifact,
+                output,
                 promotion,
                 ended_at,
                 exit,
@@ -99,7 +99,7 @@ impl ProcScheme {
                     now,
                     *promotion,
                     exit.as_ref().map(format_script_exit),
-                    *artifact,
+                    *output,
                     pending.as_deref(),
                 );
                 text
@@ -304,7 +304,7 @@ fn format_bg_status(
     now: i64,
     promotion: Option<Promotion>,
     exit: Option<String>,
-    artifact: u64,
+    output: u64,
     pending: Option<&str>,
 ) {
     let _ = write!(
@@ -319,7 +319,7 @@ fn format_bg_status(
     if let Some(exit) = exit {
         let _ = write!(text, "\nExit: {exit}");
     }
-    let _ = write!(text, "\nOutput: artifact://{artifact}");
+    let _ = write!(text, "\nOutput: out://{output}");
     if let Some(result) = pending {
         text.push_str("\n\nResult:\n");
         text.push_str(result);

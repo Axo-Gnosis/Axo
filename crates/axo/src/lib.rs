@@ -91,9 +91,9 @@ pub use store::{
     TeamRef, project,
 };
 pub use tools::{
-    Answer, AnswerValue, ArtifactSlot, AskBlock, BashRequest, ChangeSource, ChoiceQuestion,
-    CommandRequest, Exposure, FileAccess, FileChange, FileRead, FileRecord, FileWrite, HostTool,
-    LedgerRecord, LineDiff, MAX_SNAPSHOT_BYTES, MarkdownBlock, NumberQuestion, Omitted,
+    Answer, AnswerValue, AskBlock, BashRequest, ChangeSource, ChoiceQuestion, CommandRequest,
+    Exposure, FileAccess, FileChange, FileRead, FileRecord, FileWrite, HostTool, LedgerRecord,
+    LineDiff, MAX_SNAPSHOT_BYTES, MarkdownBlock, NumberQuestion, Omitted, OutputSlot,
     QuestionOption, SessionTools, ShellKind, ShellUnit, SnapshotBlob, SnapshotStore,
     SquashedChange, TextQuestion, ToolAccess, ToolFactory, WriteRoot, WriteScope, Written,
     classify_bash, file_changes, file_details, file_records, file_records_in, squash,
