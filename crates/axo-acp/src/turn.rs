@@ -402,9 +402,8 @@ impl TurnCoordinator {
                 &tracked.tool_name,
                 &tracked.arguments,
             )?;
-            let outcome = run.take_executed_tool(&late_id)?;
             tracked.effective_id = late_id;
-            Some(outcome)
+            run.take_executed_tool(&tracked.effective_id)
         })
     }
 

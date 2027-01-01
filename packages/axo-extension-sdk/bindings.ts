@@ -4292,15 +4292,15 @@ export type ProviderStatus_Serialize = {
 export type QuestionOption = QuestionOption_Serialize | QuestionOption_Deserialize;
 
 export type QuestionOption_Deserialize = {
-	/**  Returned when picked. */
-	value: string,
+	/**  Returned when picked; defaults to `label` when omitted. */
+	value?: string | null,
 	label: string,
 	description?: string | null,
 	recommended?: boolean,
 };
 
 export type QuestionOption_Serialize = {
-	/**  Returned when picked. */
+	/**  Returned when picked; defaults to `label` when omitted. */
 	value: string,
 	label: string,
 	description?: string,

@@ -9,16 +9,18 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axo::{
     DeliveryMode, DriverInitContext, DriverModel, DriverRun, GuidanceOptions, PendingMidTurn,
     SessionCapabilities, SessionGuidance, SessionToolInfo,
 };
-use axo_agent::{AgentMessage, QueuedMessage};
+use axo_agent::{AgentMessage, QueuedMessage, ToolOutput};
 use axo_ai::{JsonMap, Message, Usage, UserBlock};
 use axo_mcp::server::{CallIdResolver, McpServerOptions};
 use serde_json::Value;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// Information describing an inbound ACP `session/request_permission` prompt.
@@ -241,6 +243,11 @@ impl CallMatcher {
         arguments: &JsonMap,
     ) -> Option<String> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bound) = inner.bound.get(acp_id)
+            && bound != acp_id
+        {
+            return Some(bound.clone());
+        }
         if let Some(matched) = pop_matching(&mut inner.unmatched_mcp, tool_name, arguments) {
             inner
                 .bound
@@ -297,6 +304,25 @@ fn pop_matching(
 pub(crate) struct PendingToolPayload {
     pub(crate) tool_name: String,
     pub(crate) blocks: Vec<UserBlock>,
+    pub(crate) is_error: bool,
+}
+
+/// Long-running MCP tool execution detached before the harness's MCP tool-call timeout.
+///
+/// The task keeps running in the background while the active `session/prompt` wave pauses;
+/// [`crate::client::AcpDriver`] awaits it, commits its `DriverToolOutcome` on completion (or
+/// fails the turn on infrastructure error or task panic), and sends a continuation prompt
+/// carrying its result unless the turn ended (`end_run_requested`, cancel, or fatal error).
+pub(crate) struct DetachedTool {
+    pub(crate) tool_name: String,
+    pub(crate) handle: JoinHandle<Result<ToolOutput, axo::Error>>,
+}
+
+#[derive(Default)]
+struct DetachedState {
+    closed: bool,
+    detached: Vec<DetachedTool>,
+    unwinding: Vec<JoinHandle<Result<ToolOutput, axo::Error>>>,
 }
 
 /// User-visible content blocks of a queued user or custom message; empty for anything else.
@@ -324,6 +350,7 @@ pub struct AcpRunBridge {
     matcher: Arc<CallMatcher>,
     setup_dirty: AtomicBool,
     pending_payloads: Mutex<Vec<PendingToolPayload>>,
+    detached: Mutex<DetachedState>,
     continuation_requested: AtomicBool,
 }
 
@@ -335,6 +362,7 @@ impl AcpRunBridge {
             matcher: Arc::new(CallMatcher::default()),
             setup_dirty: AtomicBool::new(false),
             pending_payloads: Mutex::new(Vec::new()),
+            detached: Mutex::new(DetachedState::default()),
             continuation_requested: AtomicBool::new(false),
         }
     }
@@ -402,27 +430,101 @@ impl AcpRunBridge {
         self.setup_dirty.swap(false, Ordering::AcqRel)
     }
 
-    /// Stashes tool output blocks (images or oversized text) to attach on a continuation prompt.
-    pub(crate) fn push_pending_tool_payload(&self, tool_name: String, blocks: Vec<UserBlock>) {
+    /// Stashes tool output blocks (images, oversized text, or detached tool results) to attach
+    /// on a continuation prompt.
+    pub(crate) fn push_pending_tool_payload(
+        &self,
+        tool_name: String,
+        blocks: Vec<UserBlock>,
+        is_error: bool,
+    ) {
         if blocks.is_empty() {
             return;
         }
         self.pending_payloads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(PendingToolPayload { tool_name, blocks });
+            .push(PendingToolPayload {
+                tool_name,
+                blocks,
+                is_error,
+            });
+    }
+
+    /// Attempts to register a long-running MCP tool task detached before the harness's tool-call
+    /// timeout. Returns `Err(handle)` if turn teardown has already closed detached registration.
+    pub(crate) fn try_push_detached_tool(
+        &self,
+        tool_name: String,
+        handle: JoinHandle<Result<ToolOutput, axo::Error>>,
+    ) -> Result<(), JoinHandle<Result<ToolOutput, axo::Error>>> {
+        let mut state = self.detached.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(handle);
+        }
+        state.detached.push(DetachedTool { tool_name, handle });
+        Ok(())
+    }
+
+    /// Tracks a cancelled pre-detach tool task whose outer MCP handler future was dropped so turn
+    /// teardown still awaits its `STOP_GRACE` / `jobs.settle` cleanup.
+    pub(crate) fn push_unwinding_tool(&self, handle: JoinHandle<Result<ToolOutput, axo::Error>>) {
+        self.detached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwinding
+            .push(handle);
+    }
+
+    /// Whether any MCP tool call from the active wave is still running detached.
+    pub(crate) fn has_detached_tools(&self) -> bool {
+        !self
+            .detached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .detached
+            .is_empty()
+    }
+
+    /// Drains detached tool handles in detach order.
+    pub(crate) fn take_detached_tools(&self) -> Vec<DetachedTool> {
+        std::mem::take(
+            &mut self
+                .detached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .detached,
+        )
+    }
+
+    /// Atomically closes detached registration for the active turn and drains all detached and
+    /// unwinding handles so teardown can await them without racing late MCP detach timers.
+    pub(crate) fn close_and_take_detached(
+        &self,
+    ) -> (
+        Vec<DetachedTool>,
+        Vec<JoinHandle<Result<ToolOutput, axo::Error>>>,
+    ) {
+        let mut state = self.detached.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        (
+            std::mem::take(&mut state.detached),
+            std::mem::take(&mut state.unwinding),
+        )
     }
 
     /// Decides, before the next model invocation, whether the active `session/prompt` must pause
-    /// so a continuation prompt can deliver stashed tool payloads or an image-bearing steer in
-    /// `pending`. When it returns `true` the request is latched: the hook bridge must then end
-    /// the current prompt, and the driver sends the continuation once it returns.
+    /// so a continuation prompt can deliver stashed tool payloads, detached tool results, or an
+    /// image-bearing steer in `pending`. When it returns `true` the request is latched: the hook
+    /// bridge must then end the current prompt, and the driver sends the continuation once it
+    /// returns.
     pub fn request_continuation(&self, pending: &PendingMidTurn) -> bool {
         let wanted = !self
             .pending_payloads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
+            || self.has_detached_tools()
             || pending.steers.iter().any(is_image_steer);
         if wanted {
             self.continuation_requested.store(true, Ordering::Release);
@@ -440,13 +542,28 @@ impl AcpRunBridge {
         )
     }
 
-    /// Clears per-turn state: correlated call ids, stashed payloads, and a latched continuation.
+    /// Clears per-turn state: correlated call ids, stashed payloads, detached/unwinding tools,
+    /// and a latched continuation, reopening detached registration for the next turn.
     pub(crate) fn reset_turn(&self) {
         self.matcher.clear();
         self.pending_payloads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        let (detached, unwinding) = {
+            let mut state = self.detached.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = false;
+            (
+                std::mem::take(&mut state.detached),
+                std::mem::take(&mut state.unwinding),
+            )
+        };
+        for item in detached {
+            item.handle.abort();
+        }
+        for handle in unwinding {
+            handle.abort();
+        }
         self.continuation_requested.store(false, Ordering::Release);
     }
 
@@ -464,11 +581,14 @@ impl AcpRunBridge {
 
 /// Optional adapter-provided hook server bridging external harness lifecycle hooks into `axo`.
 ///
-/// Tool-payload offload ([`AcpAdapter::deliver_tool_images_via_prompt`],
-/// [`AcpAdapter::mcp_inline_text_limit`]) is enabled only with a hook bridge, and relies on it:
+/// Tool-payload offload and detached tool continuations
+/// ([`AcpAdapter::deliver_tool_images_via_prompt`], [`AcpAdapter::mcp_inline_text_limit`],
+/// [`AcpAdapter::mcp_tool_call_timeout`]) are enabled only with a hook bridge, and rely on it:
 /// before each model invocation after the first, the bridge must call
 /// [`AcpRunBridge::request_continuation`] and, when it returns `true`, end the current
-/// `session/prompt`. Otherwise stashed payloads are never delivered.
+/// `session/prompt`. Otherwise stashed payloads are never delivered, and detached tools let the
+/// harness keep running further model invocations on the in-progress placeholder inside the same
+/// wave instead of pausing until they finish.
 #[async_trait]
 pub trait HookBridge: Send + Sync {
     /// Environment variables injected into the ACP subprocess (e.g. `AXO_BRIDGE_URL`, token).
@@ -552,6 +672,21 @@ pub trait AcpAdapter: Send + Sync {
     /// Maximum inline UTF-8 byte count sent back over MCP before routing tool output via a
     /// hidden ACP `session/prompt` continuation.
     fn mcp_inline_text_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// Hard per-call MCP timeout enforced by the external ACP harness, if any.
+    ///
+    /// When set to a non-zero duration (and a [`HookBridge`] is active), [`crate::client::AcpDriver`]
+    /// detaches any active-turn `axo` MCP tool call shortly before this limit (returning an
+    /// in-progress placeholder over MCP while the real tool keeps running) and relies on the
+    /// [`HookBridge`] calling [`AcpRunBridge::request_continuation`] to end the active
+    /// `session/prompt` wave. Standalone / between-turn MCP calls and `Some(Duration::ZERO)` do
+    /// not detach. Once the wave ends, the driver awaits detached tools to completion, commits
+    /// their `DriverToolOutcome`s to the journal, and sends a continuation prompt carrying their
+    /// results unless the turn ended (`end_run_requested`, cancel, or fatal error). Infrastructure
+    /// errors (`Err(axo::Error)`) and task panics fail the turn fatally.
+    fn mcp_tool_call_timeout(&self) -> Option<Duration> {
         None
     }
 

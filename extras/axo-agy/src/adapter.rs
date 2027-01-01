@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axo::{DeliveryMode, DriverInitContext, DriverModel};
@@ -23,6 +24,8 @@ use crate::{models, plugin, prompt};
 const DISPLAY_NAME: &str = "Google Antigravity";
 const LOG_KEEP_COUNT: usize = 10;
 const MIN_TURN_FORK_VERSION: &str = "1.5.28";
+/// Hardcoded 3-minute per-call MCP timeout enforced by `agy` (`McpClientSessionInstance.callToolMCP`).
+const MCP_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Protocol adapter for `agy acp`; reads options and binary from the [`Agy`] it serves.
 pub(crate) struct AgyAdapter {
@@ -90,6 +93,10 @@ impl AcpAdapter for AgyAdapter {
 
     fn mcp_inline_text_limit(&self) -> Option<usize> {
         Some(8 * 1024)
+    }
+
+    fn mcp_tool_call_timeout(&self) -> Option<Duration> {
+        Some(MCP_TOOL_CALL_TIMEOUT)
     }
 
     fn turn_usage_is_cumulative(&self) -> bool {

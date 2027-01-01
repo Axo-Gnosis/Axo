@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axo_agent::{Replay, Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::{ToolCall, UserBlock};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value, json};
 use tokio::sync::{broadcast, oneshot};
 
@@ -63,16 +63,41 @@ pub struct ChoiceQuestion {
     pub multi: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuestionOption {
-    /// Returned when picked.
+    /// Returned when picked; defaults to `label` when omitted.
+    #[serde(default)]
+    #[specta(type = specta_serde::Phased<String, Option<String>>)]
     pub value: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recommended: bool,
+}
+
+impl<'de> Deserialize<'de> for QuestionOption {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawQuestionOption {
+            #[serde(default)]
+            value: Option<String>,
+            label: String,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            recommended: bool,
+        }
+        let raw = RawQuestionOption::deserialize(deserializer)?;
+        Ok(Self {
+            value: raw.value.unwrap_or_else(|| raw.label.clone()),
+            label: raw.label,
+            description: raw.description,
+            recommended: raw.recommended,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -245,7 +270,7 @@ impl Drop for Withdraw<'_> {
 const DESCRIPTION: &str = "Ask the user when a decision only they can make blocks you.
 Send one document: `blocks` in reading order, each either `markdown` (`text`) or a question (`choice`, `text`, `number`).
 - Write what the user needs to decide in Markdown blocks and place each question after its context.
-- Mark your pick: `recommended` on options, `prefill` on text, `default` on number.
+- Choice `options` take `{ label, value?, description?, recommended? }` (`value` defaults to `label`). Mark your pick: `recommended` on options, `prefill` on text, `default` on number.
 - Never add an \"Other\" option: every choice already accepts a free-text answer.
 - Answers return keyed by question `id` as `{ value, other?, note? }`; `null` means skipped.";
 
@@ -552,10 +577,10 @@ impl AskTool {
                                 "description": "choice: 2 or more; never include \"Other\"",
                                 "items": {
                                     "type": "object",
-                                    "required": ["value", "label"],
+                                    "required": ["label"],
                                     "additionalProperties": false,
                                     "properties": {
-                                        "value": { "type": "string", "description": "returned when picked" },
+                                        "value": { "type": "string", "description": "returned when picked; defaults to label" },
                                         "label": { "type": "string" },
                                         "description": { "type": "string", "description": "tradeoffs" },
                                         "recommended": { "type": "boolean" }

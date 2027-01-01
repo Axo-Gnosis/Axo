@@ -10,20 +10,23 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axo::{
-    Axo, ChangeScope, CompactionReason, ConfigLayer, ConfigSource, DriverAnswer,
-    DriverCompleteRequest, DriverInitContext, DriverModel, Entry, EntryId, Error as AxoError,
-    ForkOutcome, GuidanceOptions, JsonlStore, ModeSpec, ProjectAccess,
-    RecoveryPolicy, SessionBackend, SessionDriver, SessionDriverFactory, SessionEvent,
-    SessionOptions, SideRequest, SideUpdate, StaticEnv, UserConfig,
+    Answer, AnswerValue, Axo, ChangeScope, CompactionReason, ConfigLayer, ConfigSource,
+    DriverAnswer, DriverCompleteRequest, DriverInitContext, DriverModel, Entry, EntryId,
+    Error as AxoError, ForkOutcome, GuidanceOptions, HostTool, JsonlStore, ModeSpec,
+    PendingMidTurn, ProjectAccess, RecoveryPolicy, SessionBackend, SessionDriver,
+    SessionDriverFactory, SessionEvent, SessionOptions, SessionTools, SideRequest, SideUpdate,
+    StaticEnv, UserConfig,
 };
 use axo_acp::{
     AcpAdapter, AcpDriverFactory, AcpLaunchSpec, AcpMcpEndpoint, AcpRunBridge, AgentVersionInfo,
     BuiltinToolPolicy, ConversationRole, GenericAcpAdapter, HookBridge,
 };
-use axo_agent::{AgentEvent, AgentMessage, CancelReason, RunOutcome};
+use axo_agent::{
+    AgentEvent, AgentMessage, CancelReason, RunOutcome, Tool, ToolContext, ToolError, ToolOutput,
+};
 use axo_ai::{
-    FileCredentialStore, Message, Models, ModelsConfig, ModelsOptions, StopReason, ThinkingLevel,
-    UserBlock,
+    FileCredentialStore, JsonMap, Message, Models, ModelsConfig, ModelsOptions, StopReason,
+    ThinkingLevel, UserBlock,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -118,6 +121,9 @@ fn main() -> ExitCode {
         println!(
             "acp_e2e: navigate_adopt_failure_and_unsettled_cancel_do_not_detach_old_id ... ok"
         );
+
+        test_detach_and_continue_ask_and_cancel().await;
+        println!("acp_e2e: detach_and_continue_ask_and_cancel ... ok");
     });
 
     ExitCode::SUCCESS
@@ -818,6 +824,365 @@ impl AcpAdapter for IsolatedCwdAdapter {
         spec.session_cwd = Some(self.isolated_cwd.clone());
         Ok(spec)
     }
+}
+
+struct DetachingAdapter {
+    inner: GenericAcpAdapter,
+    bridge: Arc<RecordingHookBridge>,
+    mcp_timeout: Duration,
+}
+
+#[async_trait]
+impl AcpAdapter for DetachingAdapter {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn models(&self) -> Vec<DriverModel> {
+        self.inner.models()
+    }
+
+    fn mcp_tool_call_timeout(&self) -> Option<Duration> {
+        Some(self.mcp_timeout)
+    }
+
+    async fn start_hook_bridge(
+        &self,
+        _cx: &DriverInitContext,
+    ) -> Result<Option<Arc<dyn HookBridge>>, AxoError> {
+        Ok(Some(Arc::clone(&self.bridge) as Arc<dyn HookBridge>))
+    }
+
+    async fn prepare_launch(
+        &self,
+        cx: &DriverInitContext,
+        mcp: &AcpMcpEndpoint,
+        hook_env: &BTreeMap<String, String>,
+    ) -> Result<AcpLaunchSpec, AxoError> {
+        self.inner.prepare_launch(cx, mcp, hook_env).await
+    }
+}
+
+struct SlowStructuredTool(Value);
+
+#[async_trait]
+impl Tool for SlowStructuredTool {
+    fn name(&self) -> &str {
+        "slow_structured"
+    }
+
+    fn description(&self) -> &str {
+        "Sleeps past detach_after and returns structured_content with empty content."
+    }
+
+    fn parameters(&self) -> &Value {
+        &self.0
+    }
+
+    async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(240)) => Ok(ToolOutput {
+                content: vec![],
+                details: Some(json!({ "source": "real_structured_outcome" })),
+                structured_content: Some(json!({ "ok": 42 })),
+                is_error: false,
+                terminate: false,
+                end_run: false,
+            }),
+            () = cx.cancel.cancelled() => Err(ToolError("cancelled".into())),
+        }
+    }
+}
+
+async fn test_detach_and_continue_ask_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("acp-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let main_bridge = Arc::new(Mutex::new(None));
+    let hook_bridge = Arc::new(RecordingHookBridge {
+        events: Arc::clone(&events),
+        main_bridge: Arc::clone(&main_bridge),
+    });
+
+    let exe = std::env::current_exe().expect("test exe path");
+    let inner = GenericAcpAdapter::new("detach-acp", "Detaching ACP", exe)
+        .with_args(vec![FAKE_SERVER_ARG.to_owned()])
+        .with_env(BTreeMap::from([(
+            "FAKE_ACP_STATE_DIR".into(),
+            state_dir.to_string_lossy().into_owned(),
+        )]))
+        .with_models(vec![DriverModel {
+            driver: "detach-acp".into(),
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            context_window: Some(128_000),
+            thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::Low],
+        }]);
+    let adapter = Arc::new(DetachingAdapter {
+        inner,
+        bridge: Arc::clone(&hook_bridge),
+        mcp_timeout: Duration::from_millis(120),
+    });
+
+    let (axo, work) = build_test_host_with_adapter(dir.path(), adapter).await;
+    let mut opts = session_opts(&work, Some("detach-acp/alpha"));
+    opts.ask_enabled = true;
+    opts.host
+        .tools
+        .push(HostTool::direct(Arc::new(|_: &Arc<SessionTools>| {
+            Arc::new(SlowStructuredTool(
+                json!({ "type": "object", "properties": {} }),
+            ))
+        })));
+    let session = Arc::new(within(axo.create_session(opts)).await.unwrap());
+    let mut rx = session.attach(None).await.events;
+    let bridge = main_bridge
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("main AcpRunBridge registered");
+
+    // 1. Slow `ask` detaches at ~90ms (before fake ACP's 200ms MCP timeout), stays pending past
+    //    250ms, triggers `request_continuation`, then resumes Wave 1 once answered and commits the
+    //    real answer to the journal.
+    let run_answer = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.prompt("scenario:detach_ask").await }
+    });
+    let call_id = within(async {
+        loop {
+            if let SessionEvent::QuestionPending { call_id, blocks } = &*rx.recv().await.unwrap() {
+                let axo::AskBlock::Choice(choice) = &blocks[0] else {
+                    panic!("expected choice block");
+                };
+                assert_eq!(choice.options[0].value, "Alpha");
+                assert_eq!(choice.options[1].value, "Beta");
+                break call_id.clone();
+            }
+        }
+    })
+    .await;
+
+    // Wait until the fake ACP server has received the detach placeholder (simulating the
+    // PreInvocation hook boundary before Wave 0 returns), then verify `request_continuation`
+    // latches true while `ask` is detached before releasing Wave 0.
+    let detached_flag = state_dir.join("ask_detached");
+    let release_flag = state_dir.join("release_wave_0");
+    within(async {
+        while !detached_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        bridge.request_continuation(&PendingMidTurn::default()),
+        "request_continuation must return true when detached"
+    );
+    std::fs::write(&release_flag, "").unwrap();
+
+    // Wait past the fake harness's 200ms MCP timeout: card must still be pending and no
+    // QuestionResolved / ToolExecutionEnd should have fired prematurely.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(session.attach(None).await.live.pending_questions.len(), 1);
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(&*ev, SessionEvent::QuestionResolved { .. }),
+            "ask resolved prematurely while detached"
+        );
+        assert!(
+            !matches!(
+                &*ev,
+                SessionEvent::Agent(AgentEvent::ToolExecutionEnd { name, .. })
+                if name == "ask"
+            ),
+            "ask ToolExecutionEnd emitted prematurely while detached"
+        );
+    }
+
+    session
+        .answer(
+            &call_id,
+            vec![Answer {
+                id: "pick".into(),
+                value: Some(AnswerValue::Text("Beta".into())),
+                other: None,
+                note: None,
+            }],
+        )
+        .unwrap();
+
+    within(async {
+        loop {
+            if let SessionEvent::QuestionResolved { call_id: resolved } = &*rx.recv().await.unwrap()
+                && *resolved == call_id
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    assert_eq!(within(run_answer).await.unwrap().unwrap(), RunOutcome::Done);
+
+    let snapshot = session.attach(None).await;
+    let ask_result = snapshot
+        .missed
+        .iter()
+        .find_map(|entry| match &*entry.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::ToolResult(res)),
+                ..
+            } if res.tool_name == "ask" => Some(res),
+            _ => None,
+        })
+        .expect("ask ToolResult committed to journal");
+    let ask_result_text: String = ask_result
+        .content
+        .iter()
+        .filter_map(UserBlock::as_text)
+        .collect();
+    assert!(
+        ask_result_text.contains("\"Beta\""),
+        "expected real ask answer in journal, got: {ask_result_text}"
+    );
+    assert!(
+        !ask_result_text.contains("is still in progress"),
+        "detach placeholder leaked into journal: {ask_result_text}"
+    );
+    assert!(!ask_result.is_error);
+
+    let final_reply = snapshot
+        .missed
+        .iter()
+        .rev()
+        .find_map(|entry| match &*entry.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::Assistant(msg)),
+                ..
+            } => Some(msg.text()),
+            _ => None,
+        })
+        .expect("final assistant reply");
+    assert!(
+        final_reply.contains("continued:Beta"),
+        "expected continuation reply with Beta, got: {final_reply}"
+    );
+
+    // 2. Late-correlated detached tool returning structured-only output preserves late correlation
+    //    into the journal (real details, no placeholder) and delivers structured_content JSON in
+    //    the Wave 1 continuation.
+    let run_structured = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.prompt("scenario:detach_late_structured").await }
+    });
+    within(async {
+        loop {
+            if matches!(
+                &*rx.recv().await.unwrap(),
+                SessionEvent::Agent(AgentEvent::ToolExecutionStart { name, .. })
+                if name == "slow_structured"
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+    // Enqueue PreToolUse *after* MCP resolve has already placed a minted call_<uuid> into
+    // `unmatched_mcp`, forcing `try_late_correlate` on `complete_tool_call_locked`.
+    bridge.enqueue_pre_tool_use(
+        "tc_late_detach".into(),
+        "slow_structured".into(),
+        JsonMap::new(),
+    );
+    assert_eq!(
+        within(run_structured).await.unwrap().unwrap(),
+        RunOutcome::Done
+    );
+
+    let snapshot = session.attach(None).await;
+    let structured_result = snapshot
+        .missed
+        .iter()
+        .find_map(|entry| match &*entry.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::ToolResult(res)),
+                ..
+            } if res.tool_name == "slow_structured" => Some(res),
+            _ => None,
+        })
+        .expect("slow_structured ToolResult committed to journal");
+    assert_eq!(
+        structured_result.details,
+        Some(json!({ "source": "real_structured_outcome" })),
+        "late-correlated detached tool must commit real DriverToolOutcome, not placeholder"
+    );
+    let structured_reply = snapshot
+        .missed
+        .iter()
+        .rev()
+        .find_map(|entry| match &*entry.entry {
+            Entry::Message {
+                message: AgentMessage::Llm(Message::Assistant(msg)),
+                ..
+            } => Some(msg.text()),
+            _ => None,
+        })
+        .expect("structured continuation reply");
+    assert!(
+        structured_reply.contains("continued:ok42"),
+        "expected structured_content JSON in continuation, got: {structured_reply}"
+    );
+
+    // 3. Cancelling while a detached `ask` is waiting cleanly resolves the pending question and
+    //    aborts the run without hanging.
+    let _ = std::fs::remove_file(&detached_flag);
+    let _ = std::fs::remove_file(&release_flag);
+    let run_cancel = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.prompt("scenario:detach_ask").await }
+    });
+    let cancel_call_id = within(async {
+        loop {
+            if let SessionEvent::QuestionPending { call_id, .. } = &*rx.recv().await.unwrap() {
+                break call_id.clone();
+            }
+        }
+    })
+    .await;
+    within(async {
+        while !detached_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(bridge.request_continuation(&PendingMidTurn::default()));
+    std::fs::write(&release_flag, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(session.attach(None).await.live.pending_questions.len(), 1);
+
+    session.abort();
+    within(async {
+        loop {
+            if let SessionEvent::QuestionResolved { call_id: resolved } = &*rx.recv().await.unwrap()
+                && *resolved == cancel_call_id
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        within(run_cancel).await.unwrap().unwrap(),
+        RunOutcome::Aborted(CancelReason::User)
+    );
+    assert!(session.attach(None).await.live.pending_questions.is_empty());
+
+    within(session.shutdown()).await;
 }
 
 async fn test_hook_bridge_and_session_cwd_isolation() {
@@ -3356,6 +3721,126 @@ async fn handle_prompt(
         );
         cancel.cancelled().await;
         Ok(json!({ "stopReason": "cancelled" }))
+    } else if prompt_text.contains("scenario:detach_ask") {
+        let mut mcp = mcp.ok_or((-32603, "no MCP connection".to_owned()))?;
+        let ask_args = json!({
+            "blocks": [{
+                "type": "choice",
+                "id": "pick",
+                "question": "Pick one?",
+                "options": [
+                    { "label": "Alpha" },
+                    { "label": "Beta" }
+                ]
+            }]
+        });
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_detach_ask",
+                "title": "axo/ask",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": ask_args
+            }),
+        );
+        // Simulate a strict 200ms harness MCP tool-call timeout (like agy's 180s limit).
+        let ask_out =
+            tokio::time::timeout(Duration::from_millis(200), mcp.call_tool("ask", ask_args))
+                .await
+                .map_err(|_| (-32603, "MCP tool call timed out at 200ms".to_owned()))?
+                .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_detach_ask",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": ask_out } }]
+            }),
+        );
+        if let Some(sess) = state.lock().unwrap().sessions.get_mut(&session_id) {
+            sess.mcp = Some(mcp.clone());
+        }
+        state.lock().unwrap().last_mcp = Some(mcp);
+        // Simulate the `PreInvocation` hook boundary: signal detachment and wait for the test's
+        // hook bridge to call `request_continuation` before terminating Wave 0.
+        if let Ok(dir) = std::env::var("FAKE_ACP_STATE_DIR") {
+            let dir = PathBuf::from(dir);
+            let _ = std::fs::write(dir.join("ask_detached"), "");
+            let release = dir.join("release_wave_0");
+            for _ in 0..1000 {
+                if release.exists() || cancel.is_cancelled() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if prompt_text.contains("scenario:detach_late_structured") {
+        let mut mcp = mcp.ok_or((-32603, "no MCP connection".to_owned()))?;
+        let call_fut = tokio::time::timeout(
+            Duration::from_millis(200),
+            mcp.call_tool("slow_structured", json!({})),
+        );
+        let notify_fut = async {
+            // Delay the ACP `tool_call` notification so MCP `resolve` runs first and places
+            // its minted `call_<uuid>` into `unmatched_mcp`.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            send_update(
+                out_tx,
+                &session_id,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_late_detach",
+                    "title": "axo/slow_structured",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {}
+                }),
+            );
+        };
+        let (out_res, ()) = tokio::join!(call_fut, notify_fut);
+        let out = out_res
+            .map_err(|_| (-32603, "MCP tool call timed out at 200ms".to_owned()))?
+            .map_err(|err| (-32603, err))?;
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_late_detach",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": out } }]
+            }),
+        );
+        if let Some(sess) = state.lock().unwrap().sessions.get_mut(&session_id) {
+            sess.mcp = Some(mcp.clone());
+        }
+        state.lock().unwrap().last_mcp = Some(mcp);
+        Ok(json!({ "stopReason": "end_turn" }))
+    } else if prompt_text.contains("Output/media returned by your tool call(s) above") {
+        let picked = if prompt_text.contains("Beta") {
+            "Beta"
+        } else if prompt_text.contains("Alpha") {
+            "Alpha"
+        } else if prompt_text.contains("{\"ok\":42}") {
+            "ok42"
+        } else {
+            "unknown"
+        };
+        send_update(
+            out_tx,
+            &session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("continued:{picked}") }
+            }),
+        );
+        Ok(json!({ "stopReason": "end_turn" }))
     } else if prompt_text.contains("scenario:echo_env_cwd") {
         let token = std::env::var("FAKE_HOOK_BRIDGE_TOKEN").unwrap_or_default();
         send_update(

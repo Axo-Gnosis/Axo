@@ -39,7 +39,7 @@ use tracing::{debug, warn};
 use crate::Error;
 use crate::adapter::{
     AcpAdapter, AcpMcpEndpoint, AcpRunBridge, AgentVersionInfo, ChainedCallIdResolver,
-    ConversationRole, HookBridge, RoundFlusher, is_image_steer, queued_user_blocks,
+    ConversationRole, DetachedTool, HookBridge, RoundFlusher, is_image_steer, queued_user_blocks,
     unwrap_tool_call_with_name,
 };
 use crate::config::ConfigSnapshot;
@@ -58,6 +58,7 @@ const STDIN_EOF_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_USER: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_SHUTDOWN: Duration = Duration::from_millis(250);
+const DETACH_MARGIN: Duration = Duration::from_secs(30);
 const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
 const JSONRPC_INVALID_PARAMS: i32 = -32602;
 const JSONRPC_INTERNAL_ERROR: i32 = -32603;
@@ -131,6 +132,85 @@ impl SessionDriverFactory for AcpDriverFactory {
 struct McpOffloadPolicy {
     offload_images: bool,
     inline_text_limit: Option<usize>,
+    detach_after: Option<Duration>,
+}
+
+type ToolTaskHandle = JoinHandle<Result<ToolOutput, axo::Error>>;
+
+fn unwrap_tool_task(
+    res: Result<Result<ToolOutput, axo::Error>, tokio::task::JoinError>,
+    tool_name: &str,
+) -> Result<ToolOutput, axo::Error> {
+    res.map_err(|err| axo::Error::Completion {
+        message: format!("MCP tool task `{tool_name}` failed: {err}"),
+        details: None,
+    })?
+}
+
+/// Keeps a spawned MCP tool task cancelled and tracked on [`AcpRunBridge`] if the outer HTTP MCP
+/// request future drops before detaching or completing.
+struct SpawnedToolGuard {
+    bridge: Arc<AcpRunBridge>,
+    handle: Option<ToolTaskHandle>,
+    cancel_guard: Option<tokio_util::sync::DropGuard>,
+}
+
+impl SpawnedToolGuard {
+    fn new(
+        bridge: Arc<AcpRunBridge>,
+        handle: ToolTaskHandle,
+        cancel_guard: tokio_util::sync::DropGuard,
+    ) -> Self {
+        Self {
+            bridge,
+            handle: Some(handle),
+            cancel_guard: Some(cancel_guard),
+        }
+    }
+
+    fn handle_mut(&mut self) -> &mut ToolTaskHandle {
+        self.handle
+            .as_mut()
+            .expect("SpawnedToolGuard handle present")
+    }
+
+    fn disarm_completed(&mut self) {
+        self.handle = None;
+        if let Some(guard) = self.cancel_guard.take() {
+            guard.disarm();
+        }
+    }
+
+    async fn finish(mut self, tool_name: &str) -> Result<ToolOutput, axo::Error> {
+        let res = self.handle_mut().await;
+        self.disarm_completed();
+        unwrap_tool_task(res, tool_name)
+    }
+
+    fn try_detach(mut self, tool_name: String) -> Result<(), Self> {
+        let handle = self.handle.take().expect("SpawnedToolGuard handle present");
+        match self.bridge.try_push_detached_tool(tool_name, handle) {
+            Ok(()) => {
+                if let Some(guard) = self.cancel_guard.take() {
+                    guard.disarm();
+                }
+                Ok(())
+            }
+            Err(handle) => {
+                self.handle = Some(handle);
+                Err(self)
+            }
+        }
+    }
+}
+
+impl Drop for SpawnedToolGuard {
+    fn drop(&mut self) {
+        self.cancel_guard = None;
+        if let Some(handle) = self.handle.take() {
+            self.bridge.push_unwinding_tool(handle);
+        }
+    }
 }
 
 /// Wraps [`DriverInitContext`] as an [`McpSessionTarget`] while propagating active turn
@@ -169,32 +249,96 @@ impl McpSessionTarget for AcpMcpTarget {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let combined = cancel.child_token();
+        let policy = self.offload_policy.get().copied().unwrap_or_default();
         let tool_name = name.clone();
-        let exec = <DriverInitContext as McpSessionTarget>::execute_tool(
-            &self.cx,
-            call_id,
-            name,
-            arguments,
-            combined.clone(),
-        );
-        // Two-phase pinned select: when the active turn is cancelled, signal `combined` and
-        // continue awaiting `exec` so tool `STOP_GRACE` and `jobs.settle` always finish.
-        let mut output = if let Some(tc) = turn_cancel {
-            tokio::pin!(exec);
+        let active_run = self.cx.active_run().is_some();
+
+        let mut output = if let (Some(detach_after), Some(tc)) = (
+            policy.detach_after.filter(|_| active_run),
+            turn_cancel.clone(),
+        ) {
+            let tool_cancel = tc.child_token();
+            let task_cx = self.cx.clone();
+            let task_cancel = tool_cancel.clone();
+            let handle = tokio::spawn(async move {
+                <DriverInitContext as McpSessionTarget>::execute_tool(
+                    &task_cx,
+                    call_id,
+                    name,
+                    arguments,
+                    task_cancel,
+                )
+                .await
+            });
+            let mut guard = SpawnedToolGuard::new(
+                Arc::clone(&self.bridge),
+                handle,
+                tool_cancel.clone().drop_guard(),
+            );
             tokio::select! {
-                res = &mut exec => res?,
-                () = tc.cancelled() => {
-                    combined.cancel();
-                    exec.await?
+                biased;
+                res = guard.handle_mut() => {
+                    guard.disarm_completed();
+                    unwrap_tool_task(res, &tool_name)?
+                }
+                () = cancel.cancelled() => {
+                    tool_cancel.cancel();
+                    guard.finish(&tool_name).await?
+                }
+                () = tokio::time::sleep(detach_after) => {
+                    if tc.is_cancelled() || cancel.is_cancelled() {
+                        tool_cancel.cancel();
+                        guard.finish(&tool_name).await?
+                    } else {
+                        match guard.try_detach(tool_name.clone()) {
+                            Ok(()) => {
+                                return Ok(ToolOutput {
+                                    content: vec![UserBlock::Text {
+                                        text: format!(
+                                            "[`{tool_name}` is still in progress; its result will be attached directly in the continuation immediately below.]"
+                                        ),
+                                    }],
+                                    details: None,
+                                    structured_content: None,
+                                    is_error: false,
+                                    terminate: false,
+                                    end_run: false,
+                                });
+                            }
+                            Err(guard) => {
+                                tool_cancel.cancel();
+                                guard.finish(&tool_name).await?
+                            }
+                        }
+                    }
                 }
             }
         } else {
-            exec.await?
+            let combined = cancel.child_token();
+            let exec = <DriverInitContext as McpSessionTarget>::execute_tool(
+                &self.cx,
+                call_id,
+                name,
+                arguments,
+                combined.clone(),
+            );
+            // Two-phase pinned select: when the active turn is cancelled, signal `combined` and
+            // continue awaiting `exec` so tool `STOP_GRACE` and `jobs.settle` always finish.
+            if let Some(tc) = turn_cancel {
+                tokio::pin!(exec);
+                tokio::select! {
+                    res = &mut exec => res?,
+                    () = tc.cancelled() => {
+                        combined.cancel();
+                        exec.await?
+                    }
+                }
+            } else {
+                exec.await?
+            }
         };
 
         if self.cx.active_run().is_some() {
-            let policy = self.offload_policy.get().copied().unwrap_or_default();
             let has_images = policy.offload_images
                 && output
                     .content
@@ -214,7 +358,7 @@ impl McpSessionTarget for AcpMcpTarget {
             if oversized_text {
                 let stashed = std::mem::take(&mut output.content);
                 self.bridge
-                    .push_pending_tool_payload(tool_name.clone(), stashed);
+                    .push_pending_tool_payload(tool_name.clone(), stashed, output.is_error);
                 output.content.push(UserBlock::Text {
                     text: format!(
                         "[Full output from `{tool_name}` ({text_bytes} bytes) is attached directly in the continuation immediately below.]"
@@ -229,7 +373,8 @@ impl McpSessionTarget for AcpMcpTarget {
                         txt => kept_text.push(txt),
                     }
                 }
-                self.bridge.push_pending_tool_payload(tool_name, images);
+                self.bridge
+                    .push_pending_tool_payload(tool_name, images, output.is_error);
                 kept_text.push(UserBlock::Text {
                     text: "[Image attached directly in the continuation immediately below.]".into(),
                 });
@@ -492,6 +637,10 @@ impl AcpDriver {
             inline_text_limit: hook_bridge
                 .is_some()
                 .then(|| adapter.mcp_inline_text_limit())
+                .flatten(),
+            detach_after: hook_bridge
+                .is_some()
+                .then(|| adapter.mcp_tool_call_timeout().and_then(detach_after))
                 .flatten(),
         });
 
@@ -766,6 +915,24 @@ impl AcpDriver {
             run.flush_uncommitted_as_aborted(partial).await?;
         }
         Ok(RunOutcome::Aborted(reason))
+    }
+
+    async fn take_fatal_or_default(&self) -> axo::Error {
+        self.coordinator
+            .take_fatal_error()
+            .await
+            .unwrap_or_else(|| axo::Error::Completion {
+                message: "ACP round commit failed".into(),
+                details: None,
+            })
+    }
+
+    async fn fatal_abort_turn(&self, run: &DriverRun, err: axo::Error) -> axo::Error {
+        let partial = self.coordinator.take_partial_for_abort().await;
+        if partial.is_some() {
+            let _ = run.flush_uncommitted_as_aborted(partial).await;
+        }
+        err
     }
 
     async fn fork_session(
@@ -1097,11 +1264,9 @@ impl SessionDriver for AcpDriver {
                 RaceOutcome::Prompt(Ok(raw)) => {
                     self.connection.barrier(&session_id).await;
                     if let Some(fatal_err) = self.coordinator.take_fatal_error().await {
-                        let partial = self.coordinator.take_partial_for_abort().await;
-                        if partial.is_some() {
-                            let _ = run.flush_uncommitted_as_aborted(partial).await;
-                        }
-                        break Err(fatal_err);
+                        active_turn_cancel.cancel();
+                        close_and_settle_detached_tools(&self.bridge).await;
+                        break Err(self.fatal_abort_turn(&run, fatal_err).await);
                     }
                     let prompt_usage = self.adapter.parse_prompt_usage(raw.get("usage"));
                     let stop_reason = serde_json::from_value::<PromptResponse>(raw)
@@ -1109,12 +1274,92 @@ impl SessionDriver for AcpDriver {
                         .unwrap_or(AcpStopReason::EndTurn);
 
                     if stop_reason == AcpStopReason::Cancelled || cancel.is_cancelled() {
+                        active_turn_cancel.cancel();
+                        close_and_settle_detached_tools(&self.bridge).await;
                         break self
                             .abort_run(&run, cancel.reason().unwrap_or(CancelReason::User))
                             .await;
                     }
 
-                    if self.bridge.take_continuation_requested() && !run.end_run_requested() {
+                    let continuation_requested = self.bridge.take_continuation_requested();
+                    let mut had_detached = false;
+                    let mut detached_exit: Option<Result<RunOutcome, axo::Error>> = None;
+                    loop {
+                        let detached = self.bridge.take_detached_tools();
+                        if detached.is_empty() {
+                            break;
+                        }
+                        had_detached = true;
+                        match await_detached_tools(
+                            detached,
+                            &active_turn_cancel,
+                            &cancel,
+                            &turn_abort,
+                        )
+                        .await
+                        {
+                            DetachedWait::Completed(results) => {
+                                if cancel.is_cancelled() {
+                                    active_turn_cancel.cancel();
+                                    close_and_settle_detached_tools(&self.bridge).await;
+                                    detached_exit = Some(
+                                        self.abort_run(
+                                            &run,
+                                            cancel.reason().unwrap_or(CancelReason::User),
+                                        )
+                                        .await,
+                                    );
+                                    break;
+                                }
+                                let mut fatal: Option<axo::Error> = None;
+                                for (tool_name, res) in results {
+                                    match unwrap_tool_task(res, &tool_name) {
+                                        Ok(output) => {
+                                            let is_error = output.is_error;
+                                            let blocks = detached_output_blocks(output);
+                                            self.bridge.push_pending_tool_payload(
+                                                tool_name, blocks, is_error,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            if fatal.is_none() {
+                                                fatal = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(err) = fatal {
+                                    active_turn_cancel.cancel();
+                                    close_and_settle_detached_tools(&self.bridge).await;
+                                    detached_exit =
+                                        Some(Err(self.fatal_abort_turn(&run, err).await));
+                                    break;
+                                }
+                            }
+                            DetachedWait::Cancelled => {
+                                close_and_settle_detached_tools(&self.bridge).await;
+                                detached_exit = Some(
+                                    self.abort_run(
+                                        &run,
+                                        cancel.reason().unwrap_or(CancelReason::User),
+                                    )
+                                    .await,
+                                );
+                                break;
+                            }
+                            DetachedWait::FatalAbort => {
+                                close_and_settle_detached_tools(&self.bridge).await;
+                                let err = self.take_fatal_or_default().await;
+                                detached_exit = Some(Err(self.fatal_abort_turn(&run, err).await));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(exit) = detached_exit {
+                        break exit;
+                    }
+
+                    if (continuation_requested || had_detached) && !run.end_run_requested() {
                         if let Err(err) = self.coordinator.flush_open_round().await {
                             break Err(err);
                         }
@@ -1148,13 +1393,11 @@ impl SessionDriver for AcpDriver {
                     };
                 }
                 RaceOutcome::Prompt(Err(err)) => {
+                    active_turn_cancel.cancel();
                     self.connection.barrier(&session_id).await;
+                    close_and_settle_detached_tools(&self.bridge).await;
                     if let Some(fatal_err) = self.coordinator.take_fatal_error().await {
-                        let partial = self.coordinator.take_partial_for_abort().await;
-                        if partial.is_some() {
-                            let _ = run.flush_uncommitted_as_aborted(partial).await;
-                        }
-                        break Err(fatal_err);
+                        break Err(self.fatal_abort_turn(&run, fatal_err).await);
                     } else if cancel.is_cancelled() {
                         break self
                             .abort_run(&run, cancel.reason().unwrap_or(CancelReason::User))
@@ -1196,6 +1439,7 @@ impl SessionDriver for AcpDriver {
                         self.cancel_unsettled.store(true, Ordering::Release);
                     }
                     self.connection.barrier(&session_id).await;
+                    close_and_settle_detached_tools(&self.bridge).await;
                     break self.abort_run(&run, reason).await;
                 }
                 RaceOutcome::FatalAbort => {
@@ -1206,31 +1450,22 @@ impl SessionDriver for AcpDriver {
                     );
                     let _ = tokio::time::timeout(CANCEL_WAIT_SHUTDOWN, &mut prompt_fut).await;
                     self.connection.barrier(&session_id).await;
-                    let fatal_err =
-                        self.coordinator
-                            .take_fatal_error()
-                            .await
-                            .unwrap_or_else(|| axo::Error::Completion {
-                                message: "ACP round commit failed".into(),
-                                details: None,
-                            });
-                    let partial = self.coordinator.take_partial_for_abort().await;
-                    if partial.is_some() {
-                        let _ = run.flush_uncommitted_as_aborted(partial).await;
-                    }
-                    break Err(fatal_err);
+                    close_and_settle_detached_tools(&self.bridge).await;
+                    let err = self.take_fatal_or_default().await;
+                    break Err(self.fatal_abort_turn(&run, err).await);
                 }
             }
         };
 
-        self.coordinator.end_turn().await;
-        self.bridge.reset_turn();
         // Reset before cancelling so between-turn MCP calls never observe a stale cancelled token.
         *self
             .turn_cancel
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         active_turn_cancel.cancel();
+        close_and_settle_detached_tools(&self.bridge).await;
+        self.coordinator.end_turn().await;
+        self.bridge.reset_turn();
         outcome
     }
 
@@ -2114,6 +2349,87 @@ fn value_to_meta(value: Value) -> Option<Meta> {
     }
 }
 
+fn detach_after(timeout: Duration) -> Option<Duration> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let margin = DETACH_MARGIN.min(timeout / 4);
+    Some(timeout.saturating_sub(margin).max(Duration::from_millis(1)))
+}
+
+type DetachedResult = (
+    String,
+    Result<Result<ToolOutput, axo::Error>, tokio::task::JoinError>,
+);
+
+enum DetachedWait {
+    Completed(Vec<DetachedResult>),
+    Cancelled,
+    FatalAbort,
+}
+
+async fn join_detached(detached: Vec<DetachedTool>) -> Vec<DetachedResult> {
+    let mut results = Vec::with_capacity(detached.len());
+    for item in detached {
+        results.push((item.tool_name, item.handle.await));
+    }
+    results
+}
+
+async fn await_detached_tools(
+    detached: Vec<DetachedTool>,
+    active_turn_cancel: &CancellationToken,
+    cancel: &RunCancel,
+    turn_abort: &CancellationToken,
+) -> DetachedWait {
+    let join_fut = join_detached(detached);
+    tokio::pin!(join_fut);
+    tokio::select! {
+        results = &mut join_fut => DetachedWait::Completed(results),
+        () = cancel.cancelled() => {
+            active_turn_cancel.cancel();
+            let _ = join_fut.await;
+            DetachedWait::Cancelled
+        }
+        () = turn_abort.cancelled() => {
+            active_turn_cancel.cancel();
+            let _ = join_fut.await;
+            DetachedWait::FatalAbort
+        }
+    }
+}
+
+fn detached_output_blocks(output: ToolOutput) -> Vec<UserBlock> {
+    let mut blocks: Vec<UserBlock> = output
+        .content
+        .into_iter()
+        .filter(|block| !matches!(block, UserBlock::Text { text } if text.is_empty()))
+        .collect();
+    if blocks.is_empty()
+        && let Some(structured) = output.structured_content
+    {
+        blocks.push(UserBlock::Text {
+            text: structured.to_string(),
+        });
+    }
+    if blocks.is_empty() {
+        blocks.push(UserBlock::Text {
+            text: "(no output)".into(),
+        });
+    }
+    blocks
+}
+
+async fn close_and_settle_detached_tools(bridge: &AcpRunBridge) {
+    let (detached, unwinding) = bridge.close_and_take_detached();
+    if !detached.is_empty() {
+        let _ = join_detached(detached).await;
+    }
+    for handle in unwinding {
+        let _ = handle.await;
+    }
+}
+
 async fn build_continuation_blocks(
     bridge: &AcpRunBridge,
     run: &DriverRun,
@@ -2127,7 +2443,12 @@ async fn build_continuation_blocks(
         )));
         let multiple = payloads.len() > 1;
         for payload in payloads {
-            if multiple {
+            if payload.is_error {
+                out.push(ContentBlock::Text(TextContent::new(format!(
+                    "[{} error]",
+                    payload.tool_name
+                ))));
+            } else if multiple {
                 out.push(ContentBlock::Text(TextContent::new(format!(
                     "[{} output]",
                     payload.tool_name

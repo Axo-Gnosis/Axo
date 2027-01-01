@@ -9,12 +9,12 @@ use axo_ai::{Message, ScriptedTurn, ToolResultMessage, UserBlock};
 use common::{options, within};
 use serde_json::{Value, json};
 
-/// The tool result of call `question` in a request's transcript.
-fn question_result(transcript: &[Message]) -> &ToolResultMessage {
+/// The tool result of call `call_id` in a request's transcript.
+fn question_result<'a>(transcript: &'a [Message], call_id: &str) -> &'a ToolResultMessage {
     transcript
         .iter()
         .find_map(|message| match message {
-            Message::ToolResult(result) if result.tool_call_id == "question" => Some(result),
+            Message::ToolResult(result) if result.tool_call_id == call_id => Some(result),
             _ => None,
         })
         .unwrap()
@@ -82,7 +82,7 @@ async fn steer_settles_a_pending_question() {
 
     let requests = host.api.requests();
     assert_eq!(requests.len(), 2);
-    let result = question_result(&requests[1].transcript);
+    let result = question_result(&requests[1].transcript, "question");
     assert!(!result.is_error);
     assert!(
         result
@@ -161,7 +161,7 @@ async fn dismiss_settles_a_pending_question_and_the_run_continues() {
 
     let requests = host.api.requests();
     assert_eq!(requests.len(), 2);
-    let result = question_result(&requests[1].transcript);
+    let result = question_result(&requests[1].transcript, "question");
     assert!(!result.is_error);
     assert!(
         result
@@ -228,7 +228,7 @@ async fn invalid_submission_keeps_the_question_pending() {
     assert_eq!(within(run).await.unwrap().unwrap(), RunOutcome::Done);
 
     let requests = host.api.requests();
-    let result = question_result(&requests[1].transcript);
+    let result = question_result(&requests[1].transcript, "question");
     assert!(!result.is_error);
     assert_eq!(
         answers(result).1,
@@ -271,7 +271,7 @@ async fn timeout_submits_defaults_only() {
     );
 
     let requests = host.api.requests();
-    let result = question_result(&requests[1].transcript);
+    let result = question_result(&requests[1].transcript, "question");
     assert!(!result.is_error);
     let (text, answers) = answers(result);
     assert!(text.contains("did not answer in time"));
@@ -279,5 +279,105 @@ async fn timeout_submits_defaults_only() {
         answers,
         json!({"store":{"value":"sqlite"},"ttl":{"value":30},"name":null})
     );
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn choice_option_value_defaults_to_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "question",
+                "ask",
+                json!({"blocks":[{
+                    "type":"choice", "id":"store", "question":"Session store?",
+                    "options":[
+                        {"label":"SQLite", "recommended":true},
+                        {"label":"Redis", "description":"In-memory"}
+                    ]
+                }]}),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[
+                (
+                    "dup_labels",
+                    "ask",
+                    json!({"blocks":[{
+                        "type":"choice", "id":"dup", "question":"Pick?",
+                        "options":[{"label":"Same"}, {"label":"Same"}]
+                    }]}),
+                ),
+                (
+                    "blank_value",
+                    "ask",
+                    json!({"blocks":[{
+                        "type":"choice", "id":"blank", "question":"Pick?",
+                        "options":[{"value":"  ", "label":"A"}, {"label":"B"}]
+                    }]}),
+                ),
+            ])),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+    let mut opts = options(dir.path());
+    opts.ask_enabled = true;
+    let session = Arc::new(host.axo.create_session(opts).await.unwrap());
+    let mut events = session.attach(None).await.events;
+    let run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("Ask me.").await }
+    });
+    within(async {
+        loop {
+            if let SessionEvent::QuestionPending { call_id, blocks } =
+                &*events.recv().await.unwrap()
+            {
+                assert_eq!(call_id, "question");
+                let axo::AskBlock::Choice(choice) = &blocks[0] else {
+                    panic!("expected choice block");
+                };
+                assert_eq!(choice.options[0].value, "SQLite");
+                assert_eq!(choice.options[1].value, "Redis");
+                break;
+            }
+        }
+    })
+    .await;
+    session
+        .answer(
+            "question",
+            vec![Answer {
+                id: "store".into(),
+                value: Some(AnswerValue::Text("SQLite".into())),
+                other: None,
+                note: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(within(run).await.unwrap().unwrap(), RunOutcome::Done);
+
+    let requests = host.api.requests();
+    assert_eq!(requests.len(), 3);
+    let result = question_result(&requests[1].transcript, "question");
+    assert!(!result.is_error);
+    assert_eq!(answers(result).1, json!({"store":{"value":"SQLite"}}));
+
+    for (id, needle) in [
+        ("dup_labels", "option values must be unique and non-empty"),
+        ("blank_value", "option values must be unique and non-empty"),
+    ] {
+        let err = question_result(&requests[2].transcript, id);
+        assert!(err.is_error, "{id} should fail validation");
+        assert!(
+            err.content
+                .iter()
+                .filter_map(UserBlock::as_text)
+                .any(|t| t.contains(needle)),
+            "expected {needle} in {:?}",
+            err.content
+        );
+    }
     session.shutdown().await;
 }
