@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use axo::exec::host::Container;
-use axo::{EnvMap, ProjectAccess, Session};
+use axo::{EnvMap, ExecEnv, ProjectAccess, Session};
 use axo_agent::ToolUpdates;
 use axo_ai::now_ms;
 use indexmap::IndexMap;
@@ -25,7 +25,9 @@ use super::super::config::{
 use super::super::http::HttpConnection;
 use super::super::naming::NormalizedTool;
 use super::super::stdio::StdioConnection;
-use super::super::{McpServerPhase, McpServerStatus, McpToolSummary, SessionMcpOverrides};
+use super::super::{
+    McpServerPhase, McpServerStatus, McpTarget, McpToolSummary, SessionMcpOverrides,
+};
 use super::rpc::McpClientHandler;
 
 /// Acquires a `std::sync::Mutex` even after a panic in another thread (we never leave invariants
@@ -37,15 +39,66 @@ pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Sink receiving progress updates for an active MCP `tools/call`.
 pub(crate) type ProgressSink = ToolUpdates;
 
+/// Borrowed target reference unifying manager-global, workspace-scope, and session operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TargetRef<'a> {
+    Global,
+    Scope(&'a str),
+    Session(&'a str),
+}
+
+impl<'a> TargetRef<'a> {
+    pub(crate) fn from_session_opt(session_id: Option<&'a str>) -> Self {
+        match session_id {
+            Some(sid) => Self::Session(sid),
+            None => Self::Global,
+        }
+    }
+
+    pub(crate) fn to_owned(self) -> McpTarget {
+        match self {
+            Self::Global => McpTarget::Global,
+            Self::Scope(key) => McpTarget::Scope(key.to_owned()),
+            Self::Session(sid) => McpTarget::Session(sid.to_owned()),
+        }
+    }
+
+    pub(crate) fn as_borrowed(target: &'a McpTarget) -> Self {
+        match target {
+            McpTarget::Global => Self::Global,
+            McpTarget::Scope(key) => Self::Scope(key.as_str()),
+            McpTarget::Session(sid) => Self::Session(sid.as_str()),
+        }
+    }
+
+    pub(crate) fn connection_scope(self) -> ConnectionScope {
+        match self {
+            Self::Global => ConnectionScope::Global,
+            Self::Scope(key) => ConnectionScope::Scope(key.to_owned()),
+            Self::Session(sid) => ConnectionScope::Session(sid.to_owned()),
+        }
+    }
+
+    pub(crate) fn slot_prefix(self) -> String {
+        match self {
+            Self::Global => "__global__".to_owned(),
+            Self::Scope(key) => format!("scope:{key}"),
+            Self::Session(sid) => format!("session:{sid}"),
+        }
+    }
+}
+
 /// Ownership scope of a live MCP connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConnectionScope {
     /// Shared across any record with a matching pool key (`stdio` with `shared: true` or
     /// stateless `2026-07-28` HTTP without `shared: false`).
     Pooled,
-    /// Owned exclusively by the manager-global scope (`session_id: None`).
+    /// Owned exclusively by the manager-global scope (`McpTarget::Global`).
     Global,
-    /// Owned exclusively by one attached session.
+    /// Owned exclusively by one workspace/project scope (`McpTarget::Scope`).
+    Scope(String),
+    /// Owned exclusively by one attached session (`McpTarget::Session`).
     Session(String),
 }
 
@@ -54,10 +107,34 @@ impl ConnectionScope {
         matches!(self, Self::Pooled)
     }
 
+    pub(crate) fn owner_target(&self) -> Option<TargetRef<'_>> {
+        match self {
+            Self::Pooled => None,
+            Self::Global => Some(TargetRef::Global),
+            Self::Scope(key) => Some(TargetRef::Scope(key.as_str())),
+            Self::Session(sid) => Some(TargetRef::Session(sid.as_str())),
+        }
+    }
+
     pub(crate) fn owner_session(&self) -> Option<&str> {
         match self {
             Self::Session(sid) => Some(sid.as_str()),
-            Self::Pooled | Self::Global => None,
+            Self::Pooled | Self::Global | Self::Scope(_) => None,
+        }
+    }
+
+    pub(crate) fn owner_scope(&self) -> Option<&str> {
+        match self {
+            Self::Scope(key) => Some(key.as_str()),
+            Self::Pooled | Self::Global | Self::Session(_) => None,
+        }
+    }
+
+    pub(crate) fn memory_target(&self) -> McpTarget {
+        match self {
+            Self::Pooled | Self::Global => McpTarget::Global,
+            Self::Scope(key) => McpTarget::Scope(key.clone()),
+            Self::Session(sid) => McpTarget::Session(sid.clone()),
         }
     }
 }
@@ -170,8 +247,20 @@ impl ManagedConnection {
         self.scope.is_pooled()
     }
 
+    pub(crate) fn owner_target(&self) -> Option<TargetRef<'_>> {
+        self.scope.owner_target()
+    }
+
     pub(crate) fn owner_session(&self) -> Option<&str> {
         self.scope.owner_session()
+    }
+
+    pub(crate) fn owner_scope(&self) -> Option<&str> {
+        self.scope.owner_scope()
+    }
+
+    pub(crate) fn memory_target(&self) -> McpTarget {
+        self.scope.memory_target()
     }
 
     pub(crate) fn touch(&self) {
@@ -386,12 +475,33 @@ impl ServerRecord {
     }
 }
 
+/// Isolated workspace/project scope tracked by `McpManager`.
+pub(crate) struct ProjectScope {
+    pub(crate) cwd: PathBuf,
+    pub(crate) access: ProjectAccess,
+    pub(crate) allow_project_mcp: bool,
+    pub(crate) exec: Option<Arc<dyn ExecEnv>>,
+    /// Scoped server configs (e.g. project `Extension(id)`, scoped `Host(..)`).
+    pub(crate) sources: IndexMap<McpServerSource, McpConfig>,
+    pub(crate) project_config: McpConfig,
+    pub(crate) project_source: Option<McpServerSource>,
+    pub(crate) untrusted_servers: Vec<String>,
+    /// Effective servers resolved for this scope (global + scoped sources + `.mcp.json`).
+    pub(crate) records: IndexMap<String, ServerRecord>,
+    /// Cached `exec.resolve()` environment for warm connects from this scope.
+    pub(crate) resolved_env_cache: Option<(Instant, Arc<EnvMap>)>,
+    pub(crate) diagnostics: Vec<McpDiagnostic>,
+}
+
 /// Attached session entry tracked by `McpManager`, holding its own isolated server records and
 /// virtual skill readers.
 pub(crate) struct AttachedSession {
     pub(crate) session: Weak<Session>,
+    /// Owning workspace/project scope key when attached via [`crate::McpScope::attach`].
+    pub(crate) scope_key: Option<String>,
     pub(crate) cwd: PathBuf,
     pub(crate) access: ProjectAccess,
+    pub(crate) allow_project_mcp: bool,
     pub(crate) overrides: SessionMcpOverrides,
     pub(crate) project_config: McpConfig,
     pub(crate) project_source: Option<McpServerSource>,
@@ -418,8 +528,6 @@ impl Drop for AttachedSession {
     }
 }
 
-use std::sync::Weak;
-
 /// Per-key async mutex registry that prunes entries once no caller holds a reference.
 #[derive(Default)]
 pub(crate) struct KeyedLocks(HashMap<String, Arc<tokio::sync::Mutex<()>>>);
@@ -440,7 +548,7 @@ impl KeyedLocks {
 
 /// Parameters describing one server phase transition.
 pub(crate) struct PhaseUpdate<'a> {
-    pub(crate) session_id: Option<&'a str>,
+    pub(crate) target: TargetRef<'a>,
     pub(crate) server_name: &'a str,
     pub(crate) digest: Option<&'a str>,
     pub(crate) phase: McpServerPhase,
@@ -452,39 +560,39 @@ pub(crate) struct PhaseUpdate<'a> {
 
 impl<'a> PhaseUpdate<'a> {
     pub(crate) fn simple(
-        session_id: Option<&'a str>,
+        target: TargetRef<'a>,
         server_name: &'a str,
         digest: Option<&'a str>,
         phase: McpServerPhase,
     ) -> Self {
         Self {
-            session_id,
+            target,
             server_name,
             digest,
             phase,
             problem: None,
             required_scope: None,
             www_authenticate: None,
-            propagate_pooled: session_id.is_none(),
+            propagate_pooled: matches!(target, TargetRef::Global),
         }
     }
 
     pub(crate) fn error(
-        session_id: Option<&'a str>,
+        target: TargetRef<'a>,
         server_name: &'a str,
         digest: Option<&'a str>,
         kind: super::super::config::McpProblemKind,
         message: String,
     ) -> Self {
         Self {
-            session_id,
+            target,
             server_name,
             digest,
             phase: McpServerPhase::Error,
             problem: Some(McpProblem { kind, message }),
             required_scope: None,
             www_authenticate: None,
-            propagate_pooled: session_id.is_none(),
+            propagate_pooled: matches!(target, TargetRef::Global),
         }
     }
 }
@@ -496,8 +604,10 @@ pub(crate) struct ManagerState {
     pub(crate) sources: IndexMap<McpServerSource, McpConfig>,
     /// Merged manager-global server records (no project or session overrides).
     pub(crate) global_records: IndexMap<String, ServerRecord>,
+    /// Workspace/project scopes keyed by `McpScopeOptions::key`, in insertion order.
+    pub(crate) scopes: IndexMap<String, ProjectScope>,
     /// Live connections keyed by pool key (`http_pool:...`, `stdio_pool:...`, or
-    /// `session:<sid>|<srv>|<cfg_digest>`).
+    /// `slot:<prefix>|<srv>|<cfg_digest>`).
     pub(crate) connections: HashMap<String, Arc<ManagedConnection>>,
     /// Attached sessions keyed by `session.id()`, in deterministic insertion order.
     pub(crate) sessions: IndexMap<String, AttachedSession>,
@@ -518,6 +628,7 @@ impl ManagerState {
         Self {
             sources: IndexMap::new(),
             global_records: IndexMap::new(),
+            scopes: IndexMap::new(),
             connections: HashMap::new(),
             sessions: IndexMap::new(),
             diagnostics: Vec::new(),
@@ -528,37 +639,51 @@ impl ManagerState {
         }
     }
 
-    pub(crate) fn records(
-        &self,
-        session_id: Option<&str>,
-    ) -> Option<&IndexMap<String, ServerRecord>> {
-        match session_id {
-            Some(sid) => self.sessions.get(sid).map(|a| &a.records),
-            None => Some(&self.global_records),
+    pub(crate) fn target_exists(&self, target: TargetRef<'_>) -> bool {
+        match target {
+            TargetRef::Global => true,
+            TargetRef::Scope(key) => self.scopes.contains_key(key),
+            TargetRef::Session(sid) => self.sessions.contains_key(sid),
         }
     }
 
-    pub(crate) fn record(&self, session_id: Option<&str>, server: &str) -> Option<&ServerRecord> {
-        self.records(session_id)?.get(server)
+    pub(crate) fn records(&self, target: TargetRef<'_>) -> Option<&IndexMap<String, ServerRecord>> {
+        match target {
+            TargetRef::Global => Some(&self.global_records),
+            TargetRef::Scope(key) => self.scopes.get(key).map(|s| &s.records),
+            TargetRef::Session(sid) => self.sessions.get(sid).map(|a| &a.records),
+        }
+    }
+
+    pub(crate) fn record(&self, target: TargetRef<'_>, server: &str) -> Option<&ServerRecord> {
+        self.records(target)?.get(server)
     }
 
     pub(crate) fn record_mut(
         &mut self,
-        session_id: Option<&str>,
+        target: TargetRef<'_>,
         server: &str,
     ) -> Option<&mut ServerRecord> {
-        match session_id {
-            Some(sid) => self.sessions.get_mut(sid)?.records.get_mut(server),
-            None => self.global_records.get_mut(server),
+        match target {
+            TargetRef::Global => self.global_records.get_mut(server),
+            TargetRef::Scope(key) => self.scopes.get_mut(key)?.records.get_mut(server),
+            TargetRef::Session(sid) => self.sessions.get_mut(sid)?.records.get_mut(server),
         }
     }
 
     pub(crate) fn all_records_mut(&mut self) -> impl Iterator<Item = &mut ServerRecord> {
-        self.global_records.values_mut().chain(
-            self.sessions
-                .values_mut()
-                .flat_map(|a| a.records.values_mut()),
-        )
+        self.global_records
+            .values_mut()
+            .chain(
+                self.scopes
+                    .values_mut()
+                    .flat_map(|s| s.records.values_mut()),
+            )
+            .chain(
+                self.sessions
+                    .values_mut()
+                    .flat_map(|a| a.records.values_mut()),
+            )
     }
 
     /// Removes every connection matching `predicate` and clears `active_conn_key` on any global or

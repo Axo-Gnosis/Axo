@@ -15,13 +15,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Error;
 
+use super::super::{McpEvent, McpManagerOptions, McpServerStatus, McpToolSummary};
 use super::cache::{CachedCatalog, DiskCatalogCache};
 use super::config::{DEFAULT_CONNECT_TIMEOUT_SECS, McpDiagnostic};
 use super::http::build_safe_http_client;
-use super::{McpEvent, McpManagerOptions, McpServerStatus, McpToolSummary};
 
 pub(crate) use rpc::McpClientHandler;
-pub(crate) use state::{ServerRecord, lock_unpoisoned};
+pub(crate) use state::{ServerRecord, TargetRef, lock_unpoisoned};
 
 use state::{ManagedConnection, ManagerState, ResolvedRecord};
 
@@ -45,6 +45,7 @@ impl Drop for ManagerInner {
             }
             // Dropping AttachedSession aborts its watcher_task.
             state.sessions.clear();
+            state.scopes.clear();
             state.connections.drain().map(|(_, c)| c).collect()
         };
         if !conns.is_empty() {
@@ -125,16 +126,22 @@ impl ManagerInner {
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
     }
 
-    /// Reads the effective server record for `(session_id, server_name)` strictly from that scope
-    /// (`AttachedSession::records` for `Some(sid)`, `global_records` for `None`).
+    /// Reads the effective server record for `(target, server_name)` strictly from that target.
     pub(super) fn get_effective_record(
         &self,
-        session_id: Option<&str>,
+        target: TargetRef<'_>,
         server_name: &str,
     ) -> Result<ResolvedRecord, Error> {
         let state = self.lock_state();
+        if !state.target_exists(target) {
+            return Err(match target {
+                TargetRef::Scope(key) => Error::ScopeNotFound(key.to_owned()),
+                TargetRef::Session(sid) => Error::SessionNotAttached(sid.to_owned()),
+                TargetRef::Global => Error::ServerNotFound(server_name.to_owned()),
+            });
+        }
         let rec = state
-            .record(session_id, server_name)
+            .record(target, server_name)
             .ok_or_else(|| Error::ServerNotFound(server_name.to_owned()))?;
         let configured = rec
             .configured
@@ -155,6 +162,22 @@ impl ManagerInner {
             .collect()
     }
 
+    pub(crate) fn scope_servers(&self, scope_key: &str) -> Vec<McpServerStatus> {
+        self.lock_state()
+            .scopes
+            .get(scope_key)
+            .map(|s| s.records.values().map(ServerRecord::status).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn scope_diagnostics(&self, scope_key: &str) -> Vec<McpDiagnostic> {
+        self.lock_state()
+            .scopes
+            .get(scope_key)
+            .map(|s| s.diagnostics.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn session_servers(&self, session_id: &str) -> Vec<McpServerStatus> {
         self.lock_state()
             .sessions
@@ -165,28 +188,24 @@ impl ManagerInner {
 
     pub(crate) fn server_status(
         &self,
-        session_id: Option<&str>,
+        target: TargetRef<'_>,
         server: &str,
     ) -> Option<McpServerStatus> {
         self.lock_state()
-            .record(session_id, server)
+            .record(target, server)
             .map(ServerRecord::status)
     }
 
-    pub(crate) fn server_tools(
-        &self,
-        session_id: Option<&str>,
-        server: &str,
-    ) -> Vec<McpToolSummary> {
+    pub(crate) fn server_tools(&self, target: TargetRef<'_>, server: &str) -> Vec<McpToolSummary> {
         self.lock_state()
-            .record(session_id, server)
+            .record(target, server)
             .map(ServerRecord::tool_summaries)
             .unwrap_or_default()
     }
 
-    pub(crate) fn active_server_names(&self, session_id: Option<&str>) -> Vec<String> {
+    pub(crate) fn active_server_names(&self, target: TargetRef<'_>) -> Vec<String> {
         self.lock_state()
-            .records(session_id)
+            .records(target)
             .into_iter()
             .flat_map(|map| map.iter())
             .filter(|(_, r)| r.is_active())
@@ -235,7 +254,7 @@ impl ManagerInner {
         server: &str,
     ) -> Option<Option<Arc<CachedCatalog>>> {
         let state = self.lock_state();
-        let rec = state.record(Some(session_id), server)?;
+        let rec = state.record(TargetRef::Session(session_id), server)?;
         Some(rec.catalog.clone())
     }
 }

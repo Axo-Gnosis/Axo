@@ -8,7 +8,7 @@ use axo_agent::ToolError;
 use base64::Engine as _;
 use rmcp::model::{ReadResourceResult, ResourceContents};
 
-use super::pool::ManagerInner;
+use super::pool::{ManagerInner, TargetRef};
 
 /// Maximum decoded binary blob size accepted from an MCP resource or image (20 MiB).
 const MAX_MCP_BLOB_BYTES: usize = 20 * 1024 * 1024;
@@ -101,7 +101,7 @@ impl Scheme for McpScheme {
                 Some(Some(cat)) => cat,
                 Some(None) => {
                     manager
-                        .ensure_connected(Some(&self.session_id), server, None)
+                        .ensure_connected(TargetRef::Session(&self.session_id), server, None)
                         .await
                         .map_err(|err| ToolError(err.to_string()))?;
                     match manager.session_catalog(&self.session_id, server) {

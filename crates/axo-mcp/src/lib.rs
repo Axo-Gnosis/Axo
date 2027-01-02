@@ -20,8 +20,8 @@ mod transport;
 
 #[cfg(feature = "client")]
 pub use client::{
-    McpEvent, McpManager, McpManagerOptions, McpServerMemory, McpServerPhase, McpServerStatus,
-    McpToolSummary, SessionMcpOverrides,
+    McpEvent, McpManager, McpManagerOptions, McpScope, McpScopeOptions, McpServerMemory,
+    McpServerPhase, McpServerStatus, McpTarget, McpToolSummary, SessionMcpOverrides,
 };
 #[cfg(feature = "config")]
 pub use config::{
@@ -63,6 +63,14 @@ pub enum Error {
     #[cfg(feature = "client")]
     #[error("MCP server not found: {0}")]
     ServerNotFound(String),
+
+    #[cfg(feature = "client")]
+    #[error("MCP session not attached: {0}")]
+    SessionNotAttached(String),
+
+    #[cfg(feature = "client")]
+    #[error("MCP scope not found or closed: {0}")]
+    ScopeNotFound(String),
 
     #[cfg(feature = "client")]
     #[error("MCP authentication error: {0}")]

@@ -15,8 +15,8 @@ use axo::{Exposure, SessionEvent};
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{Message, ScriptedTurn};
 use axo_mcp::{
-    McpEvent, McpManager, McpManagerOptions, McpProtocolMode, McpServerConfig, McpServerPhase,
-    McpServerSource, McpTransportConfig,
+    McpEvent, McpManager, McpManagerOptions, McpProtocolMode, McpScopeOptions, McpServerConfig,
+    McpServerPhase, McpServerSource, McpTarget, McpTransportConfig, SessionMcpOverrides,
 };
 use common::{
     SpawnedServer, make_test_axo, mcp_config, session_opts, spawn_mcp_http, system_message_count,
@@ -88,6 +88,10 @@ fn main() -> ExitCode {
         case!(pooled_disconnect_and_project_shared_idle_reap_transitions),
         case!(pooled_global_tool_name_collision_with_zero_sessions),
         case!(list_changed_refreshes_legacy_http),
+        case!(live_session_overrides_enable_disable_without_cache_bust),
+        case!(mcp_scope_isolation_and_extension_precedence),
+        case!(mcp_scope_sessionless_project_connect_and_live_reload),
+        case!(subagent_lazily_discovers_and_calls_cold_mcp_server),
     ];
 
     let list = args.iter().any(|a| a == "--list");
@@ -841,7 +845,13 @@ async fn spill_is_error_codemode_and_status_cache_stability() {
     mgr.connect(Some(session.id()), "srv").await.unwrap();
     let mut saw_status_ev = false;
     while let Ok(ev) = ev_rx.try_recv() {
-        saw_status_ev |= matches!(ev, McpEvent::ServerStatusChanged(_));
+        saw_status_ev |= matches!(
+            ev,
+            McpEvent::ServerStatusChanged {
+                target: McpTarget::Session(ref sid),
+                ..
+            } if sid == session.id()
+        );
     }
     assert!(saw_status_ev);
 
@@ -1523,5 +1533,514 @@ async fn list_changed_refreshes_legacy_http() {
     .await;
 
     s.shutdown().await;
+    mgr.shutdown().await;
+}
+
+async fn live_session_overrides_enable_disable_without_cache_bust() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+
+    let alpha = fake_stdio_config("alpha");
+    let mut beta = fake_stdio_config("beta");
+    beta.enabled = false;
+    let gamma = fake_stdio_config("gamma");
+    let mut user_cfg = mcp_config([("alpha", alpha), ("beta", beta), ("gamma", gamma)]);
+    user_cfg.disabled_servers.push("gamma".into());
+    mgr.set_servers(McpServerSource::User, user_cfg).await;
+
+    let (axo, api) = make_test_axo(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_text("turn 1")),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "r_beta",
+                "read",
+                json!({ "path": "tool://beta/" }),
+            )])),
+            ScriptedTurn::Reply(reply_text("turn 2")),
+        ],
+        json!({}),
+    )
+    .await;
+
+    let s = Arc::new(
+        axo.create_session(session_opts(&dir.path().join("w")))
+            .await
+            .unwrap(),
+    );
+    mgr.attach(&s).await.unwrap();
+    // Connect `alpha` so a live per-session stdio process exists before disabling it.
+    assert_eq!(
+        mgr.connect(Some(s.id()), "alpha").await.unwrap().phase,
+        McpServerPhase::Ready
+    );
+    assert!(!mgr.process_memory().is_empty());
+
+    s.prompt("turn 1").await.unwrap();
+    let sys_count_before = system_message_count(&api.requests()[0]);
+
+    let mut ev_rx = mgr.subscribe();
+    mgr.set_session_overrides(
+        s.id(),
+        SessionMcpOverrides {
+            servers: Default::default(),
+            disabled_servers: vec!["alpha".into()],
+            enabled_servers: vec!["beta".into(), "gamma".into()],
+        },
+    )
+    .await
+    .unwrap();
+
+    // `alpha` is disabled and its per-session stdio process was evicted immediately.
+    assert_eq!(
+        mgr.server_status(Some(s.id()), "alpha").unwrap().phase,
+        McpServerPhase::Disabled
+    );
+    assert!(
+        mgr.process_memory().is_empty(),
+        "disabling an active server via set_session_overrides must evict its live stdio process"
+    );
+
+    // `beta` (enabled: false in User) and `gamma` (in User.disabled_servers) are both enabled
+    // in this session while keeping their original `User` source and remaining Disabled globally.
+    let beta_st = mgr.server_status(Some(s.id()), "beta").unwrap();
+    assert_eq!(beta_st.phase, McpServerPhase::Cold);
+    assert_eq!(beta_st.source, McpServerSource::User);
+    let gamma_st = mgr.server_status(Some(s.id()), "gamma").unwrap();
+    assert_eq!(gamma_st.phase, McpServerPhase::Cold);
+    assert_eq!(gamma_st.source, McpServerSource::User);
+    assert_eq!(
+        mgr.server_status(None, "beta").unwrap().phase,
+        McpServerPhase::Disabled
+    );
+    assert_eq!(
+        mgr.server_status(None, "gamma").unwrap().phase,
+        McpServerPhase::Disabled
+    );
+
+    // Status change events were emitted with `McpTarget::Session(sid)`.
+    let mut saw_alpha_disabled = false;
+    let mut saw_beta_cold = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let McpEvent::ServerStatusChanged { target, status } = ev
+            && target == McpTarget::Session(s.id().to_owned())
+        {
+            if status.name == "alpha" && status.phase == McpServerPhase::Disabled {
+                saw_alpha_disabled = true;
+            }
+            if status.name == "beta" && status.phase == McpServerPhase::Cold {
+                saw_beta_cold = true;
+            }
+        }
+    }
+    assert!(saw_alpha_disabled && saw_beta_cold);
+
+    // Turn 2 preserves the static `<mcp>` section (no system-prompt rewrite) and discovers `beta`.
+    s.prompt("turn 2").await.unwrap();
+    let reqs = api.requests();
+    assert_eq!(
+        system_message_count(&reqs[1]),
+        sys_count_before,
+        "set_session_overrides must not mutate the static <mcp> prompt section"
+    );
+    let beta_listing = tool_result_text(&reqs[2], "r_beta");
+    assert!(
+        beta_listing.contains("mcp__beta__get_pid"),
+        "expected beta tools via lazy tool://beta/, got: {beta_listing}"
+    );
+
+    // Unknown session id returns SessionNotAttached.
+    assert!(matches!(
+        mgr.set_session_overrides("nonexistent-session", SessionMcpOverrides::default())
+            .await,
+        Err(axo_mcp::Error::SessionNotAttached(_))
+    ));
+
+    s.shutdown().await;
+    mgr.shutdown().await;
+}
+
+async fn mcp_scope_isolation_and_extension_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_a = dir.path().join("proj_a");
+    let proj_b = dir.path().join("proj_b");
+    let (http_user, _, _) = start_mock_http_server(false).await;
+    let (http_proj, _, _) = start_mock_http_server(false).await;
+    let (http_global_ext, _, _) = start_mock_http_server(false).await;
+    let (http_scoped_ext, _, _) = start_mock_http_server(false).await;
+
+    write_project_mcp_json(&proj_a, json!({ "proj_srv": { "url": http_proj.url } }));
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+    mgr.set_servers(
+        McpServerSource::User,
+        mcp_config([("shared_srv", McpServerConfig::http(&http_user.url))]),
+    )
+    .await;
+    mgr.set_servers(
+        McpServerSource::Extension("global-ext".into()),
+        mcp_config([("ext_srv", McpServerConfig::http(&http_global_ext.url))]),
+    )
+    .await;
+
+    let mut opts_a = McpScopeOptions::new("proj-a", &proj_a);
+    opts_a.access = axo::ProjectAccess::Trust;
+    let scope_a = mgr.scope(opts_a).await.unwrap();
+
+    let mut opts_b = McpScopeOptions::new("proj-b", &proj_b);
+    opts_b.access = axo::ProjectAccess::Trust;
+    let scope_b = mgr.scope(opts_b).await.unwrap();
+
+    let (axo, _) = make_test_axo(dir.path(), vec![], json!({})).await;
+    let sess_a = Arc::new(axo.create_session(session_opts(&proj_a)).await.unwrap());
+    let sess_b = Arc::new(axo.create_session(session_opts(&proj_b)).await.unwrap());
+    scope_a.attach(&sess_a).await.unwrap();
+    scope_b.attach(&sess_b).await.unwrap();
+
+    // Push a project-extension source into `scope_a` only.
+    scope_a
+        .set_servers(
+            McpServerSource::Extension("proj-ext".into()),
+            mcp_config([
+                ("only_a", McpServerConfig::http(&http_scoped_ext.url)),
+                ("shared_srv", McpServerConfig::http(&http_scoped_ext.url)),
+                ("proj_srv", McpServerConfig::http(&http_scoped_ext.url)),
+                ("ext_srv", McpServerConfig::http(&http_scoped_ext.url)),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    // `scope_a` and `sess_a` see `only_a`; `User` beats `Extension`, `Project` beats `Extension`,
+    // and scoped `Extension("proj-ext")` beats global `Extension("global-ext")`.
+    assert_eq!(
+        scope_a.server_status("only_a").unwrap().source,
+        McpServerSource::Extension("proj-ext".into())
+    );
+    assert_eq!(
+        mgr.server_status(Some(sess_a.id()), "only_a")
+            .unwrap()
+            .source,
+        McpServerSource::Extension("proj-ext".into())
+    );
+    assert_eq!(
+        mgr.server_status(Some(sess_a.id()), "shared_srv")
+            .unwrap()
+            .source,
+        McpServerSource::User
+    );
+    assert!(matches!(
+        mgr.server_status(Some(sess_a.id()), "proj_srv")
+            .unwrap()
+            .source,
+        McpServerSource::Project(_)
+    ));
+    assert_eq!(
+        mgr.server_status(Some(sess_a.id()), "ext_srv")
+            .unwrap()
+            .source,
+        McpServerSource::Extension("proj-ext".into())
+    );
+
+    // `scope_b`, `sess_b`, and global never saw `only_a` and kept `global-ext` for `ext_srv`.
+    assert!(scope_b.server_status("only_a").is_none());
+    assert!(mgr.server_status(Some(sess_b.id()), "only_a").is_none());
+    assert!(mgr.server_status(None, "only_a").is_none());
+    assert_eq!(
+        mgr.server_status(Some(sess_b.id()), "ext_srv")
+            .unwrap()
+            .source,
+        McpServerSource::Extension("global-ext".into())
+    );
+
+    // Removing the project extension live-removes `only_a` and unshadows `global-ext` on `sess_a`.
+    scope_a
+        .remove_source(&McpServerSource::Extension("proj-ext".into()))
+        .await
+        .unwrap();
+    assert!(mgr.server_status(Some(sess_a.id()), "only_a").is_none());
+    assert_eq!(
+        mgr.server_status(Some(sess_a.id()), "ext_srv")
+            .unwrap()
+            .source,
+        McpServerSource::Extension("global-ext".into())
+    );
+
+    sess_a.shutdown().await;
+    sess_b.shutdown().await;
+    scope_a.close().await;
+    scope_b.close().await;
+    mgr.shutdown().await;
+}
+
+async fn mcp_scope_sessionless_project_connect_and_live_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let exe = std::env::current_exe().unwrap();
+    write_project_mcp_json(
+        &proj,
+        json!({
+            "srv1": {
+                "command": exe.to_string_lossy(),
+                "args": [FAKE_SERVER_ARG, "normal"]
+            }
+        }),
+    );
+
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+    let mut ev_rx = mgr.subscribe();
+
+    // Create scope untrusted first, with ZERO open sessions.
+    let scope = mgr
+        .scope(McpScopeOptions::new("proj", &proj))
+        .await
+        .unwrap();
+    assert_eq!(
+        scope.server_status("srv1").unwrap().phase,
+        McpServerPhase::Untrusted
+    );
+    assert!(scope.connect("srv1").await.is_err());
+
+    // Promote project access to Trust live (still 0 open sessions) and test-connect from Settings.
+    scope
+        .set_project_access(axo::ProjectAccess::Trust)
+        .await
+        .unwrap();
+    assert_eq!(
+        scope.server_status("srv1").unwrap().phase,
+        McpServerPhase::Cold
+    );
+    let connected = scope.connect("srv1").await.unwrap();
+    assert_eq!(connected.phase, McpServerPhase::Ready);
+    assert!(!scope.server_tools("srv1").is_empty());
+    assert!(
+        mgr.process_memory()
+            .iter()
+            .any(|m| m.server == "srv1" && m.target == McpTarget::Scope("proj".into())),
+        "scope-owned stdio server must report McpTarget::Scope in process_memory"
+    );
+
+    let mut saw_scope_tools_ev = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let McpEvent::ToolsUpdated { target, server, .. } = ev
+            && target == McpTarget::Scope("proj".into())
+            && server == "srv1"
+        {
+            saw_scope_tools_ev = true;
+        }
+    }
+    assert!(saw_scope_tools_ev);
+
+    // Now open a session and attach it to the scope; it immediately inherits the warmed catalog.
+    let (axo, api) = make_test_axo(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_text("before reload")),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "r_srv2",
+                "read",
+                json!({ "path": "tool://srv2/" }),
+            )])),
+            ScriptedTurn::Reply(reply_text("after reload")),
+        ],
+        json!({}),
+    )
+    .await;
+    let sess = Arc::new(axo.create_session(session_opts(&proj)).await.unwrap());
+    scope.attach(&sess).await.unwrap();
+    assert_eq!(
+        mgr.server_status(Some(sess.id()), "srv1").unwrap().phase,
+        McpServerPhase::Cached
+    );
+    sess.prompt("before reload").await.unwrap();
+    let sys_count_before = system_message_count(&api.requests()[0]);
+
+    // Edit `.mcp.json` on disk (drop `srv1`, add `srv2`) and reload live.
+    write_project_mcp_json(
+        &proj,
+        json!({
+            "srv2": {
+                "command": exe.to_string_lossy(),
+                "args": [FAKE_SERVER_ARG, "normal"]
+            }
+        }),
+    );
+    scope.reload_project().await.unwrap();
+
+    assert!(scope.server_status("srv1").is_none());
+    assert!(mgr.server_status(Some(sess.id()), "srv1").is_none());
+    assert!(
+        mgr.process_memory().is_empty(),
+        "reloading .mcp.json after removing srv1 must evict its live stdio process"
+    );
+    assert_eq!(
+        mgr.server_status(Some(sess.id()), "srv2").unwrap().phase,
+        McpServerPhase::Cold
+    );
+
+    // Open session picks up `srv2` cleanly without rewriting its static `<mcp>` section.
+    sess.prompt("after reload").await.unwrap();
+    let reqs = api.requests();
+    assert_eq!(system_message_count(&reqs[1]), sys_count_before);
+    let srv2_listing = tool_result_text(&reqs[2], "r_srv2");
+    assert!(
+        srv2_listing.contains("mcp__srv2__get_pid"),
+        "expected srv2 tools after live .mcp.json reload, got: {srv2_listing}"
+    );
+
+    sess.shutdown().await;
+    scope.close().await;
+    mgr.shutdown().await;
+}
+
+async fn subagent_lazily_discovers_and_calls_cold_mcp_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+
+    // Two Cold hidden MCP servers (never connected, no disk cache).
+    mgr.set_servers(
+        McpServerSource::User,
+        mcp_config([
+            ("cold1", fake_stdio_config("cold1")),
+            ("cold2", fake_stdio_config("cold2")),
+        ]),
+    )
+    .await;
+
+    let (axo, api) = make_test_axo(
+        dir.path(),
+        vec![
+            // Spawn an unrestricted copy-of-self child BEFORE root connects `cold1`.
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "sp_open",
+                "spawn",
+                json!({ "name": "worker", "task": "discover cold1", "model": "test/child" }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[("w1", "wait", json!({}))])),
+            // Spawn a strictly restricted child (`tools: ["read"]`) BEFORE root connects `cold2`.
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "sp_locked",
+                "spawn",
+                json!({
+                    "name": "locked",
+                    "task": "try cold2",
+                    "model": "test/child",
+                    "tools": ["read"]
+                }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[("w2", "wait", json!({}))])),
+            ScriptedTurn::Reply(reply_text("parent done")),
+        ],
+        json!({}),
+    )
+    .await;
+
+    // Lane `"child"` serves `worker` (3 turns) sequentially, then `locked` (2 turns).
+    api.lane(
+        "child",
+        vec![
+            // `worker` reads `tool://cold1/` to wake Cold server, then invokes it via `call`.
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "discover_cold1",
+                "read",
+                json!({ "path": "tool://cold1/" }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "call_cold1",
+                "call",
+                json!({
+                    "tool": "mcp__cold1__get_pid",
+                    "args": { "msg": "from-cold-subagent" }
+                }),
+            )])),
+            ScriptedTurn::Reply(reply_text("worker done")),
+            // `locked` (`tools: ["read"]`) tries `tool://cold2/`; its allowlist must filter out
+            // every `cold2` tool and withhold `call`.
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "discover_cold2",
+                "read",
+                json!({ "path": "tool://cold2/" }),
+            )])),
+            ScriptedTurn::Reply(reply_text("locked done")),
+        ],
+    );
+
+    let parent = Arc::new(
+        axo.create_session(session_opts(&dir.path().join("w")))
+            .await
+            .unwrap(),
+    );
+    mgr.attach(&parent).await.unwrap();
+    assert_eq!(
+        mgr.server_status(Some(parent.id()), "cold1").unwrap().phase,
+        McpServerPhase::Cold
+    );
+
+    parent.prompt("run children").await.unwrap();
+
+    let reqs = api.requests();
+    let saw_cold1_listing = reqs.iter().any(|req| {
+        req.transcript.iter().any(|m| {
+            matches!(
+                m,
+                Message::ToolResult(tr) if tr.tool_call_id == "discover_cold1"
+                    && tr.content.iter().any(|b| matches!(b, axo_ai::UserBlock::Text { text } if text.contains("mcp__cold1__get_pid")))
+            )
+        })
+    });
+    assert!(
+        saw_cold1_listing,
+        "unrestricted child must wake and list tools from Cold MCP server via tool://cold1/"
+    );
+
+    let saw_cold1_call = reqs.iter().any(|req| {
+        req.transcript.iter().any(|m| {
+            matches!(
+                m,
+                Message::ToolResult(tr) if tr.tool_call_id == "call_cold1"
+                    && !tr.is_error
+                    && tr.content.iter().any(|b| matches!(b, axo_ai::UserBlock::Text { text } if text.contains("msg=from-cold-subagent")))
+            )
+        })
+    });
+    assert!(
+        saw_cold1_call,
+        "unrestricted child must be able to invoke newly discovered Cold MCP tool via call"
+    );
+
+    // Restricted child (`tools: ["read"]`) must NOT declare `call` and must NOT see `cold2` tools.
+    let declared_tools = |req: &axo_ai::RecordedRequest| {
+        axo_ai::transcript::replay_tools(req.transcript.iter().filter_map(|m| match m {
+            Message::System(s) => Some(s),
+            _ => None,
+        }))
+    };
+    let locked_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.model.id == "child" && !declared_tools(r).iter().any(|t| t.name == "bash"))
+        .collect();
+    assert!(!locked_reqs.is_empty());
+    assert!(
+        !declared_tools(locked_reqs[0])
+            .iter()
+            .any(|t| t.name == "call"),
+        "restricted child with tools=[\"read\"] must not declare `call`"
+    );
+    let saw_cold2_tool = locked_reqs.iter().any(|req| {
+        req.transcript.iter().any(|m| {
+            matches!(
+                m,
+                Message::ToolResult(tr) if tr.tool_call_id == "discover_cold2"
+                    && tr.content.iter().any(|b| matches!(b, axo_ai::UserBlock::Text { text } if text.contains("mcp__cold2__get_pid")))
+            )
+        })
+    });
+    assert!(
+        !saw_cold2_tool,
+        "restricted child must not bypass its allowlist via tool://cold2/"
+    );
+
+    parent.shutdown().await;
     mgr.shutdown().await;
 }

@@ -24,11 +24,11 @@ use crate::Error;
 
 use super::super::cache::{CachedCatalog, DiscoveredCatalog};
 use super::super::config::{McpProblemKind, McpServerConfig};
-use super::super::{McpEvent, McpServerPhase, McpServerStatus};
+use super::super::{McpEvent, McpServerPhase, McpServerStatus, McpTarget};
 use super::ManagerInner;
 use super::session::{cache_key_for, normalize_filtered_tools};
 use super::state::{
-    ConfiguredServer, LiveConnection, ManagedConnection, PhaseUpdate, ServerRecord,
+    ConfiguredServer, LiveConnection, ManagedConnection, PhaseUpdate, ServerRecord, TargetRef,
 };
 
 /// Default timeout for metadata/resource/prompt/skill RPCs when the server disables tool timeouts.
@@ -249,7 +249,7 @@ impl ManagerInner {
     /// syncs affected sessions. Preserves any prior cached catalog on auth or transport errors.
     pub(super) async fn fetch_and_update_catalog(
         self: &Arc<Self>,
-        session_id: Option<&str>,
+        target: TargetRef<'_>,
         server_name: &str,
         configured: &ConfiguredServer,
         managed: &Arc<ManagedConnection>,
@@ -313,7 +313,7 @@ impl ManagerInner {
                         rpc_timeout.as_secs()
                     ));
                     self.update_server_phase(PhaseUpdate::error(
-                        session_id,
+                        target,
                         server_name,
                         Some(digest),
                         McpProblemKind::Transport,
@@ -331,7 +331,7 @@ impl ManagerInner {
 
         let handle_list_err = |err: ServiceError, required: bool| -> Result<(), Error> {
             if err.is_authorization_required() || err.auth_challenge().is_some() {
-                self.handle_service_error(session_id, server_name, Some(digest), &err);
+                self.handle_service_error(target, server_name, Some(digest), &err);
                 return Err(Error::Auth(format_service_error(server_name, &err)));
             }
             let is_method_not_found = matches!(
@@ -340,7 +340,7 @@ impl ManagerInner {
             );
             if required && !(is_method_not_found && !has_explicit_caps) {
                 self.update_server_phase(PhaseUpdate::error(
-                    session_id,
+                    target,
                     server_name,
                     Some(digest),
                     McpProblemKind::Transport,
@@ -355,7 +355,7 @@ impl ManagerInner {
                 )
             {
                 self.update_server_phase(PhaseUpdate::error(
-                    session_id,
+                    target,
                     server_name,
                     Some(digest),
                     McpProblemKind::Transport,
@@ -393,11 +393,12 @@ impl ManagerInner {
 
         // Collect existing normalized tool names in the target scope(s) off-lock before
         // running JSON Schema compilation on `spawn_blocking`.
-        let (target_sessions, update_global, scope_used_names) = {
+        let (target_scopes, target_sessions, update_global, scope_used_names) = {
             let state = self.lock_state();
+            let mut target_scopes = Vec::new();
             let mut target_sessions = Vec::new();
             let mut used = HashSet::new();
-            let update_global = (managed.is_pooled() || session_id.is_none())
+            let update_global = (managed.is_pooled() || matches!(target, TargetRef::Global))
                 && state
                     .global_records
                     .get(server_name)
@@ -407,6 +408,16 @@ impl ManagerInner {
                 collect_used_tool_names(state.global_records.values(), server_name, &mut used);
             }
             if managed.is_pooled() {
+                for (key, scope) in &state.scopes {
+                    if scope
+                        .records
+                        .get(server_name)
+                        .is_some_and(|r| r.matches_digest(digest))
+                    {
+                        target_scopes.push(key.clone());
+                        collect_used_tool_names(scope.records.values(), server_name, &mut used);
+                    }
+                }
                 for (sid, attached) in &state.sessions {
                     if attached
                         .records
@@ -417,17 +428,38 @@ impl ManagerInner {
                         collect_used_tool_names(attached.records.values(), server_name, &mut used);
                     }
                 }
-            } else if let Some(sid) = session_id
-                && let Some(attached) = state.sessions.get(sid)
-                && attached
-                    .records
-                    .get(server_name)
-                    .is_some_and(|r| r.matches_digest(digest))
-            {
-                target_sessions.push(sid.to_owned());
-                collect_used_tool_names(attached.records.values(), server_name, &mut used);
+            } else {
+                match target {
+                    TargetRef::Scope(key) => {
+                        if let Some(scope) = state.scopes.get(key)
+                            && scope
+                                .records
+                                .get(server_name)
+                                .is_some_and(|r| r.matches_digest(digest))
+                        {
+                            target_scopes.push(key.to_owned());
+                            collect_used_tool_names(scope.records.values(), server_name, &mut used);
+                        }
+                    }
+                    TargetRef::Session(sid) => {
+                        if let Some(attached) = state.sessions.get(sid)
+                            && attached
+                                .records
+                                .get(server_name)
+                                .is_some_and(|r| r.matches_digest(digest))
+                        {
+                            target_sessions.push(sid.to_owned());
+                            collect_used_tool_names(
+                                attached.records.values(),
+                                server_name,
+                                &mut used,
+                            );
+                        }
+                    }
+                    TargetRef::Global => {}
+                }
             }
-            (target_sessions, update_global, used)
+            (target_scopes, target_sessions, update_global, used)
         };
 
         let srv_owned = server_name.to_owned();
@@ -446,7 +478,7 @@ impl ManagerInner {
 
         let norm_tools: Arc<[Arc<super::super::naming::NormalizedTool>]> = Arc::from(norm_tools);
         let tool_count = norm_tools.len();
-        let mut emitted_status: Option<McpServerStatus> = None;
+        let mut emitted_statuses: Vec<(McpTarget, McpServerStatus)> = Vec::new();
 
         {
             let mut state = self.lock_state();
@@ -468,7 +500,16 @@ impl ManagerInner {
                 && rec.matches_digest(digest)
             {
                 apply_catalog(rec);
-                emitted_status = Some(rec.status());
+                emitted_statuses.push((McpTarget::Global, rec.status()));
+            }
+            for key in &target_scopes {
+                if let Some(scope) = state.scopes.get_mut(key)
+                    && let Some(rec) = scope.records.get_mut(server_name)
+                    && rec.matches_digest(digest)
+                {
+                    apply_catalog(rec);
+                    emitted_statuses.push((McpTarget::Scope(key.clone()), rec.status()));
+                }
             }
             for sid in &target_sessions {
                 if let Some(attached) = state.sessions.get_mut(sid) {
@@ -478,24 +519,37 @@ impl ManagerInner {
                         && rec.matches_digest(digest)
                     {
                         apply_catalog(rec);
-                        if emitted_status.is_none() {
-                            emitted_status = Some(rec.status());
-                        }
+                        emitted_statuses.push((McpTarget::Session(sid.clone()), rec.status()));
                     }
                 }
             }
         }
 
+        let primary_target = target.to_owned();
         for d in schema_diags {
-            self.emit(McpEvent::Diagnostic(d));
+            self.emit(McpEvent::Diagnostic {
+                target: primary_target.clone(),
+                diagnostic: d,
+            });
         }
-        if let Some(status) = emitted_status {
-            self.emit(McpEvent::ServerStatusChanged(status));
+        for (ev_target, status) in &emitted_statuses {
+            self.emit(McpEvent::ServerStatusChanged {
+                target: ev_target.clone(),
+                status: status.clone(),
+            });
+            self.emit(McpEvent::ToolsUpdated {
+                target: ev_target.clone(),
+                server: server_name.to_owned(),
+                tool_count,
+            });
         }
-        self.emit(McpEvent::ToolsUpdated {
-            server: server_name.to_owned(),
-            tool_count,
-        });
+        if emitted_statuses.is_empty() {
+            self.emit(McpEvent::ToolsUpdated {
+                target: primary_target,
+                server: server_name.to_owned(),
+                tool_count,
+            });
+        }
 
         self.sync_sessions(&target_sessions).await;
         Ok(())
@@ -515,17 +569,18 @@ impl ManagerInner {
             &'a RunningService<RoleClient, McpClientHandler>,
         ) -> BoxFuture<'a, Result<T, ServiceError>>,
     {
+        let target = TargetRef::Session(session_id);
         let timeout = {
             let state = self.lock_state();
             state
-                .record(Some(session_id), server_name)
+                .record(target, server_name)
                 .and_then(|r| r.configured.as_ref())
                 .and_then(|c| McpServerConfig::effective_timeout_ms(&c.config))
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_RPC_TIMEOUT)
         };
         let (managed, _) = self
-            .ensure_connected(Some(session_id), server_name, cancel)
+            .ensure_connected(target, server_name, cancel)
             .await
             .map_err(|err| err.to_string())?;
         let _in_flight = managed.enter_rpc();
@@ -558,7 +613,7 @@ impl ManagerInner {
         drop(guard);
 
         outcome.map_err(|err| {
-            self.handle_service_error(Some(session_id), server_name, Some(&digest), &err);
+            self.handle_service_error(target, server_name, Some(&digest), &err);
             format_service_error(server_name, &err)
         })
     }
@@ -575,8 +630,9 @@ impl ManagerInner {
         cancel: &CancellationToken,
         updates: axo_agent::ToolUpdates,
     ) -> Result<CallToolResult, String> {
+        let target = TargetRef::Session(session_id);
         let (managed, _) = self
-            .ensure_connected(Some(session_id), server_name, Some(cancel))
+            .ensure_connected(target, server_name, Some(cancel))
             .await
             .map_err(|err| err.to_string())?;
         let _in_flight = managed.enter_rpc();
@@ -605,7 +661,7 @@ impl ManagerInner {
             ) => res,
         };
         let handle = send_res.map_err(|err| {
-            self.handle_service_error(Some(session_id), server_name, Some(&digest), &err);
+            self.handle_service_error(target, server_name, Some(&digest), &err);
             format_service_error(server_name, &err)
         })?;
 
@@ -648,7 +704,7 @@ impl ManagerInner {
                 "MCP server '{server_name}' returned unexpected tool response"
             )),
             Err(err) => {
-                self.handle_service_error(Some(session_id), server_name, Some(&digest), &err);
+                self.handle_service_error(target, server_name, Some(&digest), &err);
                 Err(format_service_error(server_name, &err))
             }
         }
@@ -709,14 +765,14 @@ impl ManagerInner {
 
     fn handle_service_error(
         &self,
-        session_id: Option<&str>,
+        target: TargetRef<'_>,
         server_name: &str,
         digest: Option<&str>,
         err: &ServiceError,
     ) {
         if err.is_authorization_required() || err.auth_challenge().is_some() {
             self.record_auth_required(
-                session_id,
+                target,
                 server_name,
                 digest,
                 err.auth_challenge().map(str::to_owned),

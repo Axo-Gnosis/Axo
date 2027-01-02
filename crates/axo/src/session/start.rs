@@ -448,6 +448,7 @@ impl Session {
                     .as_ref()
                     .map(|tool| tool.clone() as Arc<dyn Tool>),
                 reserve_mode_tools: link.is_none() && !resolved.modes.is_empty(),
+                has_tool_group_loaders: !session_tools.deferred.loaders().is_empty(),
                 yield_tool,
                 limits: link
                     .as_ref()

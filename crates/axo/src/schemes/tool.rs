@@ -7,6 +7,7 @@ use axo_agent::ToolError;
 use indexmap::IndexMap;
 
 use super::{Scheme, SchemeContext, SchemeRead, SchemeUrl, Target};
+use crate::session::children::SessionTable;
 use crate::tools::Exposure;
 use crate::tools::deferred::{Deferred, DeferredEntry, summary};
 
@@ -15,11 +16,27 @@ const MAX_TOOL_DOC_BYTES: usize = 32 * 1024;
 
 pub(crate) struct ToolScheme {
     deferred: Arc<Deferred>,
+    child_sync: Option<(Arc<SessionTable>, String)>,
 }
 
 impl ToolScheme {
+    #[cfg(test)]
     pub(crate) fn new(deferred: Arc<Deferred>) -> Self {
-        Self { deferred }
+        Self {
+            deferred,
+            child_sync: None,
+        }
+    }
+
+    pub(crate) fn with_root(
+        deferred: Arc<Deferred>,
+        sessions: Arc<SessionTable>,
+        root_session_id: String,
+    ) -> Self {
+        Self {
+            deferred,
+            child_sync: Some((sessions, root_session_id)),
+        }
     }
 }
 
@@ -95,6 +112,17 @@ impl Scheme for ToolScheme {
                 }
                 if owned {
                     entries = self.deferred.group(group);
+                    if entries.is_empty()
+                        && let Some((sessions, root_id)) = &self.child_sync
+                        && cx.session_id != *root_id
+                        && let (Some(root_hooks), Some(child_hooks)) = (
+                            sessions.open_hooks(root_id),
+                            sessions.open_hooks(&cx.session_id),
+                        )
+                    {
+                        child_hooks.import_tool_group_from(&root_hooks, group).await;
+                        entries = self.deferred.group(group);
+                    }
                     if entries.is_empty() {
                         return Ok(SchemeRead::Text(format!("Group {group} has no tools.")));
                     }

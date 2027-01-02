@@ -353,6 +353,7 @@ pub(super) fn child_seed(hooks: &SessionHooks, path: PathBuf, link: SpawnLink) -
         registrations: Registrations {
             sections,
             tools,
+            tool_group_loaders: hooks.tools.deferred.loaders(),
             schemes: hooks.host_schemes(),
             tool_policies: hooks.policies(),
             spawn_hooks: hooks.spawn_hooks(),
@@ -452,7 +453,7 @@ impl SessionHooks {
                 spec.clone()
             }
             None => AgentSpec {
-                tools: Some(parent_tools.to_vec()),
+                tools: self.effective_agent().and_then(|a| a.tools.clone()),
                 ..Default::default()
             },
         };

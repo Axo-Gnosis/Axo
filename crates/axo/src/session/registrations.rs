@@ -90,9 +90,18 @@ impl SessionHooks {
     /// writes land in the order the layers were stored.
     fn apply_registrations(&self, layers: &Layers) -> Vec<Diagnostic> {
         self.install_policies(layers.joined(|r| &r.tool_policies));
-        self.tools
-            .deferred
-            .set_loaders(layers.joined(|r| &r.tool_group_loaders));
+        let loaders = layers.joined(|r| &r.tool_group_loaders);
+        let has_loaders = !loaders.is_empty();
+        self.tools.deferred.set_loaders(loaders);
+        {
+            let mut base = self
+                .shape_base
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if base.tool_base.has_tool_group_loaders != has_loaders {
+                Arc::make_mut(&mut base.tool_base).has_tool_group_loaders = has_loaders;
+            }
+        }
         *self
             .spawn_hooks
             .lock()

@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use axo_ai::{DeviceCode, FileCredentialStore, LoginInteraction, LoginPrompt, LoginSelect};
 use axo_mcp::{
-    McpEvent, McpManager, McpManagerOptions, McpProtocolMode, McpServerConfig, McpServerPhase,
-    McpServerSource,
+    McpEvent, McpManager, McpManagerOptions, McpProtocolMode, McpScopeOptions, McpServerConfig,
+    McpServerPhase, McpServerSource, McpTarget,
 };
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -656,9 +656,11 @@ async fn scope_upgrade_on_403_requests_scope_union() {
     let mut saw_scope_upgrade = false;
     while let Ok(ev) = ev_rx.try_recv() {
         if let McpEvent::AuthRequired {
+            target,
             server,
             required_scope,
         } = ev
+            && target == McpTarget::Global
             && server == "srv"
             && required_scope.as_deref() == Some("write")
         {
@@ -760,5 +762,72 @@ async fn loopback_callback_survives_preconnect_and_rejects_stray_request() {
         .await
         .expect("loopback callback must survive idle preconnect + stray request");
     assert_eq!(st.phase, McpServerPhase::Ready);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn scope_oauth_login_and_logout_without_open_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let creds = Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
+    let (state, server) = start_mock_oauth_mcp(false, true).await;
+
+    std::fs::write(
+        proj.join(".mcp.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "hosted": {
+                    "url": server.url,
+                    "protocol": "auto"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mgr = new_oauth_manager(creds, None);
+    let mut scope_opts = McpScopeOptions::new("oauth-proj", &proj);
+    scope_opts.access = axo::ProjectAccess::Trust;
+    let scope = mgr.scope(scope_opts).await.unwrap();
+
+    let mut ev_rx = mgr.subscribe();
+    assert!(scope.connect("hosted").await.is_err());
+    assert_eq!(
+        scope.server_status("hosted").unwrap().phase,
+        McpServerPhase::NeedsAuth
+    );
+    let mut saw_scope_auth = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let McpEvent::AuthRequired { target, server, .. } = ev
+            && target == McpTarget::Scope("oauth-proj".into())
+            && server == "hosted"
+        {
+            saw_scope_auth = true;
+        }
+    }
+    assert!(
+        saw_scope_auth,
+        "scope OAuth 401 must emit AuthRequired targeting McpTarget::Scope"
+    );
+
+    // Login directly on the scope with zero open sessions.
+    let st = scope
+        .login("hosted", ScriptedLogin::loopback(&state.base_url))
+        .await
+        .unwrap();
+    assert_eq!(st.phase, McpServerPhase::Ready);
+    assert!(!scope.server_tools("hosted").is_empty());
+
+    // Logout on the scope clears stored token and resets phase to Cold.
+    scope.logout("hosted").await.unwrap();
+    assert_eq!(
+        scope.server_status("hosted").unwrap().phase,
+        McpServerPhase::Cold
+    );
+    assert!(scope.server_tools("hosted").is_empty());
+
+    scope.close().await;
     mgr.shutdown().await;
 }

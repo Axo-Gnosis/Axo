@@ -12,13 +12,13 @@ mod skills;
 mod stdio;
 mod tool;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axo::context::Diagnostic;
 use axo::exec::host::ProcessSupervisor;
-use axo::{EnvMap, Exposure, Session};
+use axo::{EnvMap, ExecEnv, Exposure, ProjectAccess, Session};
 use axo_ai::{CredentialStore, LoginInteraction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -26,7 +26,7 @@ use tokio::sync::broadcast;
 use crate::Error;
 use config::{McpConfig, McpDiagnostic, McpProblem, McpProtocolMode, McpServerSource};
 
-use pool::ManagerInner;
+use pool::{ManagerInner, TargetRef};
 
 /// Maps an [`McpProtocolMode`] to the corresponding `rmcp` client lifecycle mode.
 pub(crate) fn lifecycle_for_mode(mode: McpProtocolMode) -> rmcp::service::ClientLifecycleMode {
@@ -88,11 +88,58 @@ impl McpManagerOptions {
     }
 }
 
-/// Optional per-session MCP server overrides supplied to [`McpManager::attach_with`].
+/// Optional per-session MCP server overrides supplied to [`McpManager::attach_with`],
+/// [`McpScope::attach_with`], or [`McpManager::set_session_overrides`].
 #[derive(Debug, Clone, Default)]
 pub struct SessionMcpOverrides {
     pub servers: McpConfig,
+    /// Server names explicitly disabled for this session (overrides lower-precedence servers).
     pub disabled_servers: Vec<String>,
+    /// Server names explicitly enabled for this session (overrides lower-precedence
+    /// `enabled: false` or `disabled_servers` while preserving their original config and source;
+    /// never bypasses `ProjectAccess::Read` untrusted project servers).
+    pub enabled_servers: Vec<String>,
+}
+
+/// Construction options for an isolated workspace/project [`McpScope`] created by
+/// [`McpManager::scope`].
+pub struct McpScopeOptions {
+    /// Stable, non-empty key identifying this scope (unique among live scopes on the same
+    /// [`McpManager`]).
+    pub key: String,
+    /// Project directory used for `.mcp.json` / `mcp.json` discovery and local stdio working
+    /// directory.
+    pub cwd: PathBuf,
+    /// Project trust level governing `.mcp.json` admission (`Read` / `Trust` / `Ignore`).
+    pub access: ProjectAccess,
+    /// Whether `.mcp.json` / `mcp.json` discovery is enabled (mirrors `ProjectFiles::mcp`).
+    pub allow_project_mcp: bool,
+    /// Optional execution environment used to resolve project devshell variables when connecting
+    /// stdio servers directly on this scope without an open session.
+    pub exec: Option<Arc<dyn ExecEnv>>,
+}
+
+impl McpScopeOptions {
+    /// Creates scope options with safe defaults (`ProjectAccess::Read`, `allow_project_mcp: true`,
+    /// `exec: None`).
+    pub fn new(key: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            key: key.into(),
+            cwd: cwd.into(),
+            access: ProjectAccess::Read,
+            allow_project_mcp: true,
+            exec: None,
+        }
+    }
+}
+
+/// Target scope for an [`McpEvent`] or [`McpServerMemory`] entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
+pub enum McpTarget {
+    Global,
+    Scope(String),
+    Session(String),
 }
 
 /// Lifecycle phase of an MCP server.
@@ -149,7 +196,7 @@ pub struct McpToolSummary {
 #[serde(rename_all = "camelCase")]
 pub struct McpServerMemory {
     pub server: String,
-    pub session_id: Option<String>,
+    pub target: McpTarget,
     pub pss_bytes: Option<u64>,
 }
 
@@ -162,16 +209,24 @@ pub struct McpServerMemory {
     rename_all_fields = "camelCase"
 )]
 pub enum McpEvent {
-    ServerStatusChanged(McpServerStatus),
+    ServerStatusChanged {
+        target: McpTarget,
+        status: McpServerStatus,
+    },
     ToolsUpdated {
+        target: McpTarget,
         server: String,
         tool_count: usize,
     },
     AuthRequired {
+        target: McpTarget,
         server: String,
         required_scope: Option<String>,
     },
-    Diagnostic(McpDiagnostic),
+    Diagnostic {
+        target: McpTarget,
+        diagnostic: McpDiagnostic,
+    },
 }
 
 /// Host-owned MCP client manager that attaches external MCP servers to `axo` sessions via
@@ -205,6 +260,22 @@ impl McpManager {
         self.inner.remove_source(source).await;
     }
 
+    /// Creates an isolated workspace/project [`McpScope`] backed by this manager, discovering
+    /// `.mcp.json` / `mcp.json` off-lock and loading disk catalog caches without starting any
+    /// server processes.
+    pub async fn scope(&self, options: McpScopeOptions) -> Result<McpScope, Error> {
+        let key = options.key.clone();
+        let cwd = options.cwd.clone();
+        self.inner.create_scope(options).await?;
+        Ok(McpScope {
+            handle: Arc::new(ScopeHandle {
+                inner: Arc::clone(&self.inner),
+                key,
+                cwd,
+            }),
+        })
+    }
+
     /// Attaches this manager to `session` (call on `create_session`, `open_session`, and `fork`).
     pub async fn attach(&self, session: &Arc<Session>) -> Result<Vec<Diagnostic>, Error> {
         self.attach_with(session, SessionMcpOverrides::default())
@@ -217,7 +288,29 @@ impl McpManager {
         session: &Arc<Session>,
         overrides: SessionMcpOverrides,
     ) -> Result<Vec<Diagnostic>, Error> {
-        self.inner.attach_session(session, overrides).await
+        self.inner.attach_session(session, None, overrides).await
+    }
+
+    /// Updates per-session MCP overrides on an already-attached session without re-discovering
+    /// `.mcp.json`, rebuilding its static prompt section, or restarting its watcher.
+    pub async fn set_session_overrides(
+        &self,
+        session_id: &str,
+        overrides: SessionMcpOverrides,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        self.inner
+            .set_session_overrides(session_id, overrides)
+            .await
+    }
+
+    /// Re-discovers `.mcp.json` / `mcp.json` on disk for an attached session (or for its owning
+    /// [`McpScope`] when attached through a scope) and reconciles live without rebuilding static
+    /// prompt sections.
+    pub async fn reload_session_project(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        self.inner.reload_session_project(session_id).await
     }
 
     /// Detaches a session by id, removing its `"mcp"` layer and closing its per-session servers.
@@ -232,13 +325,17 @@ impl McpManager {
         session_id: Option<&str>,
         server: &str,
     ) -> Result<McpServerStatus, Error> {
-        self.inner.connect_server(session_id, server).await
+        self.inner
+            .connect_server(TargetRef::from_session_opt(session_id), server)
+            .await
     }
 
     /// Disconnects live connection(s) for `server` in `session_id` (or matching the global
     /// configuration when `None`).
     pub async fn disconnect(&self, session_id: Option<&str>, server: &str) -> Result<(), Error> {
-        self.inner.disconnect_server(session_id, server).await
+        self.inner
+            .disconnect_server(TargetRef::from_session_opt(session_id), server)
+            .await
     }
 
     /// Disconnects and reconnects `server` in `session_id` (or globally when `None`),
@@ -248,8 +345,9 @@ impl McpManager {
         session_id: Option<&str>,
         server: &str,
     ) -> Result<McpServerStatus, Error> {
-        let _ = self.inner.disconnect_server(session_id, server).await;
-        self.inner.refresh_server(session_id, server).await
+        let target = TargetRef::from_session_opt(session_id);
+        let _ = self.inner.disconnect_server(target, server).await;
+        self.inner.refresh_server(target, server).await
     }
 
     /// Reconnects every enabled server in `session_id` (or globally when `None`) concurrently.
@@ -257,7 +355,8 @@ impl McpManager {
         &self,
         session_id: Option<&str>,
     ) -> Vec<(String, Result<McpServerStatus, Error>)> {
-        let names = self.inner.active_server_names(session_id);
+        let target = TargetRef::from_session_opt(session_id);
+        let names = self.inner.active_server_names(target);
         futures::future::join_all(names.into_iter().map(|name| async move {
             let res = self.reconnect(session_id, &name).await;
             (name, res)
@@ -272,7 +371,9 @@ impl McpManager {
         session_id: Option<&str>,
         server: &str,
     ) -> Result<McpServerStatus, Error> {
-        self.inner.refresh_server(session_id, server).await
+        self.inner
+            .refresh_server(TargetRef::from_session_opt(session_id), server)
+            .await
     }
 
     /// Runs interactive OAuth 2.1 sign-in (or 403 `insufficient_scope` upgrade) for a remote
@@ -284,14 +385,16 @@ impl McpManager {
         interaction: Arc<dyn LoginInteraction>,
     ) -> Result<McpServerStatus, Error> {
         self.inner
-            .login_server(session_id, server, interaction)
+            .login_server(TargetRef::from_session_opt(session_id), server, interaction)
             .await
     }
 
     /// Signs out of a remote HTTP MCP server, clearing stored OAuth tokens, disk catalog cache,
     /// and live connections.
     pub async fn logout(&self, session_id: Option<&str>, server: &str) -> Result<(), Error> {
-        self.inner.logout_server(session_id, server).await
+        self.inner
+            .logout_server(TargetRef::from_session_opt(session_id), server)
+            .await
     }
 
     /// Stops all live MCP connections and background tasks cleanly.
@@ -311,19 +414,22 @@ impl McpManager {
 
     /// Snapshot of one server's status in `session_id` (or globally when `None`).
     pub fn server_status(&self, session_id: Option<&str>, server: &str) -> Option<McpServerStatus> {
-        self.inner.server_status(session_id, server)
+        self.inner
+            .server_status(TargetRef::from_session_opt(session_id), server)
     }
 
     /// Normalized tool summaries currently registered for `server` in `session_id` (or globally
     /// when `None`).
     pub fn server_tools(&self, session_id: Option<&str>, server: &str) -> Vec<McpToolSummary> {
-        self.inner.server_tools(session_id, server)
+        self.inner
+            .server_tools(TargetRef::from_session_opt(session_id), server)
     }
 
     /// Bounded stderr tail captured from a local stdio server in `session_id` (or globally when
     /// `None`).
     pub fn server_stderr(&self, session_id: Option<&str>, server: &str) -> Vec<String> {
-        self.inner.server_stderr(session_id, server)
+        self.inner
+            .server_stderr(TargetRef::from_session_opt(session_id), server)
     }
 
     /// Manager-wide diagnostics.
@@ -347,6 +453,229 @@ impl McpManager {
     }
 }
 
+struct ScopeHandle {
+    inner: Arc<ManagerInner>,
+    key: String,
+    cwd: PathBuf,
+}
+
+impl Drop for ScopeHandle {
+    fn drop(&mut self) {
+        let inner = Arc::clone(&self.inner);
+        let key = self.key.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                inner.close_scope(&key).await;
+            });
+        } else {
+            inner.close_scope_sync(&key);
+        }
+    }
+}
+
+/// An isolated workspace/project MCP scope backed by an [`McpManager`] (mirroring
+/// `axo_extensions::ExtensionScope`).
+///
+/// Holds scoped server sources (such as project-extension `mcpServers`), owns `.mcp.json` /
+/// `mcp.json` discovery and live reloads for its folder, supports inspecting, test-connecting,
+/// and OAuth sign-in/out before any session exists, and attaches sessions into the scope.
+///
+/// Cloning shares the same scope; dropping the last clone closes scope-exclusive connections
+/// asynchronously. Call [`Self::close`] to await teardown deterministically.
+#[derive(Clone)]
+pub struct McpScope {
+    handle: Arc<ScopeHandle>,
+}
+
+impl McpScope {
+    /// The unique key supplied in [`McpScopeOptions::key`].
+    pub fn key(&self) -> &str {
+        &self.handle.key
+    }
+
+    /// The project working directory supplied in [`McpScopeOptions::cwd`].
+    pub fn cwd(&self) -> &Path {
+        &self.handle.cwd
+    }
+
+    /// Replaces the server configuration for `source` in this scope only (e.g. a project
+    /// extension's `McpServerSource::Extension(id)`), keeping strict precedence below `User` and
+    /// `.mcp.json` and updating this scope and every session attached to it live.
+    pub async fn set_servers(
+        &self,
+        source: McpServerSource,
+        config: McpConfig,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        self.handle
+            .inner
+            .set_scope_servers(&self.handle.key, source, config)
+            .await
+    }
+
+    /// Removes a previously registered scoped server source and reconciles this scope and its
+    /// attached sessions.
+    pub async fn remove_source(&self, source: &McpServerSource) -> Result<(), Error> {
+        self.handle
+            .inner
+            .remove_scope_source(&self.handle.key, source)
+            .await
+    }
+
+    /// Re-discovers `.mcp.json` / `mcp.json` from disk for this scope and reconciles this scope
+    /// and every open session attached to it without rebuilding static prompt sections.
+    pub async fn reload_project(&self) -> Result<Vec<McpDiagnostic>, Error> {
+        self.handle
+            .inner
+            .reload_scope_project(&self.handle.key, None, None)
+            .await
+    }
+
+    /// Updates this scope's [`ProjectAccess`] trust level (e.g. promoting `Read` to `Trust`),
+    /// re-discovers `.mcp.json`, and reconciles this scope and its open sessions live.
+    pub async fn set_project_access(
+        &self,
+        access: ProjectAccess,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        self.handle
+            .inner
+            .reload_scope_project(&self.handle.key, Some(access), None)
+            .await
+    }
+
+    /// Updates whether `.mcp.json` / `mcp.json` discovery is enabled for this scope,
+    /// re-discovers, and reconciles this scope and its open sessions live.
+    pub async fn set_allow_project_mcp(
+        &self,
+        allow_project_mcp: bool,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        self.handle
+            .inner
+            .reload_scope_project(&self.handle.key, None, Some(allow_project_mcp))
+            .await
+    }
+
+    /// Attaches `session` to this scope so it inherits this scope's `.mcp.json` and scoped
+    /// sources (and receives live updates when either changes).
+    pub async fn attach(&self, session: &Arc<Session>) -> Result<Vec<Diagnostic>, Error> {
+        self.attach_with(session, SessionMcpOverrides::default())
+            .await
+    }
+
+    /// Attaches `session` to this scope with optional session-specific overrides.
+    pub async fn attach_with(
+        &self,
+        session: &Arc<Session>,
+        overrides: SessionMcpOverrides,
+    ) -> Result<Vec<Diagnostic>, Error> {
+        self.handle
+            .inner
+            .attach_session(session, Some(&self.handle.key), overrides)
+            .await
+    }
+
+    /// Connects (or ensures connected) `server` in this scope and ensures its catalog is loaded.
+    pub async fn connect(&self, server: &str) -> Result<McpServerStatus, Error> {
+        self.handle
+            .inner
+            .connect_server(TargetRef::Scope(&self.handle.key), server)
+            .await
+    }
+
+    /// Disconnects live connection(s) for `server` in this scope.
+    pub async fn disconnect(&self, server: &str) -> Result<(), Error> {
+        self.handle
+            .inner
+            .disconnect_server(TargetRef::Scope(&self.handle.key), server)
+            .await
+    }
+
+    /// Disconnects and reconnects `server` in this scope, refreshing its catalog.
+    pub async fn reconnect(&self, server: &str) -> Result<McpServerStatus, Error> {
+        let target = TargetRef::Scope(&self.handle.key);
+        let _ = self.handle.inner.disconnect_server(target, server).await;
+        self.handle.inner.refresh_server(target, server).await
+    }
+
+    /// Reconnects every enabled server in this scope concurrently.
+    pub async fn reconnect_all(&self) -> Vec<(String, Result<McpServerStatus, Error>)> {
+        let target = TargetRef::Scope(&self.handle.key);
+        let names = self.handle.inner.active_server_names(target);
+        futures::future::join_all(names.into_iter().map(|name| async move {
+            let res = self.reconnect(&name).await;
+            (name, res)
+        }))
+        .await
+    }
+
+    /// Re-fetches tools/resources/prompts/skills for `server` in this scope and updates disk
+    /// cache + affected sessions.
+    pub async fn refresh(&self, server: &str) -> Result<McpServerStatus, Error> {
+        self.handle
+            .inner
+            .refresh_server(TargetRef::Scope(&self.handle.key), server)
+            .await
+    }
+
+    /// Runs interactive OAuth 2.1 sign-in (or 403 `insufficient_scope` upgrade) for a remote
+    /// HTTP MCP server in this scope without requiring an open session.
+    pub async fn login(
+        &self,
+        server: &str,
+        interaction: Arc<dyn LoginInteraction>,
+    ) -> Result<McpServerStatus, Error> {
+        self.handle
+            .inner
+            .login_server(TargetRef::Scope(&self.handle.key), server, interaction)
+            .await
+    }
+
+    /// Signs out of a remote HTTP MCP server in this scope, clearing stored OAuth tokens, disk
+    /// catalog cache, and live connections.
+    pub async fn logout(&self, server: &str) -> Result<(), Error> {
+        self.handle
+            .inner
+            .logout_server(TargetRef::Scope(&self.handle.key), server)
+            .await
+    }
+
+    /// Explicitly closes this scope, tearing down scope-exclusive connections and removing the
+    /// scope from the manager.
+    pub async fn close(&self) {
+        self.handle.inner.close_scope(&self.handle.key).await;
+    }
+
+    /// Snapshot of this scope's effective servers (global + scoped sources + `.mcp.json`).
+    pub fn servers(&self) -> Vec<McpServerStatus> {
+        self.handle.inner.scope_servers(&self.handle.key)
+    }
+
+    /// Snapshot of one server's status in this scope.
+    pub fn server_status(&self, server: &str) -> Option<McpServerStatus> {
+        self.handle
+            .inner
+            .server_status(TargetRef::Scope(&self.handle.key), server)
+    }
+
+    /// Normalized tool summaries currently registered for `server` in this scope.
+    pub fn server_tools(&self, server: &str) -> Vec<McpToolSummary> {
+        self.handle
+            .inner
+            .server_tools(TargetRef::Scope(&self.handle.key), server)
+    }
+
+    /// Bounded stderr tail captured from a local stdio server in this scope.
+    pub fn server_stderr(&self, server: &str) -> Vec<String> {
+        self.handle
+            .inner
+            .server_stderr(TargetRef::Scope(&self.handle.key), server)
+    }
+
+    /// Diagnostics produced for this scope (`.mcp.json` parsing, shadowing, schema issues).
+    pub fn diagnostics(&self) -> Vec<McpDiagnostic> {
+        self.handle.inner.scope_diagnostics(&self.handle.key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -356,16 +685,21 @@ mod tests {
     #[test]
     fn mcp_event_serializes_camel_case_fields() {
         let ev_tools = serde_json::to_value(McpEvent::ToolsUpdated {
+            target: McpTarget::Scope("proj".into()),
             server: "s".into(),
             tool_count: 3,
         })
         .unwrap();
         assert_eq!(ev_tools["value"]["toolCount"], json!(3));
+        assert_eq!(ev_tools["value"]["target"]["kind"], json!("scope"));
+        assert_eq!(ev_tools["value"]["target"]["id"], json!("proj"));
         let ev_auth = serde_json::to_value(McpEvent::AuthRequired {
+            target: McpTarget::Global,
             server: "s".into(),
             required_scope: Some("read".into()),
         })
         .unwrap();
         assert_eq!(ev_auth["value"]["requiredScope"], json!("read"));
+        assert_eq!(ev_auth["value"]["target"]["kind"], json!("global"));
     }
 }

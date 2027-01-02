@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use axo::context::Diagnostic;
 use axo::{
-    Exposure, HostDelivery, HostMessage, Registrations, SchemeContext, Session, SessionEvent,
-    ToolGroupLoader,
+    Exposure, HostDelivery, HostMessage, ProjectAccess, Registrations, SchemeContext, Session,
+    SessionEvent, ToolGroupLoader,
 };
 use axo_agent::{ExecutionMode, ToolError};
 use futures::future::join_all;
@@ -27,11 +27,11 @@ use super::super::prompts::build_prompt_commands;
 use super::super::resources::McpScheme;
 use super::super::skills::build_mcp_skills;
 use super::super::tool::build_host_tools;
-use super::super::{McpEvent, McpServerPhase, SessionMcpOverrides};
+use super::super::{McpEvent, McpScopeOptions, McpServerPhase, McpTarget, SessionMcpOverrides};
 use super::ManagerInner;
 use super::state::{
     AttachedSession, ConfiguredServer, EffectiveServer, ManagedConnection, ManagerState,
-    ServerRecord,
+    ProjectScope, ServerRecord, TargetRef,
 };
 
 /// Maximum characters kept from a single server's `instructions` in the static `<mcp>` section.
@@ -78,72 +78,135 @@ pub(super) fn normalize_filtered_tools(
     normalize_catalog_tools(server_name, config.exposure, slice, used_names)
 }
 
-/// Collects ordered configuration layers for global (`session_id: None`) or session scope,
-/// folding `overrides.disabled_servers` into the `Session(sid)` layer even when
-/// `overrides.servers` is empty.
+/// One input configuration layer with whether it came from a workspace/session scope
+/// (breaking ties ahead of manager-global sources at the same precedence rank).
+pub(super) struct LayerInput {
+    pub(super) source: McpServerSource,
+    pub(super) config: McpConfig,
+    pub(super) scoped: bool,
+}
+
+/// Collects ordered configuration layers and session-level opt-in `enabled_servers` for global,
+/// workspace-scope, or session targets.
 pub(super) fn collect_layers(
-    sources: &IndexMap<McpServerSource, McpConfig>,
+    global_sources: &IndexMap<McpServerSource, McpConfig>,
+    scope: Option<&ProjectScope>,
+    unscoped_project: Option<(Option<&McpServerSource>, &McpConfig)>,
     session_id: Option<&str>,
-    project: Option<(Option<&McpServerSource>, &McpConfig)>,
     overrides: Option<&SessionMcpOverrides>,
-) -> Vec<(McpServerSource, McpConfig)> {
-    let mut layers: Vec<(McpServerSource, McpConfig)> = sources
+) -> (Vec<LayerInput>, HashSet<String>) {
+    let mut layers: Vec<LayerInput> = global_sources
         .iter()
-        .map(|(s, c)| (s.clone(), c.clone()))
+        .map(|(s, c)| LayerInput {
+            source: s.clone(),
+            config: c.clone(),
+            scoped: false,
+        })
         .collect();
-    if let Some(sid) = session_id {
-        if let Some((Some(proj_src), proj_cfg)) = project
-            && !proj_cfg.mcp_servers.is_empty()
-        {
-            layers.push((proj_src.clone(), proj_cfg.clone()));
+
+    if let Some(sc) = scope {
+        for (s, c) in &sc.sources {
+            layers.push(LayerInput {
+                source: s.clone(),
+                config: c.clone(),
+                scoped: true,
+            });
         }
-        if let Some(ov) = overrides
-            && (!ov.servers.mcp_servers.is_empty()
-                || !ov.servers.disabled_servers.is_empty()
-                || !ov.disabled_servers.is_empty())
+        if let Some(proj_src) = &sc.project_source
+            && !sc.project_config.mcp_servers.is_empty()
+        {
+            layers.push(LayerInput {
+                source: proj_src.clone(),
+                config: sc.project_config.clone(),
+                scoped: true,
+            });
+        }
+    } else if let Some((Some(proj_src), proj_cfg)) = unscoped_project
+        && !proj_cfg.mcp_servers.is_empty()
+    {
+        layers.push(LayerInput {
+            source: proj_src.clone(),
+            config: proj_cfg.clone(),
+            scoped: true,
+        });
+    }
+
+    let mut session_enabled = HashSet::new();
+    if let Some(sid) = session_id
+        && let Some(ov) = overrides
+    {
+        if !ov.servers.mcp_servers.is_empty()
+            || !ov.servers.disabled_servers.is_empty()
+            || !ov.disabled_servers.is_empty()
         {
             let mut session_cfg = ov.servers.clone();
             session_cfg
                 .disabled_servers
                 .extend(ov.disabled_servers.iter().cloned());
-            layers.push((McpServerSource::Session(sid.to_owned()), session_cfg));
+            layers.push(LayerInput {
+                source: McpServerSource::Session(sid.to_owned()),
+                config: session_cfg,
+                scoped: true,
+            });
+        }
+        session_enabled.extend(ov.enabled_servers.iter().cloned());
+        // Session-level explicit disables always take precedence over `enabled_servers`.
+        for name in &ov.disabled_servers {
+            session_enabled.remove(name);
+        }
+        for name in &ov.servers.disabled_servers {
+            session_enabled.remove(name);
         }
     }
-    layers
+
+    (layers, session_enabled)
 }
 
 /// Resolves a layer list into `(enabled, disabled_by, diagnostics)` obeying strict precedence
-/// (`Session > User > Project > Host > Extension`), where a higher-precedence `enabled: false`
-/// shadows any lower-precedence `enabled: true`.
+/// (`Session > User > Project > Host > Extension`, with scoped sources beating global sources at
+/// the same rank). A higher-precedence `enabled: false` or `disabled_servers` entry shadows lower
+/// layers, while `session_enabled` opts a session into lower-rank disabled servers while
+/// preserving their original config and source.
 fn merge_layers(
-    mut layers: Vec<(McpServerSource, McpConfig)>,
+    mut layers: Vec<LayerInput>,
+    session_enabled: &HashSet<String>,
 ) -> (
     IndexMap<String, EffectiveServer>,
     IndexMap<String, McpServerSource>,
     Vec<McpDiagnostic>,
 ) {
-    layers.sort_by_key(|(src, _)| src.rank());
+    layers.sort_by_key(|layer| (layer.source.rank(), !layer.scoped));
 
     let mut disabled_by: IndexMap<String, McpServerSource> = IndexMap::new();
-    for (src, cfg) in &layers {
-        // Host/User/Session disabled_servers apply; project config cannot disable user servers.
+    let mut resolved: IndexMap<String, EffectiveServer> = IndexMap::new();
+    let mut diagnostics = Vec::new();
+
+    for layer in layers {
+        let src = layer.source;
+        let cfg = layer.config;
+        let is_session = matches!(src, McpServerSource::Session(_));
+
+        // Host/User/Session disabled_servers apply at this layer's precedence rank; project
+        // configs cannot disable user servers, and lower layers cannot disable servers already
+        // resolved by a higher layer or explicitly opted in via `session_enabled`.
         if matches!(
             src,
             McpServerSource::User | McpServerSource::Host(_) | McpServerSource::Session(_)
         ) {
             for name in &cfg.disabled_servers {
+                if resolved.contains_key(name) {
+                    continue;
+                }
+                if !is_session && session_enabled.contains(name) {
+                    continue;
+                }
                 disabled_by
                     .entry(name.clone())
                     .or_insert_with(|| src.clone());
             }
         }
-    }
 
-    let mut resolved: IndexMap<String, EffectiveServer> = IndexMap::new();
-    let mut diagnostics = Vec::new();
-
-    for (src, cfg) in layers {
-        for (name, server) in cfg.mcp_servers {
+        for (name, mut server) in cfg.mcp_servers {
             if let Err(msg) = validate_server_config(&name, &server) {
                 diagnostics.push(McpDiagnostic {
                     server: Some(name),
@@ -170,9 +233,13 @@ fn merge_layers(
                 continue;
             }
             if !server.enabled {
-                // Record as disabled so lower-precedence layers with `enabled: true` are shadowed.
-                disabled_by.insert(name, src.clone());
-                continue;
+                if !is_session && session_enabled.contains(&name) {
+                    server.enabled = true;
+                } else {
+                    // Record as disabled so lower-precedence layers with `enabled: true` are shadowed.
+                    disabled_by.insert(name, src.clone());
+                    continue;
+                }
             }
             resolved.insert(
                 name,
@@ -185,6 +252,26 @@ fn merge_layers(
     }
 
     (resolved, disabled_by, diagnostics)
+}
+
+/// Computes `ServerStatusChanged` events for any server whose status changed between `prev` and
+/// `next`.
+fn diff_record_statuses(
+    target: &McpTarget,
+    prev: &IndexMap<String, ServerRecord>,
+    next: &IndexMap<String, ServerRecord>,
+) -> Vec<McpEvent> {
+    let mut events = Vec::new();
+    for (name, rec) in next {
+        let next_status = rec.status();
+        if prev.get(name).is_none_or(|p| p.status() != next_status) {
+            events.push(McpEvent::ServerStatusChanged {
+                target: target.clone(),
+                status: next_status,
+            });
+        }
+    }
+    events
 }
 
 /// Pure off-lock record builder executed on `spawn_blocking`: loads disk caches and validates
@@ -362,17 +449,28 @@ fn build_static_mcp_section(records: &IndexMap<String, ServerRecord>) -> Option<
 }
 
 /// Removes any live connection in `state.connections` that is no longer referenced by an enabled
-/// global or session record with the matching `config_digest`.
+/// global, scope, or session record with the matching `config_digest`.
 fn evict_orphaned_connections(state: &mut ManagerState) -> Vec<Arc<ManagedConnection>> {
     let mut valid_pooled: HashSet<(&str, &str)> = HashSet::new();
-    let mut valid_session: HashSet<(Option<&str>, &str, &str)> = HashSet::new();
+    let mut valid_owned: HashSet<(TargetRef<'_>, &str, &str)> = HashSet::new();
 
     for rec in state.global_records.values() {
         if let Some(cfg) = &rec.configured {
             let name = rec.name.as_str();
             let dig = cfg.config_digest.as_str();
             valid_pooled.insert((name, dig));
-            valid_session.insert((None, name, dig));
+            valid_owned.insert((TargetRef::Global, name, dig));
+        }
+    }
+    for (key, scope) in &state.scopes {
+        let key_str = key.as_str();
+        for rec in scope.records.values() {
+            if let Some(cfg) = &rec.configured {
+                let name = rec.name.as_str();
+                let dig = cfg.config_digest.as_str();
+                valid_pooled.insert((name, dig));
+                valid_owned.insert((TargetRef::Scope(key_str), name, dig));
+            }
         }
     }
     for (sid, attached) in &state.sessions {
@@ -382,7 +480,7 @@ fn evict_orphaned_connections(state: &mut ManagerState) -> Vec<Arc<ManagedConnec
                 let name = rec.name.as_str();
                 let dig = cfg.config_digest.as_str();
                 valid_pooled.insert((name, dig));
-                valid_session.insert((Some(sid_str), name, dig));
+                valid_owned.insert((TargetRef::Session(sid_str), name, dig));
             }
         }
     }
@@ -396,14 +494,15 @@ fn evict_orphaned_connections(state: &mut ManagerState) -> Vec<Arc<ManagedConnec
             if conn.is_pooled() {
                 !valid_pooled.contains(&(name, dig))
             } else {
-                !valid_session.contains(&(conn.owner_session(), name, dig))
+                conn.owner_target()
+                    .is_none_or(|t| !valid_owned.contains(&(t, name, dig)))
             }
         })
         .map(|(k, _)| k.clone())
         .collect();
 
     drop(valid_pooled);
-    drop(valid_session);
+    drop(valid_owned);
 
     if stale_keys.is_empty() {
         return Vec::new();
@@ -412,34 +511,57 @@ fn evict_orphaned_connections(state: &mut ManagerState) -> Vec<Arc<ManagedConnec
 }
 
 /// Lazy `ToolGroupLoader` installed on the `"mcp"` session layer so `read("tool://<server>/")`
-/// connects a `Cold` server on demand and populates its tools in a single tool call.
+/// connects a `Cold` server on demand and populates its tools in a single tool call—both on the
+/// root session and on child sessions spawned from it.
 struct McpToolGroupLoader {
     manager: Weak<ManagerInner>,
+    session_id: Arc<str>,
 }
 
 #[async_trait::async_trait]
 impl ToolGroupLoader for McpToolGroupLoader {
-    async fn load_group(&self, group: &str, cx: &SchemeContext) -> Result<bool, ToolError> {
+    async fn load_group(&self, group: &str, _cx: &SchemeContext) -> Result<bool, ToolError> {
         let Some(mgr) = self.manager.upgrade() else {
             return Ok(false);
         };
-        let should_load = mgr
-            .lock_state()
-            .record(Some(&cx.session_id), group)
-            .is_some_and(|rec| rec.is_active() && rec.normalized_tools.is_empty());
-        if !should_load {
+        let (is_active, needs_connect) = {
+            let state = mgr.lock_state();
+            match state.record(TargetRef::Session(&self.session_id), group) {
+                Some(rec) if rec.is_active() => (true, rec.catalog.is_none()),
+                _ => (false, false),
+            }
+        };
+        if !is_active {
             return Ok(false);
         }
-        mgr.connect_server(Some(&cx.session_id), group)
-            .await
-            .map_err(|err| ToolError(err.to_string()))?;
+        if needs_connect {
+            mgr.connect_server(TargetRef::Session(&self.session_id), group)
+                .await
+                .map_err(|err| ToolError(err.to_string()))?;
+        }
         Ok(true)
     }
 }
 
+struct RebuiltScope {
+    records: IndexMap<String, ServerRecord>,
+    diagnostics: Vec<McpDiagnostic>,
+    changed: Vec<String>,
+}
+
+struct ScopeRebuildSnapshot {
+    key: String,
+    layers: Vec<LayerInput>,
+    prev_records: IndexMap<String, ServerRecord>,
+    project_source: Option<McpServerSource>,
+    untrusted_servers: Vec<String>,
+}
+
 struct SessionRebuildSnapshot {
     sid: String,
-    layers: Vec<(McpServerSource, McpConfig)>,
+    scope_key: Option<String>,
+    layers: Vec<LayerInput>,
+    session_enabled: HashSet<String>,
     prev_records: IndexMap<String, ServerRecord>,
     project_source: Option<McpServerSource>,
     untrusted_servers: Vec<String>,
@@ -460,75 +582,162 @@ impl ManagerInner {
         let _ = self.reconcile_after_source_change().await;
     }
 
-    /// Reconciles global records and every attached session in a batched pass (2 mutex locks + 1
-    /// `spawn_blocking`, zero per-session `global_records` clones), tears down orphaned
-    /// connections off-lock, prunes stale locks, and syncs all attached sessions.
+    /// Reconciles global records, all scopes, and every attached session in a batched pass
+    /// (2 mutex locks + 1 `spawn_blocking`), tears down orphaned connections off-lock, emits
+    /// status/diagnostic events, prunes stale locks, and syncs all attached sessions.
     pub(crate) async fn reconcile_after_source_change(self: &Arc<Self>) -> Vec<McpDiagnostic> {
-        let (global_layers, prev_global, session_snapshots) = {
+        let (global_layers, prev_global, scope_snapshots, session_snapshots) = {
             let state = self.lock_state();
-            let global_layers = collect_layers(&state.sources, None, None, None);
+            let (global_layers, _) = collect_layers(&state.sources, None, None, None, None);
             let prev_global = state.global_records.clone();
+            let scopes: Vec<ScopeRebuildSnapshot> = state
+                .scopes
+                .iter()
+                .map(|(key, sc)| {
+                    let (layers, _) = collect_layers(&state.sources, Some(sc), None, None, None);
+                    ScopeRebuildSnapshot {
+                        key: key.clone(),
+                        layers,
+                        prev_records: sc.records.clone(),
+                        project_source: sc.project_source.clone(),
+                        untrusted_servers: sc.untrusted_servers.clone(),
+                    }
+                })
+                .collect();
             let snapshots: Vec<SessionRebuildSnapshot> = state
                 .sessions
                 .iter()
-                .map(|(sid, attached)| SessionRebuildSnapshot {
-                    sid: sid.clone(),
-                    layers: collect_layers(
+                .map(|(sid, attached)| {
+                    let sc = attached
+                        .scope_key
+                        .as_deref()
+                        .and_then(|k| state.scopes.get(k));
+                    let (layers, session_enabled) = collect_layers(
                         &state.sources,
-                        Some(sid),
+                        sc,
                         Some((attached.project_source.as_ref(), &attached.project_config)),
+                        Some(sid),
                         Some(&attached.overrides),
-                    ),
-                    prev_records: attached.records.clone(),
-                    project_source: attached.project_source.clone(),
-                    untrusted_servers: attached.untrusted_servers.clone(),
+                    );
+                    let (project_source, untrusted_servers) = match sc {
+                        Some(sc) => (sc.project_source.clone(), sc.untrusted_servers.clone()),
+                        None => (
+                            attached.project_source.clone(),
+                            attached.untrusted_servers.clone(),
+                        ),
+                    };
+                    SessionRebuildSnapshot {
+                        sid: sid.clone(),
+                        scope_key: attached.scope_key.clone(),
+                        layers,
+                        session_enabled,
+                        prev_records: attached.records.clone(),
+                        project_source,
+                        untrusted_servers,
+                    }
                 })
                 .collect();
-            (global_layers, prev_global, snapshots)
+            (global_layers, prev_global, scopes, snapshots)
         };
 
         let cache = self.cache.clone();
-        let (new_global, global_diags, rebuilt_sessions) = tokio::task::spawn_blocking(move || {
-            let (global_eff, global_disabled, mut global_diags) = merge_layers(global_layers);
-            let (new_global, schema_diags, _) = build_records_blocking(
-                &prev_global,
-                None,
-                &global_eff,
-                &global_disabled,
-                None,
-                cache.as_ref(),
-            );
-            global_diags.extend(schema_diags);
-
-            let mut rebuilt = Vec::with_capacity(session_snapshots.len());
-            for snap in session_snapshots {
-                let (eff, disabled, _) = merge_layers(snap.layers);
-                let untrusted_pair = snap
-                    .project_source
-                    .as_ref()
-                    .map(|s| (s, snap.untrusted_servers.as_slice()));
-                let (new_rec, _, changed) = build_records_blocking(
-                    &snap.prev_records,
-                    Some(&new_global),
-                    &eff,
-                    &disabled,
-                    untrusted_pair,
+        let (new_global, global_diags, rebuilt_scopes, rebuilt_sessions) =
+            tokio::task::spawn_blocking(move || {
+                let empty_enabled = HashSet::new();
+                let (global_eff, global_disabled, mut global_diags) =
+                    merge_layers(global_layers, &empty_enabled);
+                let (new_global, schema_diags, _) = build_records_blocking(
+                    &prev_global,
+                    None,
+                    &global_eff,
+                    &global_disabled,
+                    None,
                     cache.as_ref(),
                 );
-                rebuilt.push((snap.sid, new_rec, changed));
-            }
+                global_diags.extend(schema_diags);
 
-            (new_global, global_diags, rebuilt)
-        })
-        .await
-        .unwrap_or_default();
+                let mut rebuilt_scopes: IndexMap<String, RebuiltScope> =
+                    IndexMap::with_capacity(scope_snapshots.len());
+                for snap in scope_snapshots {
+                    let (eff, disabled, mut diags) = merge_layers(snap.layers, &empty_enabled);
+                    let untrusted_pair = snap
+                        .project_source
+                        .as_ref()
+                        .map(|s| (s, snap.untrusted_servers.as_slice()));
+                    let (new_rec, schema_diags, changed) = build_records_blocking(
+                        &snap.prev_records,
+                        Some(&new_global),
+                        &eff,
+                        &disabled,
+                        untrusted_pair,
+                        cache.as_ref(),
+                    );
+                    diags.extend(schema_diags);
+                    rebuilt_scopes.insert(
+                        snap.key,
+                        RebuiltScope {
+                            records: new_rec,
+                            diagnostics: diags,
+                            changed,
+                        },
+                    );
+                }
 
-        let (to_close, session_ids) = {
+                let mut rebuilt = Vec::with_capacity(session_snapshots.len());
+                for snap in session_snapshots {
+                    let (eff, disabled, _) = merge_layers(snap.layers, &snap.session_enabled);
+                    let untrusted_pair = snap
+                        .project_source
+                        .as_ref()
+                        .map(|s| (s, snap.untrusted_servers.as_slice()));
+                    let warm = snap
+                        .scope_key
+                        .as_deref()
+                        .and_then(|k| rebuilt_scopes.get(k).map(|s| &s.records))
+                        .unwrap_or(&new_global);
+                    let (new_rec, _, changed) = build_records_blocking(
+                        &snap.prev_records,
+                        Some(warm),
+                        &eff,
+                        &disabled,
+                        untrusted_pair,
+                        cache.as_ref(),
+                    );
+                    rebuilt.push((snap.sid, new_rec, changed));
+                }
+
+                (new_global, global_diags, rebuilt_scopes, rebuilt)
+            })
+            .await
+            .unwrap_or_default();
+
+        let (to_close, session_ids, status_events) = {
             let mut state = self.lock_state();
+            let mut events =
+                diff_record_statuses(&McpTarget::Global, &state.global_records, &new_global);
             state.global_records = new_global;
             state.diagnostics = global_diags.clone();
+            for (key, rebuilt) in rebuilt_scopes {
+                if let Some(scope) = state.scopes.get_mut(&key) {
+                    events.extend(diff_record_statuses(
+                        &McpTarget::Scope(key.clone()),
+                        &scope.records,
+                        &rebuilt.records,
+                    ));
+                    scope.records = rebuilt.records;
+                    scope.diagnostics = rebuilt.diagnostics;
+                    if !rebuilt.changed.is_empty() {
+                        scope.resolved_env_cache = None;
+                    }
+                }
+            }
             for (sid, new_rec, changed) in rebuilt_sessions {
                 if let Some(attached) = state.sessions.get_mut(&sid) {
+                    events.extend(diff_record_statuses(
+                        &McpTarget::Session(sid.clone()),
+                        &attached.records,
+                        &new_rec,
+                    ));
                     attached.records = new_rec;
                     if !changed.is_empty() {
                         attached.resolved_env_cache = None;
@@ -541,7 +750,7 @@ impl ManagerInner {
             let evicted = evict_orphaned_connections(&mut state);
             state.prune_stale_locks();
             let sids: Vec<String> = state.sessions.keys().cloned().collect();
-            (evicted, sids)
+            (evicted, sids, events)
         };
 
         if !to_close.is_empty() {
@@ -551,17 +760,645 @@ impl ManagerInner {
             .await;
         }
         for d in &global_diags {
-            self.emit(McpEvent::Diagnostic(d.clone()));
+            self.emit(McpEvent::Diagnostic {
+                target: McpTarget::Global,
+                diagnostic: d.clone(),
+            });
+        }
+        for ev in status_events {
+            self.emit(ev);
         }
         self.sync_sessions(&session_ids).await;
         global_diags
     }
 
-    /// Attaches `session` to this manager: discovers `.mcp.json` from `session.cwd()` off-lock,
-    /// loads disk cache (<50ms, no stdio spawns), installs `"mcp"` layer, and watches for `Closed`.
+    /// Creates a new isolated workspace/project scope, discovering `.mcp.json` / `mcp.json` and
+    /// loading disk caches off-lock.
+    pub(crate) async fn create_scope(
+        self: &Arc<Self>,
+        options: McpScopeOptions,
+    ) -> Result<(), Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        if options.key.trim().is_empty() {
+            return Err(Error::Config("MCP scope key must not be empty".into()));
+        }
+        if self.lock_state().scopes.contains_key(&options.key) {
+            return Err(Error::Config(format!(
+                "duplicate active MCP scope key {:?}",
+                options.key
+            )));
+        }
+
+        let cwd_for_discover = options.cwd.clone();
+        let access = options.access;
+        let allow_project_mcp = options.allow_project_mcp;
+        let discovery = tokio::task::spawn_blocking(move || {
+            discover_project_mcp(&cwd_for_discover, access, allow_project_mcp)
+        })
+        .await?;
+
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+
+        let project_source = discovery.path.clone().map(McpServerSource::Project);
+        let mut temp_scope = ProjectScope {
+            cwd: options.cwd,
+            access,
+            allow_project_mcp,
+            exec: options.exec,
+            sources: IndexMap::new(),
+            project_config: discovery.config,
+            project_source,
+            untrusted_servers: discovery.untrusted_servers,
+            records: IndexMap::new(),
+            resolved_env_cache: None,
+            diagnostics: Vec::new(),
+        };
+
+        let (layers, warm_global) = {
+            let state = self.lock_state();
+            if state.scopes.contains_key(&options.key) {
+                return Err(Error::Config(format!(
+                    "duplicate active MCP scope key {:?}",
+                    options.key
+                )));
+            }
+            let (layers, _) = collect_layers(&state.sources, Some(&temp_scope), None, None, None);
+            (layers, state.global_records.clone())
+        };
+
+        let cache = self.cache.clone();
+        let proj_src_clone = temp_scope.project_source.clone();
+        let untrusted_clone = temp_scope.untrusted_servers.clone();
+        let (records, merge_diags, schema_diags) = tokio::task::spawn_blocking(move || {
+            let empty_enabled = HashSet::new();
+            let (eff, disabled, merge_diags) = merge_layers(layers, &empty_enabled);
+            let empty_prev = IndexMap::new();
+            let untrusted_pair = proj_src_clone
+                .as_ref()
+                .map(|s| (s, untrusted_clone.as_slice()));
+            let (records, schema_diags, _) = build_records_blocking(
+                &empty_prev,
+                Some(&warm_global),
+                &eff,
+                &disabled,
+                untrusted_pair,
+                cache.as_ref(),
+            );
+            (records, merge_diags, schema_diags)
+        })
+        .await?;
+
+        let mut all_diags = discovery.diagnostics;
+        all_diags.extend(merge_diags);
+        all_diags.extend(schema_diags);
+
+        let target = McpTarget::Scope(options.key.clone());
+        for d in &all_diags {
+            self.emit(McpEvent::Diagnostic {
+                target: target.clone(),
+                diagnostic: d.clone(),
+            });
+        }
+        for rec in records.values() {
+            if rec.phase == McpServerPhase::Untrusted {
+                self.emit(McpEvent::ServerStatusChanged {
+                    target: target.clone(),
+                    status: rec.status(),
+                });
+            }
+        }
+
+        temp_scope.records = records;
+        temp_scope.diagnostics = all_diags;
+
+        let mut state = self.lock_state();
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        if state.scopes.contains_key(&options.key) {
+            return Err(Error::Config(format!(
+                "duplicate active MCP scope key {:?}",
+                options.key
+            )));
+        }
+        state.scopes.insert(options.key, temp_scope);
+        Ok(())
+    }
+
+    pub(crate) async fn set_scope_servers(
+        self: &Arc<Self>,
+        scope_key: &str,
+        source: McpServerSource,
+        config: McpConfig,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        {
+            let mut state = self.lock_state();
+            let scope = state
+                .scopes
+                .get_mut(scope_key)
+                .ok_or_else(|| Error::ScopeNotFound(scope_key.to_owned()))?;
+            scope.sources.insert(source, config);
+        }
+        self.reconcile_scope(scope_key, Vec::new()).await
+    }
+
+    pub(crate) async fn remove_scope_source(
+        self: &Arc<Self>,
+        scope_key: &str,
+        source: &McpServerSource,
+    ) -> Result<(), Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        {
+            let mut state = self.lock_state();
+            let scope = state
+                .scopes
+                .get_mut(scope_key)
+                .ok_or_else(|| Error::ScopeNotFound(scope_key.to_owned()))?;
+            scope.sources.shift_remove(source);
+        }
+        let _ = self.reconcile_scope(scope_key, Vec::new()).await?;
+        Ok(())
+    }
+
+    /// Re-discovers `.mcp.json` / `mcp.json` on disk for `scope_key` (optionally updating its
+    /// `ProjectAccess` and/or `allow_project_mcp`), then reconciles the scope and all sessions
+    /// attached to it live.
+    pub(crate) async fn reload_scope_project(
+        self: &Arc<Self>,
+        scope_key: &str,
+        new_access: Option<ProjectAccess>,
+        new_allow: Option<bool>,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        let (cwd, access, allow_project_mcp) = {
+            let state = self.lock_state();
+            let scope = state
+                .scopes
+                .get(scope_key)
+                .ok_or_else(|| Error::ScopeNotFound(scope_key.to_owned()))?;
+            (
+                scope.cwd.clone(),
+                new_access.unwrap_or(scope.access),
+                new_allow.unwrap_or(scope.allow_project_mcp),
+            )
+        };
+
+        let discovery = tokio::task::spawn_blocking(move || {
+            discover_project_mcp(&cwd, access, allow_project_mcp)
+        })
+        .await?;
+
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+
+        let project_source = discovery.path.clone().map(McpServerSource::Project);
+        {
+            let mut state = self.lock_state();
+            let scope = state
+                .scopes
+                .get_mut(scope_key)
+                .ok_or_else(|| Error::ScopeNotFound(scope_key.to_owned()))?;
+            scope.access = access;
+            scope.allow_project_mcp = allow_project_mcp;
+            scope.project_config = discovery.config;
+            scope.project_source = project_source;
+            scope.untrusted_servers = discovery.untrusted_servers;
+            scope.resolved_env_cache = None;
+        }
+
+        self.reconcile_scope(scope_key, discovery.diagnostics).await
+    }
+
+    async fn reconcile_scope(
+        self: &Arc<Self>,
+        scope_key: &str,
+        project_diags: Vec<McpDiagnostic>,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        let (scope_snap, warm_global, session_snapshots) = {
+            let state = self.lock_state();
+            let scope = state
+                .scopes
+                .get(scope_key)
+                .ok_or_else(|| Error::ScopeNotFound(scope_key.to_owned()))?;
+            let (scope_layers, _) = collect_layers(&state.sources, Some(scope), None, None, None);
+            let scope_snap = ScopeRebuildSnapshot {
+                key: scope_key.to_owned(),
+                layers: scope_layers,
+                prev_records: scope.records.clone(),
+                project_source: scope.project_source.clone(),
+                untrusted_servers: scope.untrusted_servers.clone(),
+            };
+            let sessions: Vec<SessionRebuildSnapshot> = state
+                .sessions
+                .iter()
+                .filter(|(_, a)| a.scope_key.as_deref() == Some(scope_key))
+                .map(|(sid, attached)| {
+                    let (layers, session_enabled) = collect_layers(
+                        &state.sources,
+                        Some(scope),
+                        None,
+                        Some(sid),
+                        Some(&attached.overrides),
+                    );
+                    SessionRebuildSnapshot {
+                        sid: sid.clone(),
+                        scope_key: Some(scope_key.to_owned()),
+                        layers,
+                        session_enabled,
+                        prev_records: attached.records.clone(),
+                        project_source: scope.project_source.clone(),
+                        untrusted_servers: scope.untrusted_servers.clone(),
+                    }
+                })
+                .collect();
+            (scope_snap, state.global_records.clone(), sessions)
+        };
+
+        let cache = self.cache.clone();
+        let (new_scope_records, scope_changed, merge_diags, schema_diags, rebuilt_sessions) =
+            tokio::task::spawn_blocking(move || {
+                let empty_enabled = HashSet::new();
+                let (eff, disabled, merge_diags) = merge_layers(scope_snap.layers, &empty_enabled);
+                let untrusted_pair = scope_snap
+                    .project_source
+                    .as_ref()
+                    .map(|s| (s, scope_snap.untrusted_servers.as_slice()));
+                let (new_scope_records, schema_diags, scope_changed) = build_records_blocking(
+                    &scope_snap.prev_records,
+                    Some(&warm_global),
+                    &eff,
+                    &disabled,
+                    untrusted_pair,
+                    cache.as_ref(),
+                );
+
+                let mut rebuilt = Vec::with_capacity(session_snapshots.len());
+                for snap in session_snapshots {
+                    let (eff, disabled, sess_merge_diags) =
+                        merge_layers(snap.layers, &snap.session_enabled);
+                    let untrusted_pair = snap
+                        .project_source
+                        .as_ref()
+                        .map(|s| (s, snap.untrusted_servers.as_slice()));
+                    let (new_rec, sess_schema_diags, changed) = build_records_blocking(
+                        &snap.prev_records,
+                        Some(&new_scope_records),
+                        &eff,
+                        &disabled,
+                        untrusted_pair,
+                        cache.as_ref(),
+                    );
+                    let mut sess_diags: Vec<String> = sess_merge_diags
+                        .into_iter()
+                        .chain(sess_schema_diags)
+                        .map(|d| d.message)
+                        .collect();
+                    sess_diags.shrink_to_fit();
+                    rebuilt.push((snap.sid, new_rec, changed, sess_diags));
+                }
+
+                (
+                    new_scope_records,
+                    scope_changed,
+                    merge_diags,
+                    schema_diags,
+                    rebuilt,
+                )
+            })
+            .await?;
+
+        let mut all_diags = project_diags;
+        all_diags.extend(merge_diags);
+        all_diags.extend(schema_diags);
+        let proj_diag_strings: Vec<String> = all_diags.iter().map(|d| d.message.clone()).collect();
+
+        let (to_close, session_ids, status_events) = {
+            let mut state = self.lock_state();
+            let mut events = Vec::new();
+            if let Some(scope) = state.scopes.get_mut(scope_key) {
+                events.extend(diff_record_statuses(
+                    &McpTarget::Scope(scope_key.to_owned()),
+                    &scope.records,
+                    &new_scope_records,
+                ));
+                scope.records = new_scope_records;
+                scope.diagnostics = all_diags.clone();
+                if !scope_changed.is_empty() {
+                    scope.resolved_env_cache = None;
+                }
+            }
+            let mut sids = Vec::with_capacity(rebuilt_sessions.len());
+            for (sid, new_rec, changed, mut sess_diags) in rebuilt_sessions {
+                if let Some(attached) = state.sessions.get_mut(&sid) {
+                    events.extend(diff_record_statuses(
+                        &McpTarget::Session(sid.clone()),
+                        &attached.records,
+                        &new_rec,
+                    ));
+                    attached.records = new_rec;
+                    let mut combined = proj_diag_strings.clone();
+                    for msg in sess_diags.drain(..) {
+                        if !combined.contains(&msg) {
+                            combined.push(msg);
+                        }
+                    }
+                    attached.diagnostics = combined;
+                    if !changed.is_empty() {
+                        attached.resolved_env_cache = None;
+                        for srv in &changed {
+                            attached.skill_readers.retain(|(s, _), _| s != srv);
+                        }
+                    }
+                    sids.push(sid);
+                }
+            }
+            let evicted = evict_orphaned_connections(&mut state);
+            state.prune_stale_locks();
+            (evicted, sids, events)
+        };
+
+        if !to_close.is_empty() {
+            join_all(to_close.into_iter().map(|conn| async move {
+                conn.close().await;
+            }))
+            .await;
+        }
+        let scope_target = McpTarget::Scope(scope_key.to_owned());
+        for d in &all_diags {
+            self.emit(McpEvent::Diagnostic {
+                target: scope_target.clone(),
+                diagnostic: d.clone(),
+            });
+        }
+        for ev in status_events {
+            self.emit(ev);
+        }
+        self.sync_sessions(&session_ids).await;
+        Ok(all_diags)
+    }
+
+    pub(crate) async fn close_scope(self: &Arc<Self>, scope_key: &str) {
+        let (to_close, orphaned_sessions) = {
+            let mut state = self.lock_state();
+            if state.scopes.shift_remove(scope_key).is_none() {
+                return;
+            }
+            let mut orphaned = Vec::new();
+            for (sid, attached) in &mut state.sessions {
+                if attached.scope_key.as_deref() == Some(scope_key) {
+                    attached.scope_key = None;
+                    orphaned.push(sid.clone());
+                }
+            }
+            let scope_conns = state.remove_connections(|c| c.owner_scope() == Some(scope_key));
+            let evicted = evict_orphaned_connections(&mut state);
+            state.prune_stale_locks();
+            let mut conns = scope_conns;
+            conns.extend(evicted);
+            (conns, orphaned)
+        };
+
+        if !to_close.is_empty() {
+            join_all(to_close.into_iter().map(|conn| async move {
+                conn.close().await;
+            }))
+            .await;
+        }
+        for sid in orphaned_sessions {
+            let _ = self.reconcile_session(&sid, Vec::new()).await;
+        }
+    }
+
+    /// Synchronous best-effort scope teardown used only when `McpScope` drops outside a Tokio
+    /// runtime.
+    pub(crate) fn close_scope_sync(&self, scope_key: &str) {
+        let conns = {
+            let mut state = self.lock_state();
+            if state.scopes.shift_remove(scope_key).is_none() {
+                return;
+            }
+            for attached in state.sessions.values_mut() {
+                if attached.scope_key.as_deref() == Some(scope_key) {
+                    attached.scope_key = None;
+                }
+            }
+            let mut conns = state.remove_connections(|c| c.owner_scope() == Some(scope_key));
+            conns.extend(evict_orphaned_connections(&mut state));
+            state.prune_stale_locks();
+            conns
+        };
+        for conn in conns {
+            conn.conn_cancel.cancel();
+        }
+    }
+
+    /// Updates `overrides` on an already-attached session in place and reconciles live without
+    /// re-reading `.mcp.json`, rebuilding `static_section`, or restarting its watcher.
+    pub(crate) async fn set_session_overrides(
+        self: &Arc<Self>,
+        session_id: &str,
+        overrides: SessionMcpOverrides,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        {
+            let mut state = self.lock_state();
+            let attached = state
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| Error::SessionNotAttached(session_id.to_owned()))?;
+            attached.overrides = overrides;
+        }
+        self.reconcile_session(session_id, Vec::new()).await
+    }
+
+    /// Re-discovers `.mcp.json` / `mcp.json` on disk for an attached session (or delegates to its
+    /// owning scope when attached via [`crate::McpScope`]).
+    pub(crate) async fn reload_session_project(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        let target_info = {
+            let state = self.lock_state();
+            let attached = state
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| Error::SessionNotAttached(session_id.to_owned()))?;
+            (
+                attached.scope_key.clone(),
+                attached.cwd.clone(),
+                attached.access,
+                attached.allow_project_mcp,
+            )
+        };
+        if let Some(scope_key) = target_info.0 {
+            return self.reload_scope_project(&scope_key, None, None).await;
+        }
+
+        let (_, cwd, access, allow_project_mcp) = target_info;
+        let discovery = tokio::task::spawn_blocking(move || {
+            discover_project_mcp(&cwd, access, allow_project_mcp)
+        })
+        .await?;
+
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+
+        let project_source = discovery.path.clone().map(McpServerSource::Project);
+        {
+            let mut state = self.lock_state();
+            let attached = state
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| Error::SessionNotAttached(session_id.to_owned()))?;
+            attached.project_config = discovery.config;
+            attached.project_source = project_source;
+            attached.untrusted_servers = discovery.untrusted_servers;
+            attached.resolved_env_cache = None;
+        }
+        self.reconcile_session(session_id, discovery.diagnostics)
+            .await
+    }
+
+    async fn reconcile_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        extra_diags: Vec<McpDiagnostic>,
+    ) -> Result<Vec<McpDiagnostic>, Error> {
+        let (snap, warm_parent) = {
+            let state = self.lock_state();
+            let attached = state
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| Error::SessionNotAttached(session_id.to_owned()))?;
+            let sc = attached
+                .scope_key
+                .as_deref()
+                .and_then(|k| state.scopes.get(k));
+            let (layers, session_enabled) = collect_layers(
+                &state.sources,
+                sc,
+                Some((attached.project_source.as_ref(), &attached.project_config)),
+                Some(session_id),
+                Some(&attached.overrides),
+            );
+            let (project_source, untrusted_servers, warm) = match sc {
+                Some(sc) => (
+                    sc.project_source.clone(),
+                    sc.untrusted_servers.clone(),
+                    sc.records.clone(),
+                ),
+                None => (
+                    attached.project_source.clone(),
+                    attached.untrusted_servers.clone(),
+                    state.global_records.clone(),
+                ),
+            };
+            (
+                SessionRebuildSnapshot {
+                    sid: session_id.to_owned(),
+                    scope_key: attached.scope_key.clone(),
+                    layers,
+                    session_enabled,
+                    prev_records: attached.records.clone(),
+                    project_source,
+                    untrusted_servers,
+                },
+                warm,
+            )
+        };
+
+        let cache = self.cache.clone();
+        let (new_rec, changed, merge_diags, schema_diags) =
+            tokio::task::spawn_blocking(move || {
+                let (eff, disabled, merge_diags) = merge_layers(snap.layers, &snap.session_enabled);
+                let untrusted_pair = snap
+                    .project_source
+                    .as_ref()
+                    .map(|s| (s, snap.untrusted_servers.as_slice()));
+                let (new_rec, schema_diags, changed) = build_records_blocking(
+                    &snap.prev_records,
+                    Some(&warm_parent),
+                    &eff,
+                    &disabled,
+                    untrusted_pair,
+                    cache.as_ref(),
+                );
+                (new_rec, changed, merge_diags, schema_diags)
+            })
+            .await?;
+
+        let mut all_diags = extra_diags;
+        all_diags.extend(merge_diags);
+        all_diags.extend(schema_diags);
+
+        let (to_close, status_events) = {
+            let mut state = self.lock_state();
+            let mut events = Vec::new();
+            if let Some(attached) = state.sessions.get_mut(session_id) {
+                events.extend(diff_record_statuses(
+                    &McpTarget::Session(session_id.to_owned()),
+                    &attached.records,
+                    &new_rec,
+                ));
+                attached.records = new_rec;
+                attached.diagnostics = all_diags.iter().map(|d| d.message.clone()).collect();
+                if !changed.is_empty() {
+                    attached.resolved_env_cache = None;
+                    for srv in &changed {
+                        attached.skill_readers.retain(|(s, _), _| s != srv);
+                    }
+                }
+            }
+            let evicted = evict_orphaned_connections(&mut state);
+            state.prune_stale_locks();
+            (evicted, events)
+        };
+
+        if !to_close.is_empty() {
+            join_all(to_close.into_iter().map(|conn| async move {
+                conn.close().await;
+            }))
+            .await;
+        }
+        let target = McpTarget::Session(session_id.to_owned());
+        for d in &all_diags {
+            self.emit(McpEvent::Diagnostic {
+                target: target.clone(),
+                diagnostic: d.clone(),
+            });
+        }
+        for ev in status_events {
+            self.emit(ev);
+        }
+        let _ = self.sync_session_layer(session_id).await?;
+        Ok(all_diags)
+    }
+
+    /// Attaches `session` to this manager (optionally inside `scope_key`): discovers `.mcp.json`
+    /// off-lock when unscoped, loads disk cache (<50ms, no stdio spawns), installs `"mcp"` layer,
+    /// and watches for `Closed`.
     pub(crate) async fn attach_session(
         self: &Arc<Self>,
         session: &Arc<Session>,
+        scope_key: Option<&str>,
         overrides: SessionMcpOverrides,
     ) -> Result<Vec<Diagnostic>, Error> {
         if self.shutdown_token.is_cancelled() {
@@ -573,48 +1410,95 @@ impl ManagerInner {
         let access = session.config().access;
         let allow_project_mcp = session.config().settings.project.files.mcp;
 
-        let cwd_for_discover = cwd.clone();
-        let discovery = tokio::task::spawn_blocking(move || {
-            discover_project_mcp(&cwd_for_discover, access, allow_project_mcp)
-        })
-        .await?;
-
-        if self.shutdown_token.is_cancelled() {
-            return Err(Error::ShutDown);
-        }
-
-        let project_source = discovery.path.clone().map(McpServerSource::Project);
-        let mut session_diag_strings: Vec<String> = discovery
-            .diagnostics
-            .iter()
-            .map(|d| d.message.clone())
-            .collect();
-
-        // Build layers without holding the mutex across blocking I/O.
-        let (layers, warm_global) = {
+        let (
+            layers,
+            session_enabled,
+            warm_parent,
+            project_config,
+            project_source,
+            untrusted_servers,
+            discovery_diags,
+        ) = if let Some(key) = scope_key {
             let state = self.lock_state();
-            let layers = collect_layers(
+            let scope = state
+                .scopes
+                .get(key)
+                .ok_or_else(|| Error::ScopeNotFound(key.to_owned()))?;
+            let (layers, session_enabled) = collect_layers(
                 &state.sources,
+                Some(scope),
+                None,
                 Some(&session_id),
-                Some((project_source.as_ref(), &discovery.config)),
                 Some(&overrides),
             );
-            (layers, state.global_records.clone())
+            (
+                layers,
+                session_enabled,
+                scope.records.clone(),
+                McpConfig::default(),
+                scope.project_source.clone(),
+                scope.untrusted_servers.clone(),
+                scope.diagnostics.clone(),
+            )
+        } else {
+            let cwd_for_discover = cwd.clone();
+            let discovery = tokio::task::spawn_blocking(move || {
+                discover_project_mcp(&cwd_for_discover, access, allow_project_mcp)
+            })
+            .await?;
+
+            if self.shutdown_token.is_cancelled() {
+                return Err(Error::ShutDown);
+            }
+
+            let project_source = discovery.path.clone().map(McpServerSource::Project);
+            let (layers, session_enabled, warm_global) = {
+                let state = self.lock_state();
+                let (layers, session_enabled) = collect_layers(
+                    &state.sources,
+                    None,
+                    Some((project_source.as_ref(), &discovery.config)),
+                    Some(&session_id),
+                    Some(&overrides),
+                );
+                (layers, session_enabled, state.global_records.clone())
+            };
+            (
+                layers,
+                session_enabled,
+                warm_global,
+                discovery.config,
+                project_source,
+                discovery.untrusted_servers,
+                discovery.diagnostics,
+            )
         };
 
-        let (effective, disabled_by, merge_diags) = merge_layers(layers);
+        let target = McpTarget::Session(session_id.clone());
+        let mut session_diag_strings: Vec<String> =
+            discovery_diags.iter().map(|d| d.message.clone()).collect();
+
+        let (effective, disabled_by, merge_diags) = merge_layers(layers, &session_enabled);
 
         for d in &merge_diags {
             session_diag_strings.push(d.message.clone());
-            self.emit(McpEvent::Diagnostic(d.clone()));
+            self.emit(McpEvent::Diagnostic {
+                target: target.clone(),
+                diagnostic: d.clone(),
+            });
         }
-        for d in &discovery.diagnostics {
-            self.emit(McpEvent::Diagnostic(d.clone()));
+        if scope_key.is_none() {
+            for d in &discovery_diags {
+                self.emit(McpEvent::Diagnostic {
+                    target: target.clone(),
+                    diagnostic: d.clone(),
+                });
+            }
         }
 
         let cache = self.cache.clone();
         let proj_src_clone = project_source.clone();
-        let untrusted_clone = discovery.untrusted_servers.clone();
+        let untrusted_clone = untrusted_servers.clone();
         let (records, schema_diags, _) = tokio::task::spawn_blocking(move || {
             let empty_prev = IndexMap::new();
             let untrusted_pair = proj_src_clone
@@ -622,7 +1506,7 @@ impl ManagerInner {
                 .map(|s| (s, untrusted_clone.as_slice()));
             build_records_blocking(
                 &empty_prev,
-                Some(&warm_global),
+                Some(&warm_parent),
                 &effective,
                 &disabled_by,
                 untrusted_pair,
@@ -633,13 +1517,19 @@ impl ManagerInner {
 
         for d in schema_diags {
             session_diag_strings.push(d.message.clone());
-            self.emit(McpEvent::Diagnostic(d));
+            self.emit(McpEvent::Diagnostic {
+                target: target.clone(),
+                diagnostic: d,
+            });
         }
 
         // Emit Untrusted status events so host UIs can offer a "Trust" action for this session.
         for rec in records.values() {
             if rec.phase == McpServerPhase::Untrusted {
-                self.emit(McpEvent::ServerStatusChanged(rec.status()));
+                self.emit(McpEvent::ServerStatusChanged {
+                    target: target.clone(),
+                    status: rec.status(),
+                });
             }
         }
 
@@ -655,23 +1545,38 @@ impl ManagerInner {
             })
             .collect();
 
-        {
+        let evicted = {
             let mut state = self.lock_state();
             if self.shutdown_token.is_cancelled() {
                 return Err(Error::ShutDown);
             }
+            if let Some(key) = scope_key
+                && !state.scopes.contains_key(key)
+            {
+                return Err(Error::ScopeNotFound(key.to_owned()));
+            }
             // Dropping any prior `AttachedSession` aborts its `watcher_task`.
-            state.sessions.shift_remove(&session_id);
+            let replaced = state.sessions.shift_remove(&session_id).is_some();
             state.sessions.insert(
                 session_id.clone(),
                 AttachedSession {
                     session: Arc::downgrade(session),
+                    scope_key: scope_key.map(str::to_owned),
                     cwd,
                     access,
+                    allow_project_mcp,
                     overrides,
-                    project_config: discovery.config,
-                    project_source,
-                    untrusted_servers: discovery.untrusted_servers,
+                    project_config,
+                    project_source: if scope_key.is_some() {
+                        None
+                    } else {
+                        project_source
+                    },
+                    untrusted_servers: if scope_key.is_some() {
+                        Vec::new()
+                    } else {
+                        untrusted_servers
+                    },
                     records,
                     resolved_env_cache: None,
                     known_hidden_groups,
@@ -681,6 +1586,18 @@ impl ManagerInner {
                     watcher_task: None,
                 },
             );
+            if replaced {
+                evict_orphaned_connections(&mut state)
+            } else {
+                Vec::new()
+            }
+        };
+
+        if !evicted.is_empty() {
+            join_all(evicted.into_iter().map(|conn| async move {
+                conn.close().await;
+            }))
+            .await;
         }
 
         // Install the `"mcp"` composition layer onto the session.
@@ -825,6 +1742,7 @@ impl ManagerInner {
                     .tool_group_loaders
                     .push(Arc::new(McpToolGroupLoader {
                         manager: weak_mgr.clone(),
+                        session_id: Arc::clone(&session_arc),
                     }));
             }
 

@@ -213,6 +213,9 @@ pub(super) struct ToolBase {
     pub call: Arc<dyn Tool>,
     pub enter_mode: Option<Arc<dyn Tool>>,
     pub reserve_mode_tools: bool,
+    /// True when at least one `ToolGroupLoader` is registered, so `call` is declared up front
+    /// for agents whose allowlist can match lazily loaded tools.
+    pub has_tool_group_loaders: bool,
     pub yield_tool: Option<Arc<dyn Tool>>,
     /// The inherited mode ceiling of a child; empty on a root.
     pub limits: ToolLimits,
@@ -452,7 +455,19 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
         tools.retain(|tool| tool.name() != YIELD);
         tools.push(yield_tool.clone());
     }
-    if !deferred.is_empty() || base.reserve_mode_tools {
+    let allow_can_match_lazy = |allow: Option<&[String]>| {
+        allow.is_none_or(|patterns| {
+            patterns.iter().any(|pattern| {
+                pattern.contains('*')
+                    || (!base.withheld.contains(&pattern.as_str())
+                        && !tools.iter().any(|tool| tool.name() == pattern))
+            })
+        })
+    };
+    let allow_lazy_call = base.has_tool_group_loaders
+        && allow_can_match_lazy(agent.and_then(|spec| spec.tools.as_deref()))
+        && allow_can_match_lazy(base.limits.allow.as_deref());
+    if !deferred.is_empty() || base.reserve_mode_tools || allow_lazy_call {
         tools.push(base.call.clone());
     }
     // Labels of the host registrations that survived, matched by instance.
@@ -688,6 +703,41 @@ impl SessionHooks {
             base.host_deferred = deferred;
         }
         self.restage_quiet()
+    }
+
+    /// Imports host tool factories belonging to `group` from `root` into this child session and
+    /// restages through the child's own allowlist and inherited `ToolLimits`.
+    pub(crate) async fn import_tool_group_from(&self, root: &SessionHooks, group: &str) {
+        let imported: Vec<HostTool> = {
+            let root_base = root
+                .shape_base
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            root_base
+                .host_tool_factories
+                .iter()
+                .filter(|tool| tool.group.as_deref() == Some(group))
+                .cloned()
+                .collect()
+        };
+        if imported.is_empty() {
+            return;
+        }
+        let _order = self.selection_order.lock().await;
+        let before = self.tool_surface_signature();
+        let mut factories = {
+            let base = self
+                .shape_base
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            base.host_tool_factories.clone()
+        };
+        factories.retain(|tool| tool.group.as_deref() != Some(group));
+        factories.extend(imported);
+        let _ = self.stage_tools_quiet(factories);
+        if self.tool_surface_signature() != before {
+            self.emit_tools_changed();
+        }
     }
 
     pub(super) fn restage(&self) -> Vec<Diagnostic> {

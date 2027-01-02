@@ -865,8 +865,10 @@ pub(crate) fn session_schemes(
             live.store,
         )));
         builtins.push(Arc::new(AgentScheme::new(definitions)));
-        builtins.push(Arc::new(crate::schemes::tool::ToolScheme::new(
+        builtins.push(Arc::new(crate::schemes::tool::ToolScheme::with_root(
             live.deferred,
+            live.sessions.clone(),
+            live.root_session_id.clone(),
         )));
         builtins.push(Arc::new(crate::schemes::board::BoardScheme::new(
             live.root_session_id,
