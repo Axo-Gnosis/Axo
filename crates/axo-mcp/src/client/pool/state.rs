@@ -485,10 +485,13 @@ impl ServerRecord {
             ),
             None => (0, 0, 0),
         };
+        let self_info = self.catalog.as_ref().and_then(|c| c.server_info.as_ref());
+        let other_info = other.catalog.as_ref().and_then(|c| c.server_info.as_ref());
         self.name == other.name
             && self.source == other.source
             && self.phase == other.phase
             && self.protocol_version == other.protocol_version
+            && self_info == other_info
             && self.normalized_tools.len() == other.normalized_tools.len()
             && counts(self) == counts(other)
             && self.pooled == other.pooled
@@ -505,11 +508,13 @@ impl ServerRecord {
             ),
             None => (0, 0, 0),
         };
+        let server_info = self.catalog.as_ref().and_then(|c| c.server_info.clone());
         McpServerStatus {
             name: self.name.clone(),
             source: self.source.clone(),
             phase: self.phase,
             protocol_version: self.protocol_version.clone(),
+            server_info,
             tool_count: self.normalized_tools.len(),
             resource_count,
             prompt_count,

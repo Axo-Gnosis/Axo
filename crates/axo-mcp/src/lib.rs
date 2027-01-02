@@ -20,8 +20,9 @@ mod transport;
 
 #[cfg(feature = "client")]
 pub use client::{
-    McpEvent, McpManager, McpManagerOptions, McpScope, McpScopeOptions, McpServerMemory,
-    McpServerPhase, McpServerStatus, McpTarget, McpToolSummary, SessionMcpOverrides,
+    McpEvent, McpIconTheme, McpManager, McpManagerOptions, McpProbeCapabilities, McpProbeResult,
+    McpScope, McpScopeOptions, McpServerIcon, McpServerInfo, McpServerMemory, McpServerPhase,
+    McpServerStatus, McpTarget, McpToolSummary, SessionMcpOverrides,
 };
 #[cfg(feature = "config")]
 pub use config::{

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::Error;
-use config::{McpConfig, McpDiagnostic, McpProblem, McpProtocolMode, McpServerSource};
+use config::{McpConfig, McpDiagnostic, McpProblem, McpProtocolMode, McpServerConfig, McpServerSource};
 
 use pool::{ManagerInner, TargetRef};
 
@@ -165,6 +165,193 @@ pub enum McpServerPhase {
     Error,
 }
 
+/// Theme hint advertised on an MCP server icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpIconTheme {
+    Light,
+    Dark,
+}
+
+/// Sanitized icon advertised by an MCP server in `InitializeResult.serverInfo.icons`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerIcon {
+    pub src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<McpIconTheme>,
+}
+
+/// Sanitized identity metadata advertised by an MCP server during `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icons: Vec<McpServerIcon>,
+}
+
+const MAX_ICON_COUNT: usize = 8;
+const MAX_ICON_SRC_BYTES: usize = 128 * 1024;
+const MAX_ICON_SIZES: usize = 8;
+
+fn trim_capped(input: &str, max_chars: usize) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let out: String = trimmed.chars().take(max_chars).collect();
+    Some(out)
+}
+
+fn sanitize_website_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    matches!(parsed.scheme(), "https" | "http").then(|| parsed.to_string())
+}
+
+fn is_safe_icon_src(src: &str) -> bool {
+    if src.is_empty() || src.len() > MAX_ICON_SRC_BYTES {
+        return false;
+    }
+    if let Ok(parsed) = url::Url::parse(src) {
+        if parsed.scheme() == "https" {
+            return true;
+        }
+    }
+    // Allow inline `data:image/...` URIs for standard image formats only.
+    let Some(rest) = src
+        .strip_prefix("data:")
+        .or_else(|| src.strip_prefix("DATA:"))
+    else {
+        return false;
+    };
+    let Some((meta, _payload)) = rest.split_once(',') else {
+        return false;
+    };
+    let mime = meta
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/webp"
+            | "image/gif"
+            | "image/avif"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "image/svg+xml"
+    )
+}
+
+impl McpServerInfo {
+    pub(crate) fn from_implementation(info: &rmcp::model::Implementation) -> Self {
+        let icons = info
+            .icons
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|icon| {
+                let src = icon.src.trim();
+                if !is_safe_icon_src(src) {
+                    return None;
+                }
+                let mime_type = icon
+                    .mime_type
+                    .as_deref()
+                    .and_then(|m| trim_capped(m, 64));
+                let sizes = icon
+                    .sizes
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|s| trim_capped(s, 32))
+                    .take(MAX_ICON_SIZES)
+                    .collect();
+                let theme = icon.theme.as_ref().and_then(|t| match t {
+                    rmcp::model::IconTheme::Light => Some(McpIconTheme::Light),
+                    rmcp::model::IconTheme::Dark => Some(McpIconTheme::Dark),
+                    _ => None,
+                });
+                Some(McpServerIcon {
+                    src: src.to_owned(),
+                    mime_type,
+                    sizes,
+                    theme,
+                })
+            })
+            .take(MAX_ICON_COUNT)
+            .collect();
+
+        Self {
+            name: trim_capped(&info.name, 256).unwrap_or_default(),
+            title: info.title.as_deref().and_then(|t| trim_capped(t, 256)),
+            version: trim_capped(&info.version, 128),
+            description: info
+                .description
+                .as_deref()
+                .and_then(|d| trim_capped(d, 2048)),
+            website_url: info
+                .website_url
+                .as_deref()
+                .and_then(sanitize_website_url),
+            icons,
+        }
+    }
+}
+
+/// Capabilities advertised by an MCP server during a one-shot [`McpManager::probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeCapabilities {
+    pub tools: bool,
+    pub resources: bool,
+    pub prompts: bool,
+    pub skills: bool,
+}
+
+/// Result of a one-shot [`McpManager::probe`] handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpProbeResult {
+    Ready {
+        protocol_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_info: Option<McpServerInfo>,
+        capabilities: McpProbeCapabilities,
+    },
+    NeedsAuth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
 /// Typed status snapshot of one configured MCP server for host UIs and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +360,8 @@ pub struct McpServerStatus {
     pub source: McpServerSource,
     pub phase: McpServerPhase,
     pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_info: Option<McpServerInfo>,
     pub tool_count: usize,
     pub resource_count: usize,
     pub prompt_count: usize,
@@ -398,6 +587,18 @@ impl McpManager {
         self.inner
             .logout_server(TargetRef::from_session_opt(session_id), server)
             .await
+    }
+
+    /// Performs a one-shot MCP handshake against `config` (respecting SSRF policy, timeouts, and
+    /// cached OAuth credentials) to discover server identity (`server_info`, icons, protocol
+    /// version, advertised capabilities) or whether OAuth sign-in is required, then closes the
+    /// temporary connection cleanly.
+    pub async fn probe(
+        &self,
+        config: &McpServerConfig,
+        cwd: Option<&Path>,
+    ) -> Result<McpProbeResult, Error> {
+        self.inner.probe_server(config, cwd).await
     }
 
     /// Stops all live MCP connections and background tasks cleanly.
@@ -778,5 +979,42 @@ mod tests {
         .unwrap();
         assert_eq!(ev_auth["value"]["requiredScope"], json!("read"));
         assert_eq!(ev_auth["value"]["target"]["kind"], json!("global"));
+    }
+
+    #[test]
+    fn server_info_sanitizes_icons_and_website_url() {
+        let mut imp = rmcp::model::Implementation::new("  my-mcp  ", "1.2.3");
+        imp.title = Some("  My MCP  ".into());
+        imp.description = Some("  Helpful tools  ".into());
+        imp.website_url = Some("javascript:alert(1)".into());
+        let mut dark_icon = rmcp::model::Icon::new("https://example.com/logo.svg");
+        dark_icon.mime_type = Some("image/svg+xml".into());
+        dark_icon.sizes = Some(vec!["any".into()]);
+        dark_icon.theme = Some(rmcp::model::IconTheme::Dark);
+        imp.icons = Some(vec![
+            dark_icon,
+            rmcp::model::Icon::new("data:image/png;base64,AAAA"),
+            rmcp::model::Icon::new("http://insecure.example.com/logo.png"),
+            rmcp::model::Icon::new("javascript:alert(1)"),
+            rmcp::model::Icon::new("data:text/html,<script>alert(1)</script>"),
+        ]);
+
+        let info = McpServerInfo::from_implementation(&imp);
+        assert_eq!(info.name, "my-mcp");
+        assert_eq!(info.title.as_deref(), Some("My MCP"));
+        assert_eq!(info.version.as_deref(), Some("1.2.3"));
+        assert_eq!(info.description.as_deref(), Some("Helpful tools"));
+        assert_eq!(info.website_url, None);
+        assert_eq!(info.icons.len(), 2);
+        assert_eq!(info.icons[0].src, "https://example.com/logo.svg");
+        assert_eq!(info.icons[0].theme, Some(McpIconTheme::Dark));
+        assert_eq!(info.icons[1].src, "data:image/png;base64,AAAA");
+
+        imp.website_url = Some("https://example.com/docs".into());
+        let info2 = McpServerInfo::from_implementation(&imp);
+        assert_eq!(
+            info2.website_url.as_deref(),
+            Some("https://example.com/docs")
+        );
     }
 }

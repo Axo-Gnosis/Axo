@@ -2363,3 +2363,58 @@ async fn set_allow_private_http_updates_live_and_closes_http_connections_on_tigh
     mgr.shutdown().await;
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn probe_and_cached_server_info_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let sup = Arc::new(ProcessSupervisor::new(Supervision::ProcessGroup));
+    let mut opts = McpManagerOptions::new(Arc::clone(&sup));
+    opts.cache_dir = Some(cache_dir.clone());
+    let mgr = McpManager::new(opts).unwrap();
+
+    let (srv, _, _) = start_mock_http_server(false).await;
+    let probe_cfg = McpServerConfig::http(srv.url.clone());
+
+    let probed = mgr.probe(&probe_cfg, None).await.unwrap();
+    match probed {
+        axo_mcp::McpProbeResult::Ready {
+            protocol_version,
+            server_info,
+            capabilities,
+        } => {
+            assert!(!protocol_version.is_empty());
+            assert!(capabilities.tools);
+            let info = server_info.expect("server_info should be present");
+            assert_eq!(info.name, "mock-mcp");
+            assert_eq!(info.version.as_deref(), Some("0.1.0"));
+        }
+        other => panic!("expected Ready probe result, got {other:?}"),
+    }
+
+    // Connect through manager so server_info is populated on status and persisted in disk cache.
+    let mut cfg = McpConfig::default();
+    cfg.mcp_servers.insert("mock".into(), probe_cfg.clone());
+    mgr.set_servers(McpServerSource::User, cfg.clone()).await;
+    let st = mgr.connect(None, "mock").await.unwrap();
+    assert_eq!(
+        st.server_info.as_ref().map(|i| i.name.as_str()),
+        Some("mock-mcp")
+    );
+    mgr.shutdown().await;
+
+    // A fresh manager reading only the disk cache should restore server_info before connecting.
+    let mut opts2 = McpManagerOptions::new(sup);
+    opts2.cache_dir = Some(cache_dir);
+    let mgr2 = McpManager::new(opts2).unwrap();
+    mgr2.set_servers(McpServerSource::User, cfg).await;
+    let cached = mgr2.server_status(None, "mock").unwrap();
+    assert_eq!(cached.phase, McpServerPhase::Cached);
+    assert_eq!(
+        cached.server_info.as_ref().map(|i| i.name.as_str()),
+        Some("mock-mcp")
+    );
+
+    mgr2.shutdown().await;
+    srv.stop().await;
+}

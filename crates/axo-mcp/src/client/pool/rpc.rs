@@ -24,7 +24,7 @@ use crate::Error;
 
 use super::super::cache::{CachedCatalog, DiscoveredCatalog};
 use super::super::config::{McpProblemKind, McpServerConfig};
-use super::super::{McpEvent, McpServerPhase, McpServerStatus, McpTarget};
+use super::super::{McpEvent, McpServerInfo, McpServerPhase, McpServerStatus, McpTarget};
 use super::ManagerInner;
 use super::session::{cache_key_for, normalize_filtered_tools};
 use super::state::{
@@ -277,6 +277,10 @@ impl ManagerInner {
 
         let peer_info = service.peer_info();
         let protocol_version = live.protocol_version().as_str().to_owned();
+        let server_info = peer_info
+            .as_ref()
+            .and_then(|i| i.server_info.as_ref())
+            .map(McpServerInfo::from_implementation);
         let instructions = peer_info.as_ref().and_then(|i| i.instructions.clone());
         let caps = peer_info.as_ref().map(|i| i.capabilities.clone());
         let has_explicit_caps = caps.is_some();
@@ -376,6 +380,7 @@ impl ManagerInner {
 
         let catalog = Arc::new(CachedCatalog::from_discovered(DiscoveredCatalog {
             negotiated_protocol: Some(protocol_version.clone()),
+            server_info,
             instructions,
             supports_resources,
             tools: tools_res,

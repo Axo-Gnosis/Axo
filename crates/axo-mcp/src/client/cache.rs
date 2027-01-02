@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::McpServerInfo;
+
 const CACHE_VERSION: u32 = 1;
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -17,6 +19,8 @@ static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct CachedCatalog {
     pub(crate) version: u32,
     pub(crate) negotiated_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) server_info: Option<McpServerInfo>,
     pub(crate) instructions: Option<String>,
     pub(crate) supports_resources: bool,
     pub(crate) tools: Vec<CachedTool>,
@@ -82,6 +86,7 @@ pub(crate) struct CachedSkill {
 
 pub(crate) struct DiscoveredCatalog {
     pub(crate) negotiated_protocol: Option<String>,
+    pub(crate) server_info: Option<McpServerInfo>,
     pub(crate) instructions: Option<String>,
     pub(crate) supports_resources: bool,
     pub(crate) tools: Vec<rmcp::model::Tool>,
@@ -96,6 +101,7 @@ impl CachedCatalog {
         Self {
             version: CACHE_VERSION,
             negotiated_protocol: discovered.negotiated_protocol,
+            server_info: discovered.server_info,
             instructions: discovered.instructions,
             supports_resources: discovered.supports_resources,
             tools: discovered.tools.into_iter().map(Into::into).collect(),

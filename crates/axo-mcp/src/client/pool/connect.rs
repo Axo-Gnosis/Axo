@@ -21,14 +21,17 @@ use super::super::auth::{
 };
 use super::super::config::{
     McpProblem, McpProblemKind, McpServerConfig, McpTransportConfig, auth_slot_key,
-    canonical_url_key,
+    canonical_url_key, validate_server_config,
 };
 use super::super::http::{
     AxoStreamableHttpClient, HttpConnectOutcome, ResolvedHttpTarget, connect_http,
     resolve_http_target,
 };
 use super::super::stdio::{StdioSpawnParams, connect_stdio, stdio_env_digest};
-use super::super::{McpEvent, McpServerMemory, McpServerPhase, McpServerStatus, McpTarget};
+use super::super::{
+    McpEvent, McpProbeCapabilities, McpProbeResult, McpServerInfo, McpServerMemory,
+    McpServerPhase, McpServerStatus, McpTarget,
+};
 use super::ManagerInner;
 use super::session::cache_key_for;
 
@@ -1398,6 +1401,126 @@ impl ManagerInner {
                 )
                 .await;
         }
+    }
+
+    pub(crate) async fn probe_server(
+        self: &Arc<Self>,
+        config: &McpServerConfig,
+        cwd: Option<&Path>,
+    ) -> Result<McpProbeResult, Error> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(Error::ShutDown);
+        }
+        validate_server_config("__probe__", config).map_err(Error::Config)?;
+
+        let handler_id = self.next_handler_id();
+        let timeout = self.connect_timeout;
+        let live = match &config.transport {
+            McpTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd: cfg_cwd,
+            } => {
+                let fallback_cwd =
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let session_cwd = cwd.unwrap_or(fallback_cwd.as_path());
+                let handler = self.make_handler(handler_id, "__probe__");
+                let conn = self
+                    .race_cancel(
+                        connect_stdio(StdioSpawnParams {
+                            server_name: "__probe__",
+                            command,
+                            args,
+                            env,
+                            cwd: cfg_cwd.as_deref(),
+                            session_cwd,
+                            base_env: &self.options.base_env,
+                            protocol: config.effective_protocol(),
+                            supervisor: &self.options.supervisor,
+                            handler,
+                            connect_timeout: timeout,
+                        }),
+                        None,
+                    )
+                    .await?;
+                LiveConnection::Stdio(Box::new(conn))
+            }
+            McpTransportConfig::Http { url, headers, .. } => {
+                let target = resolve_http_target(
+                    "__probe__",
+                    url,
+                    headers,
+                    &self.options.base_env,
+                    self.allow_private_http(),
+                )?;
+                let dynamic_auth = self.oauth_provider_for(headers, &target);
+                let http_client =
+                    AxoStreamableHttpClient::new(self.http_client(), dynamic_auth);
+                let outcome = self
+                    .race_cancel(
+                        connect_http(
+                            &target,
+                            config.effective_protocol(),
+                            None,
+                            http_client,
+                            || self.make_handler(handler_id, "__probe__"),
+                            timeout,
+                        ),
+                        None,
+                    )
+                    .await?;
+                match outcome {
+                    HttpConnectOutcome::Connected(conn) => LiveConnection::Http(conn),
+                    HttpConnectOutcome::AuthRequired {
+                        www_authenticate,
+                        message,
+                    } => {
+                        let required_scope = www_authenticate
+                            .as_deref()
+                            .and_then(extract_scope_from_www_authenticate);
+                        return Ok(McpProbeResult::NeedsAuth {
+                            required_scope,
+                            message: Some(message),
+                        });
+                    }
+                }
+            }
+        };
+
+        let protocol_version = live.protocol_version().as_str().to_owned();
+        let (server_info, capabilities) = if let Some(info) = live.service().and_then(|s| s.peer_info()) {
+            let caps = &info.capabilities;
+            (
+                info.server_info
+                    .as_ref()
+                    .map(McpServerInfo::from_implementation),
+                McpProbeCapabilities {
+                    tools: caps.tools.is_some(),
+                    resources: caps.resources.is_some(),
+                    prompts: caps.prompts.is_some(),
+                    skills: caps.supports_skills(),
+                },
+            )
+        } else {
+            (
+                None,
+                McpProbeCapabilities {
+                    tools: false,
+                    resources: false,
+                    prompts: false,
+                    skills: false,
+                },
+            )
+        };
+
+        live.close().await;
+
+        Ok(McpProbeResult::Ready {
+            protocol_version,
+            server_info,
+            capabilities,
+        })
     }
 
     fn current_status(
