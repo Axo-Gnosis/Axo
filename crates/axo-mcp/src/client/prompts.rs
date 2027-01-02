@@ -182,11 +182,9 @@ impl CommandHandler for McpPromptCommand {
             .map_err(|err| AxoError::Host(Box::new(crate::Error::Transport(err))))?;
 
         let input = flatten_prompt_result(&self.server_name, result);
-        if session.is_running() {
-            session.follow_up(input).await?;
-        } else {
-            session.prompt(input).await?;
-        }
+        // `follow_up` saves the submission, starts the run immediately when idle (or queues it when
+        // running), and returns right away so `run_command` never blocks for the whole agent turn.
+        session.follow_up(input).await?;
         Ok(())
     }
 }

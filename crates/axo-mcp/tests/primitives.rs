@@ -298,11 +298,28 @@ async fn mcp_resources_prompts_and_sep2640_skills_end_to_end() {
         .unwrap();
 
     // 3) Exercise `/rich:review main.rs focus=security` prompt command (flattening text + image).
+    //    `run_command` queues via `follow_up` and returns immediately without waiting for the turn.
+    let mut events = session.subscribe();
     let parsed = session
         .parse_command("/rich:review main.rs focus=security")
         .expect("recognized command")
         .expect("valid command");
     session.run_command(parsed).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while session.is_running() {
+            let Ok(event) = events.recv().await else {
+                break;
+            };
+            if matches!(
+                event.as_ref(),
+                axo::SessionEvent::Activity(activity) if !activity.running
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("MCP prompt run settles promptly");
 
     // 4) Exercise SEP-2640 skill via `Session::render_skill` AND `/rich:deploy-app prod` expansion!
     let rendered = session
