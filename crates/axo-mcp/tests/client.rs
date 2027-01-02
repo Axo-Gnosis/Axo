@@ -2304,3 +2304,62 @@ async fn nonpooled_scope_disconnect_and_unattached_fork_isolation() {
     scope.shutdown().await;
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn set_allow_private_http_updates_live_and_closes_http_connections_on_tighten() {
+    let dir = tempfile::tempdir().unwrap();
+    let sup = Arc::new(ProcessSupervisor::new(Supervision::ProcessGroup));
+    let mut opts = McpManagerOptions::new(sup);
+    opts.cache_dir = Some(dir.path().join("cache"));
+    opts.connect_timeout = Some(Duration::from_secs(2));
+    let mgr = McpManager::new(opts).unwrap();
+    assert!(!mgr.allow_private_http());
+
+    let mut cfg = McpConfig::default();
+    cfg.mcp_servers
+        .insert("lan".into(), McpServerConfig::http("http://10.255.255.1/mcp"));
+    mgr.set_servers(McpServerSource::User, cfg).await;
+
+    // 1) Disallowed by default: rejected by SSRF URL validation immediately.
+    let err = mgr.connect(None, "lan").await.unwrap_err().to_string();
+    assert!(
+        err.contains("private") || err.contains("http") || err.contains("loopback"),
+        "expected private HTTP rejection when false, got: {err}"
+    );
+
+    // 2) Flip on live: URL validation now permits the private target (fails only at transport/timeout).
+    mgr.set_allow_private_http(true).await.unwrap();
+    assert!(mgr.allow_private_http());
+
+    // Start a real loopback HTTP MCP server, connect while true, then tighten back to false and
+    // verify the live HTTP connection is closed and returned to idle phase.
+    let (srv, _, _) = start_mock_http_server(false).await;
+    let mut cfg2 = McpConfig::default();
+    cfg2.mcp_servers
+        .insert("lan".into(), McpServerConfig::http("http://10.255.255.1/mcp"));
+    cfg2.mcp_servers
+        .insert("local_http".into(), McpServerConfig::http(srv.url.clone()));
+    mgr.set_servers(McpServerSource::User, cfg2).await;
+
+    assert_eq!(
+        mgr.connect(None, "local_http").await.unwrap().phase,
+        McpServerPhase::Ready
+    );
+
+    // Tighten true -> false: closes live HTTP connections and blocks private URLs again.
+    mgr.set_allow_private_http(false).await.unwrap();
+    assert!(!mgr.allow_private_http());
+    assert_eq!(
+        mgr.server_status(None, "local_http").unwrap().phase,
+        McpServerPhase::Cached,
+        "tightening allow_private_http must close live HTTP connections"
+    );
+    let err2 = mgr.connect(None, "lan").await.unwrap_err().to_string();
+    assert!(
+        err2.contains("private") || err2.contains("http") || err2.contains("loopback"),
+        "expected private HTTP rejection after tightening, got: {err2}"
+    );
+
+    mgr.shutdown().await;
+    srv.stop().await;
+}

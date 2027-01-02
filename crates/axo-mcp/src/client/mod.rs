@@ -405,6 +405,19 @@ impl McpManager {
         self.inner.shutdown().await;
     }
 
+    /// Returns whether non-loopback private/RFC1918 HTTP MCP targets are currently permitted.
+    pub fn allow_private_http(&self) -> bool {
+        self.inner.allow_private_http()
+    }
+
+    /// Updates whether non-loopback private/RFC1918 HTTP MCP targets are permitted live.
+    ///
+    /// Resets cached OAuth managers and, when tightening from `true` to `false`, rebuilds the HTTP
+    /// client pool and closes live HTTP MCP connections so no private-network sockets stay open.
+    pub async fn set_allow_private_http(&self, allow: bool) -> Result<(), Error> {
+        self.inner.set_allow_private_http(allow).await
+    }
+
     /// Snapshot of all manager-global servers' statuses (no project or session overrides).
     pub fn global_servers(&self) -> Vec<McpServerStatus> {
         self.inner.global_servers()

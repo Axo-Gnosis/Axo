@@ -2,6 +2,7 @@
 //! wired to `axo_ai::CredentialStore` and `axo_ai::LoginInteraction`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -315,7 +316,7 @@ enum TokenLoadOutcome {
 /// concurrent calls from double-refreshing rotating tokens and closes the reset-vs-refresh race).
 pub(crate) struct OAuthBearerProvider {
     url: String,
-    allow_private_http: bool,
+    allow_private_http: Arc<AtomicBool>,
     cred_store: McpCredentialStore,
     /// Serializes `AuthorizationManager` initialization, token refresh, and `reset()`.
     auth_manager: tokio::sync::Mutex<Option<AuthorizationManager>>,
@@ -326,7 +327,7 @@ pub(crate) struct OAuthBearerProvider {
 impl OAuthBearerProvider {
     pub(crate) fn new(
         url: String,
-        allow_private_http: bool,
+        allow_private_http: Arc<AtomicBool>,
         cred_store: McpCredentialStore,
     ) -> Self {
         Self {
@@ -371,9 +372,12 @@ impl OAuthBearerProvider {
         slot_guard: &'a mut Option<AuthorizationManager>,
     ) -> Result<&'a mut AuthorizationManager, AuthError> {
         if slot_guard.is_none() {
-            let mut mgr =
-                new_auth_manager(&self.url, self.allow_private_http, self.cred_store.clone())
-                    .await?;
+            let mut mgr = new_auth_manager(
+                &self.url,
+                self.allow_private_http.load(Ordering::Acquire),
+                self.cred_store.clone(),
+            )
+            .await?;
             let resolution = mgr.resolve_metadata().await?;
             mgr.set_metadata(resolution.metadata);
             if mgr.initialize_from_store().await? {
@@ -1029,7 +1033,11 @@ mod tests {
             .await
             .unwrap();
 
-        let provider = OAuthBearerProvider::new("https://example.com/mcp".into(), false, store);
+        let provider = OAuthBearerProvider::new(
+            "https://example.com/mcp".into(),
+            Arc::new(AtomicBool::new(false)),
+            store,
+        );
 
         backing.fail_get.store(true, Ordering::SeqCst);
         let err = provider.bearer_token().await.unwrap_err();

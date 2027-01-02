@@ -211,7 +211,7 @@ impl ManagerInner {
             &session_cwd,
             &base_env,
             access,
-            self.options.allow_private_http,
+            self.allow_private_http(),
         );
 
         // Secondary fast path (e.g., pooled connection opened by another session or scope).
@@ -418,7 +418,7 @@ impl ManagerInner {
                     url,
                     headers,
                     plan.base_env,
-                    self.options.allow_private_http,
+                    self.allow_private_http(),
                 )
                 .inspect_err(|err| {
                     self.record_connect_error(plan, McpProblemKind::InvalidConfig, err);
@@ -426,7 +426,7 @@ impl ManagerInner {
 
                 let dynamic_auth = self.oauth_provider_for(headers, &target);
                 let http_client =
-                    AxoStreamableHttpClient::new(self.http_client.clone(), dynamic_auth);
+                    AxoStreamableHttpClient::new(self.http_client(), dynamic_auth);
 
                 let connect_fut = connect_http(
                     &target,
@@ -887,7 +887,7 @@ impl ManagerInner {
             let cred_store = McpCredentialStore::new(Arc::clone(creds), &target.url);
             Arc::new(OAuthBearerProvider::new(
                 target.url.clone(),
-                self.options.allow_private_http,
+                Arc::clone(&self.allow_private_http),
                 cred_store,
             ))
         }));
@@ -931,7 +931,7 @@ impl ManagerInner {
             url,
             headers,
             &base_env,
-            self.options.allow_private_http,
+            self.allow_private_http(),
         )?;
 
         let (last_www_auth, required_scope) = {
@@ -951,7 +951,7 @@ impl ManagerInner {
             client_name: &self.options.client_name,
             host_cimd_url: self.options.oauth_client_metadata_url.as_deref(),
             callback_port: self.options.oauth_callback_port,
-            allow_private_http: self.options.allow_private_http,
+            allow_private_http: self.allow_private_http(),
             last_www_authenticate: last_www_auth.as_deref(),
             required_scope: required_scope.as_deref(),
             interaction,
@@ -986,7 +986,7 @@ impl ManagerInner {
                 url,
                 headers,
                 &base_env,
-                self.options.allow_private_http,
+                self.allow_private_http(),
             )?;
             let slot = auth_slot_key(&http_target.url);
             if let Some(creds) = &self.options.credentials {

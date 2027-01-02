@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axo::EnvMap;
@@ -195,18 +196,18 @@ pub(crate) fn validate_mcp_http_url(
 /// `allow_private_http` is enabled, and rejects private IPs unless allowed.
 #[derive(Debug, Clone)]
 pub(crate) struct SsrfSafeResolver {
-    allow_private_http: bool,
+    allow_private_http: Arc<AtomicBool>,
 }
 
 impl SsrfSafeResolver {
-    pub(crate) fn new(allow_private_http: bool) -> Self {
+    pub(crate) fn new(allow_private_http: Arc<AtomicBool>) -> Self {
         Self { allow_private_http }
     }
 }
 
 impl Resolve for SsrfSafeResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let allow_private = self.allow_private_http;
+        let allow_private = self.allow_private_http.load(Ordering::Acquire);
         let host = name.as_str().to_owned();
         Box::pin(async move {
             let explicit_loopback = is_explicit_loopback_host(&host);
@@ -245,7 +246,7 @@ impl Resolve for SsrfSafeResolver {
 /// Builds a dedicated `reqwest::Client` with connect timeouts, SSRF DNS filtering, and
 /// same-origin redirect enforcement (preventing custom headers/tokens from leaking cross-origin).
 pub(crate) fn build_safe_http_client(
-    allow_private_http: bool,
+    allow_private_http: Arc<AtomicBool>,
     connect_timeout: Duration,
 ) -> Result<reqwest::Client, Error> {
     let redirect = Policy::custom(|attempt| {
@@ -954,7 +955,9 @@ mod tests {
             let _ = axum::serve(redir_listener, redirect_app).await;
         });
 
-        let client = build_safe_http_client(false, Duration::from_secs(5)).unwrap();
+        let client =
+            build_safe_http_client(Arc::new(AtomicBool::new(false)), Duration::from_secs(5))
+                .unwrap();
         let resp = client
             .post(format!("http://127.0.0.1:{redir_port}/mcp"))
             .header("x-custom-secret", "top-secret")

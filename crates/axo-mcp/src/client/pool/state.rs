@@ -232,6 +232,7 @@ impl Drop for InFlightGuard<'_> {
 pub(crate) struct ManagedConnection {
     pub(crate) key: String,
     pub(crate) server_name: String,
+    pub(crate) is_http: bool,
     pub(crate) scope: ConnectionScope,
     pub(crate) partition: PoolPartition,
     pub(crate) idle_stop_secs: Option<u64>,
@@ -261,6 +262,7 @@ impl ManagedConnection {
         Self {
             key,
             server_name,
+            is_http: matches!(live, LiveConnection::Http(_)),
             scope,
             partition,
             idle_stop_secs: configured.config.effective_idle_stop_secs(),
