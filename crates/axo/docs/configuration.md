@@ -91,6 +91,7 @@ The `drive` example requires `--dir <dir>`; `memory` uses it only with `--model`
 | `ConfigLayer::skill_roots` (project layer) | `read` | `project.files.config` and `project.files.skills` | Explicit project skill roots, after project `.agents/skills` and before explicit user roots |
 | `ConfigLayer::{agent_roots, mode_roots, keyword_roots}` (project layer) | `trust` | `project.files.config` | Explicit project definition roots, before the corresponding user roots |
 | `AGENTS.md`, `CLAUDE.md`, … | `read` | `contextFiles` map | Context files loaded from the git root to `cwd` at startup and on demand in subdirectories |
+| `.mcp.json`, `mcp.json` (`axo-mcp` client) | `trust` | `project.files.mcp` | First existing file among `<root>/.mcp.json`, `<root>/mcp.json`, and `<cwd>/.mcp.json` (when `cwd` differs from the git root), discovered by `axo-mcp` `McpManager` (ignored under `Ignore`; reported as `McpServerPhase::Untrusted` under `Read`). See [MCP client](extending.md#session-backends-external-drivers-mcp--acp) for parsing and validation rules |
 
 ## Settings (`axo::Settings`)
 
@@ -167,7 +168,8 @@ A layer's `settings` is a JSON object (`serde_json::Value`); how a host stores o
   "project": {
     "files": {
       "skills": true,
-      "config": true
+      "config": true,
+      "mcp": true
     },
     "access": "read",
     "paths": {}
@@ -257,6 +259,7 @@ The `project` block is **user-only**: it is honored only in the user layer. In a
 - `project.files` (`axo::ProjectFiles`):
   - `project.files.skills` (`true`): read project `.agents/skills/` and use explicit `skill_roots` from the project layer if acquired.
   - `project.files.config` (`true`): acquire the host's project layer (`ConfigSource::project`), which supplies settings, prompt overrides, and definition roots subject to the [project resource gates](#project-resources). `false` skips that layer without disabling project context files or `.agents/skills/` discovery.
+  - `project.files.mcp` (`true`): allow project `.mcp.json` / `mcp.json` server discovery by `axo-mcp` `McpManager` when project access is `Trust`. At `Read` or `Ignore`, project MCP servers are never started (`McpServerPhase::Untrusted` at `Read`).
 - `project.access` (`"read"`): default `ProjectAccess` when no glob in `project.paths` matches the project root (the git root, or `cwd` outside a repository).
 - `project.paths` (`{}`): ordered map of globs over the project root to `"ignore"`, `"read"`, or `"trust"` (an invalid glob is skipped with a warning). Evaluated in map order with the last matching pattern winning (for example `{"/repo/**": "trust", "~/scratch/**": "ignore"}`). `~/` expands to `$HOME` (skipped if `HOME` is unset), and `/` is matched literally (`literal_separator(true)`).
 
@@ -571,7 +574,7 @@ One `Models` serves the host's lifetime; registrations and open sessions survive
 | `openai-completions` | `supportsMidConvoSystemMessages` and `supportsMidConvoToolAdditions` | `Additions` |
 | `provider-encoded` | None: the model's `toolChanges` (`"none"`, `"additions"`, `"changes"`), absent meaning `"none"` | As declared |
 
-An absent flag counts as false for this check; all other combinations return `None`. `toolChanges` on a model of any other API is rejected at registration. Sessions use this capability to promote a deferred tool after its documentation is read. Without promotion, calling or mounting deferred tools leaves the system prompt and declared tool list unchanged while a dispatcher is already present; see [Deferred tools](prompts-and-context.md#deferred-tools).
+An absent flag counts as false for this check; all other combinations return `None`. `toolChanges` on a model of any other API is rejected at registration. Sessions use this capability to promote a deferred tool after its documentation is read. Without promotion, calling or mounting deferred tools leaves the system prompt and declared tool list unchanged while a dispatcher is already present; see [Deferred and hidden tools](prompts-and-context.md#deferred-and-hidden-tools).
 
 ## Config values
 

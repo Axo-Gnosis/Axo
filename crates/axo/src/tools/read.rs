@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::files::{IMAGE_SNIFF_BYTES, detect_image_mime, process_image};
+use crate::tools::files::{detect_image_mime, process_image};
 use crate::tools::outline::{self, Row};
 use crate::tools::selector::{self, LineSpec, Paths};
 use crate::tools::truncate::{
@@ -197,37 +197,64 @@ impl ReadTool {
         } else {
             self.tools.read_file(cancel, &target, None).await?
         };
-        let (absolute, shown, bytes, record) = match read {
+        enum ReadSource {
+            File {
+                path: PathBuf,
+                record: Box<FileRecord>,
+            },
+            VirtualBinary {
+                mime_type: Option<String>,
+            },
+        }
+
+        let (shown, bytes, source) = match read {
             FileRead::File {
                 path,
                 label,
                 bytes,
                 record,
-            } => (path, label.unwrap_or(target), bytes, record),
-            FileRead::Virtual { url, text } => {
-                if url.scheme == "tool" && !url.path.is_empty() {
-                    self.tools.deferred.request(&url.path);
+            } => (
+                label.unwrap_or(target),
+                bytes,
+                ReadSource::File {
+                    path,
+                    record: Box::new(record),
+                },
+            ),
+            FileRead::Virtual { url, content } => match content {
+                crate::schemes::SchemeRead::Text(text) => {
+                    if url.scheme == "tool" && !url.path.is_empty() && !url.path.ends_with('/') {
+                        self.tools.deferred.request(&url.path);
+                    }
+                    check_cancel(cancel)?;
+                    if let Some(page) = page {
+                        return line_page(&text, &url.to_string(), page, program.is_some());
+                    }
+                    return text_piece(&text, &url.to_string(), specs, budget, program, None);
                 }
-                check_cancel(cancel)?;
-                if let Some(page) = page {
-                    return line_page(&text, &url.to_string(), page, program.is_some());
-                }
-                return text_piece(&text, &url.to_string(), specs, budget, program, None);
-            }
+                crate::schemes::SchemeRead::Binary { bytes, mime_type } => (
+                    url.to_string(),
+                    bytes,
+                    ReadSource::VirtualBinary { mime_type },
+                ),
+            },
         };
 
+        let sniffed_image = detect_image_mime(&bytes);
+        let is_binary = matches!(source, ReadSource::VirtualBinary { .. }) || bytes.contains(&0);
+
+        check_cancel(cancel)?;
         if let Some(page) = page {
-            if detect_image_mime(&bytes[..bytes.len().min(IMAGE_SNIFF_BYTES)]).is_some() {
+            if sniffed_image.is_some() {
                 return Err(ToolError(format!(
                     "{shown} is an image; lineBytes applies to text"
                 )));
             }
-            if bytes.contains(&0) {
+            if is_binary {
                 return Err(ToolError(format!(
                     "{shown} is binary; lineBytes applies to text"
                 )));
             }
-            check_cancel(cancel)?;
             return line_page(
                 &String::from_utf8_lossy(&bytes),
                 &shown,
@@ -239,73 +266,86 @@ impl ReadTool {
         let context = budget.is_some();
         // A scripted read leaves nested instructions for the first direct read there.
         let instructions = context && program.is_none();
-        let mut piece =
-            if let Some(mime) = detect_image_mime(&bytes[..bytes.len().min(IMAGE_SNIFF_BYTES)]) {
-                if specs.is_some() {
-                    return Err(ToolError(format!(
-                        "{shown} is an image; line selectors apply to text"
-                    )));
-                }
-                let file = program.map(|_| ReadPiece {
-                    path: shown,
-                    data: ReadData::Image { bytes: bytes.len() },
-                });
-                let blocks = if context {
-                    tokio::task::spawn_blocking(move || image_blocks(&bytes, mime))
-                        .await
-                        .map_err(|error| ToolError(error.to_string()))?
-                } else {
-                    Vec::new()
-                };
-                Piece {
-                    blocks,
-                    record: None,
-                    entry: None,
-                    file,
-                }
-            } else if bytes.contains(&0) {
-                if specs.is_some() {
-                    return Err(ToolError(format!(
-                        "{shown} is binary; line selectors apply to text"
-                    )));
-                }
-                let blocks = if context {
-                    vec![UserBlock::Text {
-                        text: format!("Binary file: {shown} ({} bytes)", bytes.len()),
-                    }]
-                } else {
-                    Vec::new()
-                };
-                let file = program.map(|_| ReadPiece {
-                    path: shown,
-                    data: ReadData::Binary { bytes: bytes.len() },
-                });
-                Piece {
-                    blocks,
-                    record: None,
-                    entry: None,
-                    file,
-                }
+        let mut piece = if let Some(mime) = sniffed_image {
+            if specs.is_some() {
+                return Err(ToolError(format!(
+                    "{shown} is an image; line selectors apply to text"
+                )));
+            }
+            let file = program.map(|_| ReadPiece {
+                path: shown,
+                data: ReadData::Image { bytes: bytes.len() },
+            });
+            let blocks = if context {
+                tokio::task::spawn_blocking(move || image_blocks(&bytes, mime))
+                    .await
+                    .map_err(|error| ToolError(error.to_string()))?
             } else {
-                let can_outline =
-                    self.outline_min_bytes > 0 && bytes.len() as u64 >= self.outline_min_bytes;
-                text_piece(
-                    &String::from_utf8_lossy(&bytes),
-                    &shown,
-                    specs,
-                    budget,
-                    program,
-                    Some((&absolute, can_outline)),
-                )?
+                Vec::new()
             };
+            Piece {
+                blocks,
+                record: None,
+                entry: None,
+                file,
+            }
+        } else if is_binary {
+            if specs.is_some() {
+                return Err(ToolError(format!(
+                    "{shown} is binary; line selectors apply to text"
+                )));
+            }
+            let summary = match &source {
+                ReadSource::VirtualBinary {
+                    mime_type: Some(mime),
+                } => format!("Binary resource: {shown} ({} bytes, {mime})", bytes.len()),
+                ReadSource::VirtualBinary { mime_type: None } => {
+                    format!("Binary resource: {shown} ({} bytes)", bytes.len())
+                }
+                ReadSource::File { .. } => format!("Binary file: {shown} ({} bytes)", bytes.len()),
+            };
+            let blocks = if context {
+                vec![UserBlock::Text { text: summary }]
+            } else {
+                Vec::new()
+            };
+            let file = program.map(|_| ReadPiece {
+                path: shown,
+                data: ReadData::Binary { bytes: bytes.len() },
+            });
+            Piece {
+                blocks,
+                record: None,
+                entry: None,
+                file,
+            }
+        } else {
+            let file = match &source {
+                ReadSource::File { path, .. } => {
+                    let can_outline =
+                        self.outline_min_bytes > 0 && bytes.len() as u64 >= self.outline_min_bytes;
+                    Some((path.as_path(), can_outline))
+                }
+                ReadSource::VirtualBinary { .. } => None,
+            };
+            text_piece(
+                &String::from_utf8_lossy(&bytes),
+                &shown,
+                specs,
+                budget,
+                program,
+                file,
+            )?
+        };
 
         check_cancel(cancel)?;
-        if instructions {
-            piece
-                .blocks
-                .extend(self.tools.context.attach(&absolute).await);
+        if instructions && let ReadSource::File { path, .. } = &source {
+            piece.blocks.extend(self.tools.context.attach(path).await);
         }
-        piece.record = Some(record);
+        piece.record = match source {
+            ReadSource::File { record, .. } => Some(*record),
+            ReadSource::VirtualBinary { .. } => None,
+        };
         Ok(piece)
     }
 }
@@ -1001,5 +1041,184 @@ mod tests {
         let (header, _) = text[0].split_once('\n').unwrap();
         let total = source.lines().count();
         assert_eq!(header, format!("big.rs:1-{total} ({total} lines)"));
+    }
+
+    #[tokio::test]
+    async fn virtual_url_selectors_and_binary_resources() {
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use axo_agent::ToolError;
+
+        use crate::schemes::{Scheme, SchemeContext, SchemeRead, SchemeUrl, Target};
+
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Valid PNG header + >64-byte tEXt padding chunk + acTL chunk past byte 64.
+        let mut apng = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        apng.extend_from_slice(&13u32.to_be_bytes());
+        apng.extend_from_slice(b"IHDR");
+        apng.extend_from_slice(&[0; 13]);
+        apng.extend_from_slice(&[0; 4]);
+        let pad_len = 50u32;
+        apng.extend_from_slice(&pad_len.to_be_bytes());
+        apng.extend_from_slice(b"tEXt");
+        apng.extend(std::iter::repeat_n(b'p', pad_len as usize));
+        apng.extend_from_slice(&[0; 4]);
+        assert!(apng.len() > 64);
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&[0; 8]);
+        apng.extend_from_slice(&[0; 4]);
+
+        struct TestMcp {
+            png: Vec<u8>,
+            apng: Vec<u8>,
+        }
+
+        #[async_trait]
+        impl Scheme for TestMcp {
+            fn name(&self) -> &str {
+                "mcp"
+            }
+            async fn resolve(
+                &self,
+                _url: &SchemeUrl,
+                _cx: &SchemeContext,
+            ) -> Result<Target, ToolError> {
+                Ok(Target::Virtual)
+            }
+            async fn read(
+                &self,
+                url: &SchemeUrl,
+                _cx: &SchemeContext,
+            ) -> Result<SchemeRead, ToolError> {
+                match url.path.as_str() {
+                    "srv/" => Ok(SchemeRead::Text(
+                        (1..=10)
+                            .map(|n| format!("item-{n}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )),
+                    "svc/doc" => Ok(SchemeRead::Text(
+                        (1..=30)
+                            .map(|n| format!("line-{n}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )),
+                    "bin/png" => Ok(SchemeRead::Binary {
+                        bytes: self.png.clone(),
+                        mime_type: Some("image/png".into()),
+                    }),
+                    "bin/apng" => Ok(SchemeRead::Binary {
+                        bytes: self.apng.clone(),
+                        mime_type: Some("image/png".into()),
+                    }),
+                    "bin/corrupt" => Ok(SchemeRead::Binary {
+                        bytes: b"not a png".to_vec(),
+                        mime_type: Some("image/png".into()),
+                    }),
+                    "bin/raw" => Ok(SchemeRead::Binary {
+                        bytes: vec![0, 1, 2],
+                        mime_type: Some("application/octet-stream".into()),
+                    }),
+                    "bin/nomime" => Ok(SchemeRead::Binary {
+                        bytes: vec![0xff, 0xfe],
+                        mime_type: None,
+                    }),
+                    other => Ok(SchemeRead::Text(format!("PATH={other}"))),
+                }
+            }
+        }
+
+        let fx = Fixture::new();
+        fx.session
+            .schemes
+            .set_host(&[Arc::new(TestMcp { png, apng })])
+            .unwrap();
+
+        let (text, _) = read(&fx, json!("mcp://svc/https://host:443")).await;
+        assert!(text[0].contains("PATH=svc/https://host:443"), "{text:?}");
+        let (text, _) = read(&fx, json!("mcp://lib/urn:isbn:0451450523")).await;
+        assert!(text[0].contains("PATH=lib/urn:isbn:0451450523"), "{text:?}");
+        let (text, _) = read(&fx, json!("mcp://srv/:5")).await;
+        assert!(
+            text[0].contains("5\titem-5")
+                && !text[0].contains("item-4")
+                && !text[0].contains("item-6"),
+            "{text:?}"
+        );
+        let (text, _) = read(&fx, json!("mcp://svc/doc:10-12")).await;
+        assert!(
+            text[0].contains("line-10")
+                && text[0].contains("line-12")
+                && !text[0].contains("line-13"),
+            "{text:?}"
+        );
+
+        let png_out = fx.call("read", json!({ "path": "mcp://bin/png" })).await;
+        assert!(!png_out.is_error, "{:?}", png_out.content);
+        assert!(texts(&png_out.content)[0].contains("Read image file [image/png]"));
+        assert!(matches!(
+            png_out.content.get(1),
+            Some(UserBlock::Image { mime_type, .. }) if mime_type == "image/png"
+        ));
+
+        for (path, expected_substr) in [
+            (
+                "mcp://bin/raw",
+                "Binary resource: mcp://bin/raw (3 bytes, application/octet-stream)",
+            ),
+            (
+                "mcp://bin/nomime",
+                "Binary resource: mcp://bin/nomime (2 bytes)",
+            ),
+            ("mcp://bin/apng", "Binary resource: mcp://bin/apng"),
+            ("mcp://bin/corrupt", "Binary resource: mcp://bin/corrupt"),
+        ] {
+            let out = fx.call("read", json!({ "path": path })).await;
+            assert!(!out.is_error, "{path}: {:?}", out.content);
+            assert!(
+                texts(&out.content)[0].contains(expected_substr),
+                "{path}: {:?}",
+                out.content
+            );
+            assert!(
+                !out.content
+                    .iter()
+                    .any(|b| matches!(b, UserBlock::Image { .. })),
+                "{path} must not inline as an image"
+            );
+        }
+
+        for (args, expected) in [
+            (
+                json!({ "path": "mcp://bin/png:1" }),
+                "line selectors apply to text",
+            ),
+            (
+                json!({ "path": "mcp://bin/raw:1" }),
+                "line selectors apply to text",
+            ),
+            (
+                json!({ "path": "mcp://bin/png", "lineBytes": { "line": 1, "offset": 0 } }),
+                "lineBytes applies to text",
+            ),
+            (
+                json!({ "path": "mcp://bin/raw", "lineBytes": { "line": 1, "offset": 0 } }),
+                "lineBytes applies to text",
+            ),
+        ] {
+            let out = fx.call("read", args.clone()).await;
+            assert!(out.is_error, "{args}");
+            assert!(
+                texts(&out.content)[0].contains(expected),
+                "{args}: {:?}",
+                out.content
+            );
+        }
     }
 }

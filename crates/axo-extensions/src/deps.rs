@@ -291,7 +291,7 @@ impl Inner {
             || state
                 .accepted
                 .get(id)
-                .is_none_or(|(m, _)| m.package != package)
+                .is_none_or(|accepted| accepted.member.package != package)
         {
             return;
         }

@@ -395,7 +395,8 @@ impl SessionHooks {
             finished: false,
         };
 
-        let result: Result<((Selection, bool), Engine, Vec<(String, Value)>), Error> = async {
+        type SwitchOutcome = ((Selection, bool), Engine, Vec<(String, Value)>);
+        let result: Result<SwitchOutcome, Error> = async {
             let prepared = match &target {
                 ActiveModel::Registry(native_model) => {
                     let next_agent = hooks.build_native_engine(

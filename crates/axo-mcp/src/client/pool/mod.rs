@@ -1,0 +1,241 @@
+//! Connection pooling, lazy startup, idle reaping, and `rmcp::ClientHandler` integration.
+
+mod connect;
+mod rpc;
+mod session;
+mod state;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use futures::future::join_all;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use crate::Error;
+
+use super::cache::{CachedCatalog, DiskCatalogCache};
+use super::config::{DEFAULT_CONNECT_TIMEOUT_SECS, McpDiagnostic};
+use super::http::build_safe_http_client;
+use super::{McpEvent, McpManagerOptions, McpServerStatus, McpToolSummary};
+
+pub(crate) use rpc::McpClientHandler;
+pub(crate) use state::{ServerRecord, lock_unpoisoned};
+
+use state::{ManagedConnection, ManagerState, ResolvedRecord};
+
+pub(crate) struct ManagerInner {
+    pub(crate) options: McpManagerOptions,
+    pub(crate) cache: Option<DiskCatalogCache>,
+    pub(crate) http_client: reqwest::Client,
+    state: Mutex<ManagerState>,
+    next_handler_id: AtomicU64,
+    pub(crate) events: broadcast::Sender<McpEvent>,
+    pub(crate) shutdown_token: CancellationToken,
+}
+
+impl Drop for ManagerInner {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+        let conns: Vec<Arc<ManagedConnection>> = {
+            let mut state = self.lock_state();
+            if let Some(task) = state.reaper_task.take() {
+                task.abort();
+            }
+            // Dropping AttachedSession aborts its watcher_task.
+            state.sessions.clear();
+            state.connections.drain().map(|(_, c)| c).collect()
+        };
+        if !conns.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    join_all(conns.into_iter().map(|c| async move { c.close().await })).await;
+                });
+            } else {
+                for conn in conns {
+                    conn.conn_cancel.cancel();
+                }
+            }
+        }
+    }
+}
+
+impl ManagerInner {
+    pub(crate) fn new(options: McpManagerOptions) -> Result<Arc<Self>, Error> {
+        let connect_timeout = options
+            .connect_timeout
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
+        let http_client = build_safe_http_client(options.allow_private_http, connect_timeout)?;
+        let cache = options.cache_dir.clone().map(DiskCatalogCache::new);
+        let (events, _) = broadcast::channel(256);
+        let shutdown_token = CancellationToken::new();
+
+        let inner = Arc::new(Self {
+            options,
+            cache,
+            http_client,
+            state: Mutex::new(ManagerState::new()),
+            next_handler_id: AtomicU64::new(1),
+            events,
+            shutdown_token,
+        });
+
+        // Start background idle reaper for local stdio servers.
+        let weak = Arc::downgrade(&inner);
+        let token = inner.shutdown_token.clone();
+        let interval = inner
+            .options
+            .idle_check_interval
+            .unwrap_or_else(|| Duration::from_secs(15));
+        let reaper = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let Some(mgr) = weak.upgrade() else { break };
+                        mgr.reap_idle_connections().await;
+                    }
+                }
+            }
+        });
+        inner.lock_state().reaper_task = Some(reaper);
+
+        Ok(inner)
+    }
+
+    pub(super) fn lock_state(&self) -> MutexGuard<'_, ManagerState> {
+        lock_unpoisoned(&self.state)
+    }
+
+    pub(super) fn next_handler_id(&self) -> u64 {
+        self.next_handler_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn emit(&self, event: McpEvent) {
+        let _ = self.events.send(event);
+    }
+
+    pub(super) fn connect_timeout(&self) -> Duration {
+        self.options
+            .connect_timeout
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+    }
+
+    /// Reads the effective server record for `(session_id, server_name)` strictly from that scope
+    /// (`AttachedSession::records` for `Some(sid)`, `global_records` for `None`).
+    pub(super) fn get_effective_record(
+        &self,
+        session_id: Option<&str>,
+        server_name: &str,
+    ) -> Result<ResolvedRecord, Error> {
+        let state = self.lock_state();
+        let rec = state
+            .record(session_id, server_name)
+            .ok_or_else(|| Error::ServerNotFound(server_name.to_owned()))?;
+        let configured = rec
+            .configured
+            .clone()
+            .ok_or_else(|| Error::ServerNotFound(server_name.to_owned()))?;
+        Ok(ResolvedRecord {
+            configured,
+            active_conn_key: rec.active_conn_key.clone(),
+            protocol_version: rec.protocol_version.clone(),
+        })
+    }
+
+    pub(crate) fn global_servers(&self) -> Vec<McpServerStatus> {
+        self.lock_state()
+            .global_records
+            .values()
+            .map(ServerRecord::status)
+            .collect()
+    }
+
+    pub(crate) fn session_servers(&self, session_id: &str) -> Vec<McpServerStatus> {
+        self.lock_state()
+            .sessions
+            .get(session_id)
+            .map(|a| a.records.values().map(ServerRecord::status).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn server_status(
+        &self,
+        session_id: Option<&str>,
+        server: &str,
+    ) -> Option<McpServerStatus> {
+        self.lock_state()
+            .record(session_id, server)
+            .map(ServerRecord::status)
+    }
+
+    pub(crate) fn server_tools(
+        &self,
+        session_id: Option<&str>,
+        server: &str,
+    ) -> Vec<McpToolSummary> {
+        self.lock_state()
+            .record(session_id, server)
+            .map(ServerRecord::tool_summaries)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn active_server_names(&self, session_id: Option<&str>) -> Vec<String> {
+        self.lock_state()
+            .records(session_id)
+            .into_iter()
+            .flat_map(|map| map.iter())
+            .filter(|(_, r)| r.is_active())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub(crate) fn diagnostics(&self) -> Vec<McpDiagnostic> {
+        self.lock_state().diagnostics.clone()
+    }
+
+    pub(crate) fn session_diagnostics(&self, session_id: &str) -> Vec<String> {
+        self.lock_state()
+            .sessions
+            .get(session_id)
+            .map(|a| a.diagnostics.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `(server_name, catalog)` for every active server in `session_id` with a loaded
+    /// catalog.
+    pub(crate) fn session_catalogs(&self, session_id: &str) -> Vec<(String, Arc<CachedCatalog>)> {
+        self.lock_state()
+            .sessions
+            .get(session_id)
+            .map(|attached| {
+                attached
+                    .records
+                    .iter()
+                    .filter(|(_, rec)| rec.is_active())
+                    .filter_map(|(name, rec)| {
+                        rec.catalog.as_ref().map(|c| (name.clone(), Arc::clone(c)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns:
+    /// - `None` if `session_id` or `server` is unknown,
+    /// - `Some(None)` if `server` exists in `session_id` without a loaded catalog yet,
+    /// - `Some(Some(catalog))` if its catalog is loaded.
+    pub(crate) fn session_catalog(
+        &self,
+        session_id: &str,
+        server: &str,
+    ) -> Option<Option<Arc<CachedCatalog>>> {
+        let state = self.lock_state();
+        let rec = state.record(Some(session_id), server)?;
+        Some(rec.catalog.clone())
+    }
+}

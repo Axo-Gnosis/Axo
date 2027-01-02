@@ -128,6 +128,9 @@ pub struct McpServerOptions {
     pub fold_guidelines: bool,
     /// Omit tools where `SessionToolInfo::allowed_in_mode` is `false` from `tools/list`.
     pub filter_disallowed_in_mode: bool,
+    /// Include `Exposure::Hidden` tools in `tools/list` (default `false`: keep them behind
+    /// `tool://<group>/` and `call`).
+    pub include_hidden_tools: bool,
     /// Interval for `notifications/progress` keepalives when a caller sends `_meta.progressToken`.
     /// Set to `Duration::ZERO` to disable heartbeats.
     pub progress_interval: Duration,
@@ -144,6 +147,7 @@ impl fmt::Debug for McpServerOptions {
             .field("guide_tool_name", &self.guide_tool_name)
             .field("fold_guidelines", &self.fold_guidelines)
             .field("filter_disallowed_in_mode", &self.filter_disallowed_in_mode)
+            .field("include_hidden_tools", &self.include_hidden_tools)
             .field("progress_interval", &self.progress_interval)
             .field("has_call_id_resolver", &self.call_id_resolver.is_some())
             .finish()
@@ -166,6 +170,7 @@ impl McpServerOptions {
             guide_tool_name: DEFAULT_GUIDE_TOOL_NAME.to_owned(),
             fold_guidelines: true,
             filter_disallowed_in_mode: false,
+            include_hidden_tools: false,
             progress_interval: DEFAULT_PROGRESS_INTERVAL,
             call_id_resolver: None,
         }
@@ -180,6 +185,7 @@ impl McpServerOptions {
             guide_tool_name: DEFAULT_GUIDE_TOOL_NAME.to_owned(),
             fold_guidelines: false,
             filter_disallowed_in_mode: false,
+            include_hidden_tools: false,
             progress_interval: DEFAULT_PROGRESS_INTERVAL,
             call_id_resolver: None,
         }
@@ -301,6 +307,9 @@ impl<T: McpSessionTarget> SessionMcpServer<T> {
             if self.opts.filter_disallowed_in_mode && !info.allowed_in_mode {
                 continue;
             }
+            if info.exposure == axo::Exposure::Hidden && !self.opts.include_hidden_tools {
+                continue;
+            }
             out.push(self.map_tool(info));
         }
         out
@@ -399,7 +408,9 @@ impl<T: McpSessionTarget + 'static> ServerHandler for SessionMcpServer<T> {
             .tools_for(self.opts.delivery)
             .into_iter()
             .find(|info| {
-                info.name == name && (!self.opts.filter_disallowed_in_mode || info.allowed_in_mode)
+                info.name == name
+                    && (!self.opts.filter_disallowed_in_mode || info.allowed_in_mode)
+                    && (self.opts.include_hidden_tools || info.exposure != axo::Exposure::Hidden)
             })
             .map(|info| self.map_tool(info))
     }

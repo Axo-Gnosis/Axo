@@ -178,6 +178,7 @@ pub(crate) fn build_search_tool(agy: Agy, opts: SearchToolOptions) -> HostTool {
     let host_tool = match opts.exposure {
         Exposure::Direct => HostTool::direct(factory),
         Exposure::Deferred => HostTool::deferred(factory),
+        Exposure::Hidden => HostTool::hidden(factory).with_group("axo-agy"),
     };
     host_tool.with_origin("axo-agy")
 }

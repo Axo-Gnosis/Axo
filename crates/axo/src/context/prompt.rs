@@ -16,6 +16,7 @@ use crate::context::files::ContextFile;
 use crate::context::skills::{Skill, escape_xml};
 use crate::context::{Diagnostic, DiagnosticOrigin};
 use crate::session::DeliveryMode;
+use crate::tools::deferred::DeferredEntry;
 
 /// A built prompt: section name → rendered `<name>\n{body}\n</name>`, in prompt order
 /// `delegation, system, agent, docs, tools, schemes, work, prose, project_context, skills, team, cwd, dev_shell, date, <host sections>`,
@@ -91,7 +92,7 @@ pub(crate) struct PromptShape {
     pub agent: Option<String>,
     /// Active tools; their guidelines make the `tools` section.
     pub tools: Vec<Arc<dyn Tool>>,
-    pub deferred: Vec<Arc<dyn Tool>>,
+    pub deferred: Vec<DeferredEntry>,
     pub context_files: Vec<ContextFile>,
     /// Sections the persona disables (`None`), applied before host sections.
     pub agent_sections: Vec<(String, Option<String>)>,

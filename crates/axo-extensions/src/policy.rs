@@ -11,9 +11,8 @@ use axo_macros::expose;
 use serde_json::Value;
 
 use crate::Inner;
-use crate::manifest::Member;
 use crate::peer::Refusal;
-use crate::session::Contribution;
+use crate::reconcile::Accepted;
 
 /// One extension's model policy layer and the rules it set at runtime, which win over its
 /// manifest's.
@@ -55,12 +54,12 @@ impl Inner {
     pub(crate) fn sync_policies(
         &self,
         policies: &mut HashMap<String, ExtensionPolicy>,
-        accepted: &HashMap<String, (Member, Arc<Contribution>)>,
+        accepted: &HashMap<String, Accepted>,
     ) -> Result<(), axo_ai::Error> {
         policies.retain(|id, _| accepted.contains_key(id));
-        for (id, (member, _)) in accepted {
+        for (id, entry) in accepted {
             let runtime = policies.get(id).and_then(|policy| policy.runtime.clone());
-            self.apply_policy(policies, id, runtime, member.model_policy.as_ref())?;
+            self.apply_policy(policies, id, runtime, entry.member.model_policy.as_ref())?;
         }
         Ok(())
     }
@@ -97,13 +96,18 @@ impl<'a> PolicyWire<'a> {
         let unit = &self.target.unit;
         let mut state = unit.lock();
         let state = &mut *state;
-        let Some((member, _)) = state.accepted.get(id) else {
+        let Some(entry) = state.accepted.get(id) else {
             return Err(InvokeError::InvalidArguments(format!(
                 "extension {id} is not enabled"
             )));
         };
-        unit.apply_policy(&mut state.policies, id, rules, member.model_policy.as_ref())
-            .map_err(|error| InvokeError::InvalidArguments(error.to_string()))
+        unit.apply_policy(
+            &mut state.policies,
+            id,
+            rules,
+            entry.member.model_policy.as_ref(),
+        )
+        .map_err(|error| InvokeError::InvalidArguments(error.to_string()))
     }
 }
 

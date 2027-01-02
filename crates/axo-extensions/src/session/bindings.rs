@@ -592,9 +592,13 @@ impl Scheme for RemoteScheme {
         }
     }
 
-    async fn read(&self, url: &SchemeUrl, cx: &SchemeContext) -> Result<String, ToolError> {
+    async fn read(
+        &self,
+        url: &SchemeUrl,
+        cx: &SchemeContext,
+    ) -> Result<axo::SchemeRead, ToolError> {
         let value = self.call("schemeRead", "read", url, cx, None).await?;
-        self.text("read", value)
+        self.text("read", value).map(axo::SchemeRead::Text)
     }
 
     async fn write(

@@ -437,9 +437,7 @@ async fn inject_mid_turn(
     // `[round N-1, steer/deliveries/setup, round N]`. On `PostInvocation`, only flush when we are
     // actually injecting steps with `force_continue` so a normal turn ending leaves the active
     // round for `finish_turn` (preserving its stop reason and `PromptResponse.usage`).
-    if allow_continuation
-        && let Err(err) = run_bridge.flush_round_before_next_invocation().await
-    {
+    if allow_continuation && let Err(err) = run_bridge.flush_round_before_next_invocation().await {
         if setup_dirty {
             run_bridge.set_setup_dirty();
         }
@@ -496,8 +494,7 @@ async fn inject_mid_turn(
     if setup_dirty && !emitted_setup_notice {
         let guidance = run_bridge.guidance(prompt::guidance_options());
         let tools = run_bridge.tool_catalog_for(DeliveryMode::Push);
-        if let Some(notice) =
-            prompt::render_setup_update(&guidance, &tools, &state.mcp_server_name)
+        if let Some(notice) = prompt::render_setup_update(&guidance, &tools, &state.mcp_server_name)
         {
             steps.push(system_step(notice));
         }

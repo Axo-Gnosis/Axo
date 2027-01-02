@@ -40,6 +40,7 @@ pub use context::definitions::Definitions;
 pub use context::keywords::{KeywordMatch, KeywordSettings, KeywordSpec};
 pub use context::modes::{BashAccess, ModeResult, ModeSpec, ToolLimits};
 pub use context::prompt::valid_section_name;
+pub use context::skills::{Skill, SkillReader};
 pub use context::{Diagnostic, DiagnosticOrigin};
 pub use coordination::{
     CoordinationEvent, CoordinationMessage, CoordinationPage, CoordinationReceiptUpdate,
@@ -61,18 +62,19 @@ pub use jobs::{
     MessageDelivery, OutputProgress, Promotion, ScriptExit, ToolActivity, jobs_from_entries,
 };
 pub use models::CompletionRequest;
-pub use schemes::{Scheme, SchemeContext, SchemeUrl, Schemes, Target, valid_scheme_name};
+pub use schemes::{
+    Scheme, SchemeContext, SchemeRead, SchemeUrl, Schemes, Target, valid_scheme_name,
+};
 pub use session::transfer::{Packed, Unpacked};
 pub use session::wire::{EntryPage, OutputPage};
 pub use session::{
     AcceptResultOptions, AckedMidTurn, ActiveModel, Activity, Attach, AttributedChange,
-    ChangeAnchor,
-    ChangeOutcome, ChangeScope, ChildHandle, CollectedChanges, ContextFilesInspection,
-    ContextUsage, DeliveryMode, DriverAnswer, DriverCompleteRequest, DriverInfo, DriverInitContext,
-    DriverModel, DriverNavigateMode, DriverNavigateOutcome, DriverNavigateRequest, DriverRegistry,
-    DriverRun, DriverSideRequest, DriverToolOutcome, ExpectedDisk,
-    Fork, ForkOutcome, GuidanceOptions, HostDelivery, HostMessage, LiveSide, LiveSnapshot,
-    MaintenanceKind, MidTurnAck, ModeGuidance, PendingMidTurn, PendingNestedCall,
+    ChangeAnchor, ChangeOutcome, ChangeScope, ChildHandle, CollectedChanges,
+    ContextFilesInspection, ContextUsage, DeliveryMode, DriverAnswer, DriverCompleteRequest,
+    DriverInfo, DriverInitContext, DriverModel, DriverNavigateMode, DriverNavigateOutcome,
+    DriverNavigateRequest, DriverRegistry, DriverRun, DriverSideRequest, DriverToolOutcome,
+    ExpectedDisk, Fork, ForkOutcome, GuidanceOptions, HostDelivery, HostMessage, LiveSide,
+    LiveSnapshot, MaintenanceKind, MidTurnAck, ModeGuidance, PendingMidTurn, PendingNestedCall,
     PendingResult, PromptInspection, PromptRequest, PromptResult, QueuedInput, RecoveryPolicy,
     Registrations, RequestSetup, RequestedTarget, RestoreConflict, RestoreError, RestoreFile,
     RestoreRequest, RestoreResult, RestoreTarget, ResultAccepted, ResultResolution, RunCancel,
@@ -94,10 +96,10 @@ pub use tools::{
     Answer, AnswerValue, AskBlock, BashRequest, ChangeSource, ChoiceQuestion, CommandRequest,
     Exposure, FileAccess, FileChange, FileRead, FileRecord, FileWrite, HostTool, LedgerRecord,
     LineDiff, MAX_SNAPSHOT_BYTES, MarkdownBlock, NumberQuestion, Omitted, OutputSlot,
-    QuestionOption, SessionTools, ShellKind, ShellUnit, SnapshotBlob, SnapshotStore,
-    SquashedChange, TextQuestion, ToolAccess, ToolFactory, WriteRoot, WriteScope, Written,
-    classify_bash, file_changes, file_details, file_records, file_records_in, squash,
-    valid_tool_name,
+    ProcessedImage, QuestionOption, SessionTools, ShellKind, ShellUnit, SnapshotBlob,
+    SnapshotStore, SquashedChange, TextQuestion, ToolAccess, ToolFactory, ToolGroupLoader,
+    WriteRoot, WriteScope, Written, classify_bash, detect_image_mime, file_changes, file_details,
+    file_records, file_records_in, process_image, squash, valid_tool_name,
 };
 
 #[cfg(doctest)]

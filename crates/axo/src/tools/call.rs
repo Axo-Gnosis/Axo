@@ -41,7 +41,7 @@ impl Tool for CallTool {
     }
 
     fn description(&self) -> &str {
-        "Run a deferred tool: one that is available but not in your tool list. Deferred tools are announced in the conversation and listed at tool://. Read tool://<name> for a tool's arguments before first use, then pass them as args."
+        "Run a deferred or hidden tool: one that is available but not in your tool list. Deferred tools are announced in the conversation and listed at tool:// (and groups at tool://<group>/). Read tool://<name> for a tool's arguments before first use, then pass them as args."
     }
 
     fn parameters(&self) -> &Value {

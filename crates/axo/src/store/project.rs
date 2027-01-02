@@ -186,9 +186,7 @@ impl Projection {
                     fresh: true,
                 });
             }
-            Entry::Compaction { .. }
-            | Entry::Leaf { .. }
-            | Entry::ContextEdit { .. } => {
+            Entry::Compaction { .. } | Entry::Leaf { .. } | Entry::ContextEdit { .. } => {
                 if let Some(ds) = &mut self.driver_state {
                     ds.fresh = false;
                 }

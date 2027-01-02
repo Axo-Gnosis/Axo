@@ -268,6 +268,7 @@ impl Session {
             inherited.sessions.coordination(&root_session_id)
         };
         let deferred = Arc::new(tools::deferred::Deferred::default());
+        deferred.set_loaders(layers.joined(|r| &r.tool_group_loaders));
         let board_team = link.as_ref().and_then(|l| {
             l.team
                 .as_ref()

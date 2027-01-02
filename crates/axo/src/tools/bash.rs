@@ -16,9 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::exec::host::{ExecSpec, Sandbox, find_on_path};
-use crate::jobs::command::{HEAD_BYTES, TAIL_BYTES};
 use crate::tools::shell::{ShellKind, ShellUnit, classify_bash};
-use crate::tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
+use crate::tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HEAD_BYTES, TAIL_BYTES};
 use crate::tools::{CommandRequest, SessionTools};
 
 /// pi `MAX_TIMEOUT_MS / 1000`.

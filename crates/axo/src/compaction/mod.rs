@@ -480,9 +480,7 @@ pub(crate) fn plan_compaction(
     let intrinsic = |at: usize| {
         matches!(
             entry(at),
-            Entry::Message { .. }
-                | Entry::CustomMessage { .. }
-                | Entry::Compaction { .. }
+            Entry::Message { .. } | Entry::CustomMessage { .. } | Entry::Compaction { .. }
         )
     };
     let omitted: HashSet<&str> = (cut + 1..sources.len())

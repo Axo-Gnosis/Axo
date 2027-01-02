@@ -969,7 +969,10 @@ fn tool_activities(live: &LiveRun) -> Vec<ToolActivity> {
 #[async_trait]
 impl ToolHost for SessionHooks {
     fn tools_snapshot(&self) -> (Vec<Arc<dyn Tool>>, Vec<Arc<dyn Tool>>) {
-        (self.declared_tools(), self.catalog())
+        (
+            self.declared_tools(),
+            self.catalog().into_iter().map(|entry| entry.tool).collect(),
+        )
     }
 
     fn context_snapshot(&self) -> AgentContext {

@@ -8,24 +8,32 @@ use std::sync::{Arc, Weak};
 
 use axo_ai::Provider;
 use futures::future::join_all;
+use indexmap::IndexMap;
 use tokio_util::sync::CancellationToken;
 
 use crate::manifest::Member;
 use crate::placement::Placement;
 use crate::session::Contribution;
 use crate::{
-    BridgeError, EnabledExtension, ExtensionDiagnostic, ExtensionEvent, ExtensionOrigin,
-    ExtensionPackage, ExtensionPhase, ExtensionProblem, ExtensionProvider, ExtensionSet,
-    ExtensionStatus, Hidden, Inner, ProblemKind, ProviderCollision, ProviderDecl, RunnerMemory,
-    deps, manifest, placement, policy, problem, proxy, run, session,
+    BridgeError, EnabledExtension, ExtensionDiagnostic, ExtensionEvent, ExtensionMcpServer,
+    ExtensionOrigin, ExtensionPackage, ExtensionPhase, ExtensionProblem, ExtensionProvider,
+    ExtensionSet, ExtensionStatus, Hidden, Inner, McpServerConfig, ProblemKind, ProviderCollision,
+    ProviderDecl, RunnerMemory, deps, manifest, placement, policy, problem, proxy, run, session,
 };
+
+#[derive(Clone)]
+pub(crate) struct Accepted {
+    pub(crate) member: Member,
+    pub(crate) contribution: Arc<Contribution>,
+    pub(crate) mcp_servers: IndexMap<String, McpServerConfig>,
+}
 
 #[derive(Default)]
 pub(super) struct State {
     pub(super) enabled: Vec<EnabledExtension>,
     /// Last accepted declarations per enabled extension, kept through failed rescans so a
     /// broken package keeps its surfaces (failing closed) instead of losing them.
-    pub(super) accepted: HashMap<String, (Member, Arc<Contribution>)>,
+    pub(super) accepted: HashMap<String, Accepted>,
     /// Stable through rescans of the same package, never reused after removal.
     pub(super) admissions: HashMap<String, u64>,
     /// Statuses not owned by a placement (not admitted, or admitted but unable to run).
@@ -62,6 +70,31 @@ impl State {
     /// The committed status of every enabled extension, in enabled order.
     fn statuses(&self) -> Vec<ExtensionStatus> {
         self.enabled.iter().map(|ext| self.status(ext)).collect()
+    }
+
+    /// Static MCP servers declared by currently enabled, admitted extensions whose phase is
+    /// neither `Disabled` nor `Unavailable`, in enabled order.
+    pub(super) fn mcp_servers(&self) -> Vec<ExtensionMcpServer> {
+        let mut out = Vec::new();
+        for ext in &self.enabled {
+            let status = self.status(ext);
+            if matches!(
+                status.phase,
+                ExtensionPhase::Disabled | ExtensionPhase::Unavailable
+            ) {
+                continue;
+            }
+            if let Some(accepted) = self.accepted.get(&ext.id) {
+                for (name, spec) in &accepted.mcp_servers {
+                    out.push(ExtensionMcpServer {
+                        extension: ext.id.clone(),
+                        name: name.clone(),
+                        spec: spec.clone(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn status(&self, ext: &EnabledExtension) -> ExtensionStatus {
@@ -300,6 +333,10 @@ impl Inner {
             .collect()
     }
 
+    pub(super) fn mcp_servers(&self) -> Vec<ExtensionMcpServer> {
+        self.lock().mcp_servers()
+    }
+
     /// Publish gates before notifying observers, using the same committed projection.
     pub(super) fn change_status(
         &self,
@@ -323,7 +360,23 @@ impl Inner {
                 binding.gate.clone_from(&reason);
             }
         }
+        let was_active = !matches!(
+            before.phase,
+            ExtensionPhase::Disabled | ExtensionPhase::Unavailable
+        );
+        let is_active = !matches!(
+            after.phase,
+            ExtensionPhase::Disabled | ExtensionPhase::Unavailable
+        );
         let _ = self.events.send(ExtensionEvent::StateChanged(after));
+        if was_active != is_active
+            && state
+                .accepted
+                .get(id)
+                .is_some_and(|accepted| !accepted.mcp_servers.is_empty())
+        {
+            let _ = self.events.send(ExtensionEvent::McpServersChanged);
+        }
     }
 
     /// A placement's state change. Ignored unless `serial` still runs that extension and the
@@ -384,7 +437,7 @@ impl Inner {
                     || state
                         .accepted
                         .get(id)
-                        .is_none_or(|(member, _)| member.package != *package)
+                        .is_none_or(|accepted| accepted.member.package != *package)
                 {
                     return Ok(());
                 }
@@ -475,7 +528,7 @@ impl Inner {
         let mut stale = Vec::new();
         let mut current = HashSet::new();
         for ((ext, result), stale_check) in enabled.iter().zip(found).zip(stale_checks) {
-            let (member, contribution, problem) = match result {
+            let (accepted_entry, problem) = match result {
                 Ok(manifest::Discovered { metadata, entry }) => {
                     let ExtensionPackage {
                         id,
@@ -483,6 +536,7 @@ impl Inner {
                         providers,
                         session,
                         model_policy,
+                        mcp_servers,
                         sections,
                         mut definitions,
                         entry_error,
@@ -522,13 +576,18 @@ impl Inner {
                         definitions,
                     });
                     let entry_error = entry_error.map(|error| problem(ProblemKind::Invalid, error));
-                    (member, contribution, entry_error)
+                    (
+                        Accepted {
+                            member,
+                            contribution,
+                            mcp_servers,
+                        },
+                        entry_error,
+                    )
                 }
                 // A failed rescan keeps the last accepted claims and contribution, unavailable.
                 Err(error) => match accepted.get(&ext.id) {
-                    Some((member, contribution)) => {
-                        (member.clone(), Arc::clone(contribution), Some(error))
-                    }
+                    Some(prev) => (prev.clone(), Some(error)),
                     None => {
                         overrides.insert(ext.id.clone(), unavailable(ext, error));
                         continue;
@@ -553,7 +612,7 @@ impl Inner {
                             ),
                         ));
                     }
-                    Ok(true) => stale.push((id.clone(), member.package.clone())),
+                    Ok(true) => stale.push((id.clone(), accepted_entry.member.package.clone())),
                     Ok(false) => {
                         current.insert(id.clone());
                     }
@@ -562,9 +621,9 @@ impl Inner {
             if let Some(problem) = &problem {
                 overrides.insert(ext.id.clone(), unavailable(ext, problem.clone()));
             }
-            accepted_next.insert(ext.id.clone(), (member.clone(), Arc::clone(&contribution)));
-            contributions.push(contribution);
-            usable.insert(&ext.id, (member, problem));
+            contributions.push(Arc::clone(&accepted_entry.contribution));
+            usable.insert(&ext.id, (accepted_entry.member.clone(), problem));
+            accepted_next.insert(ext.id.clone(), accepted_entry);
         }
         diagnostics.extend(session::collisions(&contributions));
 
@@ -708,9 +767,9 @@ impl Inner {
             let serial = placed.map(|(serial, _)| *serial);
             let reused = old_bindings.get(*provider).filter(|old| {
                 old.ext == ext.id
-                    && accepted
-                        .get(&ext.id)
-                        .is_some_and(|(m, _)| m.package == usable[ext.id.as_str()].0.package)
+                    && accepted.get(&ext.id).is_some_and(|prev| {
+                        prev.member.package == usable[ext.id.as_str()].0.package
+                    })
                     && old.serial == serial
                     && old.descriptor == **descriptor
                     && (serial.is_some() || old.gate == problem)
@@ -766,6 +825,7 @@ impl Inner {
             let mut state = self.lock();
             let state = &mut *state;
             let before = state.statuses();
+            let before_mcp = state.mcp_servers();
             if let Some(id) = reset {
                 self.deps.forget(id);
                 state.install_failed.remove(id);
@@ -783,7 +843,7 @@ impl Inner {
                 accepted
                     .get(id)
                     .zip(accepted_next.get(id))
-                    .is_some_and(|((old, _), (new, _))| old.package == new.package)
+                    .is_some_and(|(old, new)| old.member.package == new.member.package)
             };
             for id in &current {
                 if state.install_failed.contains_key(id) {
@@ -873,6 +933,9 @@ impl Inner {
                         .events
                         .send(ExtensionEvent::Diagnostic(diagnostic.clone()));
                 }
+            }
+            if state.mcp_servers() != before_mcp {
+                let _ = self.events.send(ExtensionEvent::McpServersChanged);
             }
             let installs: Vec<_> = stale
                 .into_iter()

@@ -425,8 +425,13 @@ pub struct AckedMidTurn {
 /// `Session::navigate`.
 #[derive(Debug, Clone)]
 pub enum DriverNavigateMode {
-    Resume { state: Value },
-    ForkAt { checkpoint: Value, state: Option<Value> },
+    Resume {
+        state: Value,
+    },
+    ForkAt {
+        checkpoint: Value,
+        state: Option<Value>,
+    },
     Fresh,
 }
 

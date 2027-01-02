@@ -210,6 +210,9 @@ pub struct SessionToolInfo {
     pub allowed_in_mode: bool,
     /// Who registered it (`HostTool::origin`); `None` for built-ins and unlabeled host tools.
     pub origin: Option<String>,
+    /// Optional catalog group (`HostTool::group`), e.g. an MCP server name for `tool://<group>/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Guidance lines contributed by this tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_guidelines: Vec<String>,
@@ -655,10 +658,8 @@ impl SessionHooks {
             JobHost::tree_files_changed(self, &self.session_id);
         }
         if appended.iter().any(|seq| {
-            matches!(
-                &*seq.entry,
-                Entry::ModeChange { .. } | Entry::Leaf { .. }
-            ) || seq.entry.yield_result().is_some()
+            matches!(&*seq.entry, Entry::ModeChange { .. } | Entry::Leaf { .. })
+                || seq.entry.yield_result().is_some()
         }) {
             self.sync_pending_result();
         }
@@ -884,6 +885,24 @@ impl Session {
     #[ext]
     pub fn path(&self) -> &Path {
         &self.hooks.path
+    }
+
+    /// The session's working directory (for opened sessions, the header's `cwd`).
+    #[ext]
+    pub fn cwd(&self) -> &Path {
+        &self.hooks.tools.cwd
+    }
+
+    /// The session's execution environment.
+    #[ext(skip = "runtime execution environment handle")]
+    pub fn exec(&self) -> &Arc<dyn crate::exec::ExecEnv> {
+        &self.hooks.tools.exec
+    }
+
+    /// The session's process supervisor.
+    #[ext(skip = "process supervisor handle")]
+    pub fn supervisor(&self) -> &Arc<crate::exec::host::ProcessSupervisor> {
+        &self.hooks.tools.supervisor
     }
 
     /// The header id (UUIDv7), known before the session file exists.
@@ -1197,28 +1216,30 @@ impl Session {
         if !commands::valid_command_name(name) {
             return None;
         }
-        self.hooks
+        let registered = self
+            .hooks
             .commands
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|command| command.name == name)
-            .then(|| {
-                Ok(Command::Registered {
-                    name: name.to_owned(),
-                    args: prompt.to_owned(),
-                })
-            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let winner = commands::registered_winner(name, &registered, &defs.modes)?;
+        if winner.policy == commands::CommandPolicy::Queued && !self.capabilities().can_prompt {
+            return None;
+        }
+        Some(Ok(Command::Registered {
+            name: name.to_owned(),
+            args: prompt.to_owned(),
+        }))
     }
 
-    /// Runs a command under its policy: `model`/`thinking`/`tier`, modes and registered commands
-    /// alongside a turn, `compact`/`shake`/`navigate` only when idle (`Error::Busy`
-    /// otherwise).
+    /// Runs a command under its policy: `model`/`thinking`/`tier`, modes and `Alongside`
+    /// registered commands alongside a turn, `compact`/`shake`/`navigate` and `WhenIdle`
+    /// registered commands only when idle (`Error::Busy` otherwise), and `Queued` registered
+    /// commands only on prompting backends (`Error::UnsupportedByBackend` otherwise).
     #[ext]
     pub async fn run_command(&self, command: Command) -> Result<(), Error> {
         match command {
             Command::Registered { name, args } => {
-                let handler = {
+                let found = {
                     let defs = self.hooks.definitions.get();
                     let registered = self
                         .hooks
@@ -1226,12 +1247,24 @@ impl Session {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
                     commands::registered_winner(&name, &registered, &defs.modes)
-                        .map(|command| command.handler.clone())
+                        .map(|command| (command.handler.clone(), command.policy))
                 };
-                let handler = handler.ok_or_else(|| Error::InvalidCommand {
+                let (handler, policy) = found.ok_or_else(|| Error::InvalidCommand {
                     command: name,
                     message: "unknown command".into(),
                 })?;
+                if policy == commands::CommandPolicy::Queued && !self.capabilities().can_prompt {
+                    return Err(Error::UnsupportedByBackend {
+                        backend: self.backend().label(),
+                        capability: "queued command".into(),
+                    });
+                }
+                if policy == commands::CommandPolicy::WhenIdle {
+                    let activity = *self.hooks.activity.borrow();
+                    if activity.running || activity.maintenance.is_some() {
+                        return Err(Error::Busy);
+                    }
+                }
                 handler.run(self, &args).await
             }
             Command::Mode { name, prompt } => {
@@ -1320,6 +1353,7 @@ impl Session {
             driver.shutdown().await;
         }
         self.hooks.await_all_teardowns().await;
+        let _ = self.hooks.events.send(Arc::new(SessionEvent::Closed));
     }
 
     /// Switches the root persona, applying its model selector when present: from the next

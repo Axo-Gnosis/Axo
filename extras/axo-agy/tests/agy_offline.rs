@@ -283,6 +283,7 @@ fn prompt_render_append_and_adapter_parsers() {
             promoted: false,
             allowed_in_mode: true,
             origin: None,
+            group: None,
             prompt_guidelines: vec!["Prefer read over bash cat.".into()],
             output_schema: None,
             nested_output_schema: None,
@@ -297,6 +298,22 @@ fn prompt_render_append_and_adapter_parsers() {
             promoted: false,
             allowed_in_mode: false,
             origin: Some("host".into()),
+            group: None,
+            prompt_guidelines: vec![],
+            output_schema: None,
+            nested_output_schema: None,
+            execution_mode: ExecutionMode::Sequential,
+        },
+        SessionToolInfo {
+            name: "mcp__github__list_issues".into(),
+            summary: "List GitHub issues".into(),
+            description: "List GitHub issues.".into(),
+            parameters: json!({"type": "object"}),
+            exposure: Exposure::Hidden,
+            promoted: false,
+            allowed_in_mode: true,
+            origin: Some("mcp:github".into()),
+            group: Some("github".into()),
             prompt_guidelines: vec![],
             output_schema: None,
             nested_output_schema: None,
@@ -312,6 +329,8 @@ fn prompt_render_append_and_adapter_parsers() {
     assert!(rendered.contains("Prefer read over bash cat."));
     assert!(rendered.contains("tool://<name>"));
     assert!(rendered.contains("- deploy (disabled in active mode): Deploy a release"));
+    assert!(rendered.contains("## Hidden Tools"));
+    assert!(rendered.contains("- github (1 tools): read tool://github/"));
     assert!(rendered.contains("<mode_yield mode=\"review\">"));
 }
 
@@ -1224,9 +1243,7 @@ done
     };
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !entered_file.exists()
-            || session.attach(None).await.live.streaming.is_none()
-        {
+        while !entered_file.exists() || session.attach(None).await.live.streaming.is_none() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })

@@ -1915,9 +1915,15 @@ async fn test_navigate_edit_turns_branch_switch_and_detach() {
     let after_edit_t1 = latest_driver_state(&session.attach(None).await.missed);
     assert_ne!(after_edit_t1["acpSessionId"], s1);
     assert!(after_edit_t1.get("needsSeed").is_none());
-    assert!(discarded.lock().unwrap().is_empty(), "S1 must not be discarded");
+    assert!(
+        discarded.lock().unwrap().is_empty(),
+        "S1 must not be discarded"
+    );
     assert!(closed_sessions_log(&state_dir).contains(&s1));
-    assert!(state_dir.join(format!("sess_{s1}.txt")).exists(), "S1 marker must remain on disk");
+    assert!(
+        state_dir.join(format!("sess_{s1}.txt")).exists(),
+        "S1 marker must remain on disk"
+    );
 
     // 2. Fresh Turn 1 + Turn 2 -> Edit Turn 2 -> ForkAt(step-1) preserves lineageId, detaches S1.
     let s_b1 = after_edit_t1["acpSessionId"].as_str().unwrap().to_owned();
@@ -2046,9 +2052,7 @@ async fn test_navigate_fork_32603_fallback_and_fatal_errors() {
     let t1 = assistant_entry_ids(&s2.attach(None).await.missed)[0].clone();
     let before = s2.attach(None).await.missed.len();
     std::fs::write(state_dir2.join("close_on_fork"), "").unwrap();
-    let err = within(s2.navigate(Some(t1)))
-        .await
-        .unwrap_err();
+    let err = within(s2.navigate(Some(t1))).await.unwrap_err();
     assert!(
         err.to_string().to_ascii_lowercase().contains("closed"),
         "expected closed error, got: {err}"
@@ -2087,16 +2091,12 @@ async fn test_navigate_missing_session_resume_fallback() {
     let (a1, a2) = (ids[0].clone(), ids[1].clone());
 
     // Fork into Branch 2 so S1 stays unprogressed outside Branch 1.
-    within(session.navigate(Some(a1)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(a1))).await.unwrap();
     // Delete S1's marker on disk, then switch back to Branch 1 tip (a2).
     std::fs::remove_file(state_dir.join(format!("sess_{s1}.txt"))).unwrap();
 
     new_seeds.lock().unwrap().clear();
-    within(session.navigate(Some(a2)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(a2))).await.unwrap();
     let entries = session.attach(None).await.missed;
     assert!(has_resume_fallback_notice(&entries));
     let seeds = new_seeds.lock().unwrap().clone();
@@ -2138,7 +2138,8 @@ async fn test_navigate_stop_before_reply_turn1_and_turn2() {
     // Wait until the user entry is committed.
     loop {
         let ev = within(events.recv()).await.unwrap();
-        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. })) {
+        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. }))
+        {
             break;
         }
     }
@@ -2169,7 +2170,8 @@ async fn test_navigate_stop_before_reply_turn1_and_turn2() {
     let task = tokio::spawn(async move { s.prompt("scenario:hang_no_reply").await });
     loop {
         let ev = within(events.recv()).await.unwrap();
-        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. })) {
+        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. }))
+        {
             break;
         }
     }
@@ -2177,11 +2179,14 @@ async fn test_navigate_stop_before_reply_turn1_and_turn2() {
     let outcome = within(task).await.unwrap().unwrap();
     assert_eq!(outcome, RunOutcome::Aborted(CancelReason::User));
 
-    within(session.navigate(Some(a1)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(a1))).await.unwrap();
     let b2_state = latest_driver_state(&session.attach(None).await.missed);
-    assert!(b2_state["acpSessionId"].as_str().unwrap().starts_with("fork_"));
+    assert!(
+        b2_state["acpSessionId"]
+            .as_str()
+            .unwrap()
+            .starts_with("fork_")
+    );
     assert_eq!(b2_state["lineageId"], s_b1);
     assert!(discarded.lock().unwrap().is_empty());
     assert!(closed_sessions_log(&state_dir).contains(&s_b1));
@@ -2387,9 +2392,7 @@ async fn test_navigate_adopt_failure_and_unsettled_cancel_do_not_detach_old_id()
         .await
         .unwrap();
     std::fs::write(state_dir.join("reject_config"), "").unwrap();
-    let err = within(session.navigate(Some(ds1_id)))
-        .await
-        .unwrap_err();
+    let err = within(session.navigate(Some(ds1_id))).await.unwrap_err();
     assert!(
         err.to_string().contains("synthetic config rejection"),
         "unexpected err: {err}"
@@ -2407,7 +2410,8 @@ async fn test_navigate_adopt_failure_and_unsettled_cancel_do_not_detach_old_id()
     let task = tokio::spawn(async move { s.prompt("scenario:hang_no_reply").await });
     loop {
         let ev = within(events.recv()).await.unwrap();
-        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. })) {
+        if matches!(&*ev, SessionEvent::Entry(seq) if matches!(&*seq.entry, Entry::Message { .. }))
+        {
             break;
         }
     }

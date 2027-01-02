@@ -159,7 +159,7 @@ pub async fn run(bun: &Path, mode: Supervision) {
 
     let url = session.schemes().exact("lab://a").unwrap();
     assert_eq!(
-        bounded(session.schemes().read(&url)).await.unwrap(),
+        bounded(session.schemes().read_text(&url)).await.unwrap(),
         "read:a"
     );
 

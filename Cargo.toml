@@ -28,6 +28,7 @@ jiff = "0.2.38"
 jsonc-parser = { version = "0.34.0", features = ["serde", "serde_json"] }
 jsonschema = { version = "0.59.0", default-features = false }
 landlock = "0.4.7"
+oauth2 = { version = "5.0", default-features = false }
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rand = "0.10.3"
@@ -47,6 +48,7 @@ specta = { version = "=2.0.0-rc.28", features = ["derive", "serde_json", "indexm
 specta-serde = "=0.0.15"
 specta-typescript = "=0.0.15"
 specta-util = "=0.0.15"
+sse-stream = "0.2.6"
 strip-ansi-escapes = "0.2.1"
 syn = { version = "2.0.119", features = ["full", "visit"] }
 tar = { version = "=0.4.47", default-features = false }

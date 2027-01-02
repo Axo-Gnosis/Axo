@@ -1490,12 +1490,7 @@ impl SessionDriver for AcpDriver {
             SetSessionConfigOptionRequest::new(self.current_session_id(), config_id, model_id);
         let res: SetSessionConfigOptionResponse = self
             .connection
-            .request_with_timeout(
-                "session/set_config_option",
-                &req,
-                CONTROL_RPC_TIMEOUT,
-                None,
-            )
+            .request_with_timeout("session/set_config_option", &req, CONTROL_RPC_TIMEOUT, None)
             .await
             .map_err(Error::into_axo)?;
 
@@ -1521,12 +1516,7 @@ impl SessionDriver for AcpDriver {
         );
         let res: SetSessionConfigOptionResponse = self
             .connection
-            .request_with_timeout(
-                "session/set_config_option",
-                &req,
-                CONTROL_RPC_TIMEOUT,
-                None,
-            )
+            .request_with_timeout("session/set_config_option", &req, CONTROL_RPC_TIMEOUT, None)
             .await
             .map_err(Error::into_axo)?;
 
@@ -1567,8 +1557,7 @@ impl SessionDriver for AcpDriver {
             DriverNavigateMode::Resume { state } => {
                 let resume_target = serde_json::from_value::<AcpSavedState>(state).ok();
                 let unsettled_same_session = resume_target.as_ref().is_some_and(|saved| {
-                    saved.acp_session_id == old_id
-                        && self.cancel_unsettled.load(Ordering::Acquire)
+                    saved.acp_session_id == old_id && self.cancel_unsettled.load(Ordering::Acquire)
                 });
                 let resumed = if let Some(saved) = resume_target.as_ref()
                     && !unsettled_same_session

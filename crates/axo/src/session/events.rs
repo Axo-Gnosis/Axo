@@ -113,6 +113,8 @@ pub enum SessionEvent {
         backend: SessionBackend,
         capabilities: SessionCapabilities,
     },
+    /// The session finished shutting down (`Session::shutdown`).
+    Closed,
 }
 
 /// The `type` tag of a [`SessionEvent`], used to select which events to receive.
@@ -143,6 +145,7 @@ pub enum SessionEventKind {
     Side,
     SelectionKept,
     BackendChanged,
+    Closed,
 }
 
 #[expose]
@@ -173,6 +176,7 @@ impl SessionEvent {
             Self::Side { .. } => SessionEventKind::Side,
             Self::SelectionKept { .. } => SessionEventKind::SelectionKept,
             Self::BackendChanged { .. } => SessionEventKind::BackendChanged,
+            Self::Closed => SessionEventKind::Closed,
         }
     }
 }

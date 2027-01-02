@@ -5,8 +5,7 @@ use std::process::Command;
 use axo::tools::FileLedger;
 use axo::{
     ChangeAnchor, ChangeOutcome, ChangeScope, ChangeSource, CommandExit, Entry, EntryId, Error,
-    ExpectedDisk, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget,
-    SessionEvent,
+    ExpectedDisk, RestoreFile, RestoreRequest, RestoreResult, RestoreTarget, SessionEvent,
 };
 use axo_agent::AgentMessage;
 use axo_ai::testing::{reply_text, reply_tool_calls};

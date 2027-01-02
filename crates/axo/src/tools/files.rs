@@ -240,6 +240,7 @@ pub const IMAGE_SNIFF_BYTES: usize = 4100;
 /// The image MIME type of `bytes` by magic bytes (pi `detectSupportedImageMimeType`):
 /// JPEG (not JPEG-LS), non-animated PNG, GIF, WebP and BMP.
 pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    let bytes = &bytes[..bytes.len().min(IMAGE_SNIFF_BYTES)];
     const PNG_SIGNATURE: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     let at = |offset: usize, text: &[u8]| bytes.get(offset..offset + text.len()) == Some(text);
     let u16_le = |offset: usize| {

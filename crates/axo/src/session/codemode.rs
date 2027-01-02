@@ -537,28 +537,20 @@ async fn run_script(
 }
 
 fn shape_output(body: &str, max_bytes: usize, output_url: &str) -> (String, bool) {
-    if body.len() <= max_bytes {
-        return (body.into(), false);
-    }
-    let head_bytes = max_bytes * 2 / 5;
-    let head = truncate::truncate_head(
+    let Some(cut) = truncate::truncate_head_tail(
         body,
         truncate::Limits {
             max_lines: usize::MAX,
-            max_bytes: head_bytes,
+            max_bytes,
         },
-    )
-    .content;
-    let tail_start = body.len() - (max_bytes - head_bytes);
-    let tail = if tail_start > 0 && body.as_bytes()[tail_start - 1] == b'\n' {
-        &body[tail_start..]
-    } else {
-        let start = truncate::floor_char_boundary(body, tail_start);
-        body[start..].split_once('\n').map_or("", |(_, tail)| tail)
+    ) else {
+        return (body.into(), false);
     };
-    let omitted = body.len() - head.len() - tail.len();
     (
-        format!("{head}\n[… {omitted} bytes omitted; full output: {output_url} …]\n{tail}"),
+        format!(
+            "{}\n[… {} bytes omitted; full output: {output_url} …]\n{}",
+            cut.head, cut.omitted_bytes, cut.tail
+        ),
         true,
     )
 }

@@ -207,7 +207,7 @@ impl<'a> ToolsWire<'a> {
         &self,
         path: String,
         file: fn(Vec<u8>, &str) -> Result<T, ToolError>,
-        virtual_text: fn(String) -> T,
+        virtual_content: fn(crate::schemes::SchemeRead, &str) -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
         let tools = self.access.tools.clone();
         let cancel = self.access.cx.cancel.clone();
@@ -219,7 +219,9 @@ impl<'a> ToolsWire<'a> {
                         .await?
                     {
                         FileRead::File { bytes, record, .. } => (bytes, vec![record]),
-                        FileRead::Virtual { text, .. } => (virtual_text(text), Vec::new()),
+                        FileRead::Virtual { url, content } => {
+                            (virtual_content(content, &url.to_string())?, Vec::new())
+                        }
                     },
                 )
             })
@@ -244,7 +246,12 @@ impl ToolsWire<'_> {
                 String::from_utf8(bytes)
                     .map_err(|_| ToolError(format!("File is not valid UTF-8: {path}")))
             },
-            std::convert::identity,
+            |content, path| match content {
+                crate::schemes::SchemeRead::Text(text) => Ok(text),
+                crate::schemes::SchemeRead::Binary { .. } => {
+                    Err(ToolError(format!("Resource is not valid UTF-8: {path}")))
+                }
+            },
         )
         .await
     }
@@ -252,9 +259,13 @@ impl ToolsWire<'_> {
     /// Reads a filesystem or scheme resource as base64 bytes.
     #[ext]
     pub async fn read_file_bytes(&self, path: String) -> Result<Base64, ToolError> {
-        self.read(path, |bytes, _| Ok(bytes), String::into_bytes)
-            .await
-            .map(Base64)
+        self.read(
+            path,
+            |bytes, _| Ok(bytes),
+            |content, _| Ok(content.into_bytes()),
+        )
+        .await
+        .map(Base64)
     }
 
     /// Writes text using the session's write scope and freshness guard.

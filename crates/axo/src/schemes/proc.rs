@@ -9,7 +9,7 @@ use axo_agent::ToolError;
 use axo_ai::now_ms;
 use serde_json::Value;
 
-use super::{Scheme, SchemeContext, SchemeUrl, Target};
+use super::{Scheme, SchemeContext, SchemeRead, SchemeUrl, Target};
 use crate::context::conversation::{ToolDetail, lowered, render_conversation};
 use crate::jobs::child::{ChildMessage, current_run_text, last_result, turns};
 use crate::jobs::{
@@ -628,12 +628,12 @@ impl Scheme for ProcScheme {
         Ok(Target::Virtual)
     }
 
-    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<String, ToolError> {
-        match parse(&url.path).ok_or_else(|| unsupported(url))? {
-            ProcPath::List => Ok(list(&self.jobs.list(), &self.sessions)),
+    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<SchemeRead, ToolError> {
+        let text = match parse(&url.path).ok_or_else(|| unsupported(url))? {
+            ProcPath::List => list(&self.jobs.list(), &self.sessions),
             ProcPath::Job(id) => {
                 let (job, pending) = self.job(id)?;
-                Ok(self.status(&job, pending).await)
+                self.status(&job, pending).await
             }
             ProcPath::Result(id, pointer) => {
                 let (job, _) = self.job(id)?;
@@ -644,11 +644,12 @@ impl Scheme for ProcScheme {
                         job.status.label()
                     ))
                 })?;
-                let Some(pointer) = pointer else {
-                    return Ok(result.text);
-                };
-                let parent = self.jobs.child_result_value(id, result.run_id.as_deref());
-                project(id, parent, result, &pointer)
+                if let Some(pointer) = pointer {
+                    let parent = self.jobs.child_result_value(id, result.run_id.as_deref());
+                    project(id, parent, result, &pointer)?
+                } else {
+                    result.text
+                }
             }
             ProcPath::Transcript(id) => {
                 let (job, _) = self.job(id)?;
@@ -657,13 +658,14 @@ impl Scheme for ProcScheme {
                 // child's file) before the read tool pages it; cache the text per child
                 // revision if long transcripts page slowly.
                 let text = render_conversation(&lowered(&log.messages()), ToolDetail::OneLine);
-                Ok(if text.is_empty() {
+                if text.is_empty() {
                     "(no messages yet)".into()
                 } else {
                     text
-                })
+                }
             }
-        }
+        };
+        Ok(SchemeRead::Text(text))
     }
 }
 

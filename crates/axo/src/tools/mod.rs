@@ -34,6 +34,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
+use async_trait::async_trait;
 use axo_agent::{Tool, ToolContext, ToolError, ToolOutput};
 use axo_macros::expose;
 use regex::Regex;
@@ -47,7 +48,7 @@ use crate::context::{Diagnostic, DiagnosticOrigin};
 use crate::exec::ExecEnv;
 use crate::exec::host::ProcessSupervisor;
 use crate::jobs::command::CommandRunner;
-use crate::schemes::{SchemeUrl, Schemes, Target};
+use crate::schemes::{SchemeContext, SchemeUrl, Schemes, Target};
 use crate::session::team::TeamSeat;
 pub(crate) use ask::PendingQuestions;
 pub use ask::{
@@ -124,7 +125,8 @@ pub fn valid_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// Whether a host tool is declared directly or discovered through `tool://`.
+/// Whether a host tool is declared directly, announced as deferred, or kept hidden
+/// behind `tool://<group>/` and `codemode` discovery.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type,
 )]
@@ -133,6 +135,10 @@ pub enum Exposure {
     #[default]
     Direct,
     Deferred,
+    /// Kept out of both declared tools and the `tool_catalog` announcement;
+    /// discoverable via `tool://<group>/`, `tool://<name>`, and `codemode` `searchTools()`,
+    /// and callable via `call` or `codemode`. Never promoted into native declarations.
+    Hidden,
 }
 
 /// A session-local tool factory and its model-facing exposure.
@@ -142,6 +148,8 @@ pub struct HostTool {
     pub exposure: Exposure,
     /// Who registered it, for diagnostics and `SessionToolInfo::origin`.
     pub origin: Option<String>,
+    /// Optional catalog group (e.g. an MCP server name) for `tool://<group>/` discovery.
+    pub group: Option<String>,
 }
 
 #[expose]
@@ -152,6 +160,7 @@ impl HostTool {
             factory,
             exposure: Exposure::Direct,
             origin: None,
+            group: None,
         }
     }
 
@@ -161,6 +170,17 @@ impl HostTool {
             factory,
             exposure: Exposure::Deferred,
             origin: None,
+            group: None,
+        }
+    }
+
+    #[ext(skip = "construction or internal state rebuilding with no meaning across the wire")]
+    pub fn hidden(factory: ToolFactory) -> Self {
+        Self {
+            factory,
+            exposure: Exposure::Hidden,
+            origin: None,
+            group: None,
         }
     }
 
@@ -169,16 +189,24 @@ impl HostTool {
         self.origin = Some(origin.into());
         self
     }
+
+    #[ext(skip = "construction or internal state rebuilding with no meaning across the wire")]
+    pub fn with_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
 }
 
-/// A host tool built for one session, with who registered it.
+/// A host tool built for one session, with who registered it and its exposure metadata.
 #[derive(Clone)]
 pub(crate) struct Hosted {
     pub tool: Arc<dyn Tool>,
     pub origin: Option<String>,
+    pub exposure: Exposure,
+    pub group: Option<String>,
 }
 
-/// Builds `tools` for `session`, split into (direct, deferred) in registration order.
+/// Builds `tools` for `session`, split into (direct, deferred+hidden) in registration order.
 pub(crate) fn instantiate(
     tools: &[HostTool],
     session: &Arc<SessionTools>,
@@ -188,10 +216,12 @@ pub(crate) fn instantiate(
         let hosted = Hosted {
             tool: (tool.factory)(session),
             origin: tool.origin.clone(),
+            exposure: tool.exposure,
+            group: tool.group.clone(),
         };
         match tool.exposure {
             Exposure::Direct => direct.push(hosted),
-            Exposure::Deferred => deferred.push(hosted),
+            Exposure::Deferred | Exposure::Hidden => deferred.push(hosted),
         }
     }
     (direct, deferred)
@@ -612,12 +642,20 @@ pub(crate) fn builtin(
     list
 }
 
+pub use files::{ProcessedImage, detect_image_mime, process_image};
+
+/// Lazy loader invoked by `tool://<group>/` when a group currently has no registered tools
+/// (for example, a cold server that connects on demand).
+#[async_trait]
+pub trait ToolGroupLoader: Send + Sync {
+    /// Attempts to populate tools for `group` in `cx.session_id`.
+    /// Returns `Ok(true)` if this loader owns `group` (even if it provides 0 tools),
+    /// `Ok(false)` if this loader does not recognize `group`, or `Err(ToolError)` on failure.
+    async fn load_group(&self, group: &str, cx: &SchemeContext) -> Result<bool, ToolError>;
+}
+
 /// Replaces the entry with the same name in place, or appends `entry`.
-pub(crate) fn replace_or_push<T: ?Sized>(
-    entries: &mut Vec<Arc<T>>,
-    entry: Arc<T>,
-    name: fn(&T) -> &str,
-) {
+pub(crate) fn replace_or_push<T>(entries: &mut Vec<T>, entry: T, name: impl Fn(&T) -> &str) {
     match entries
         .iter()
         .position(|existing| name(existing) == name(&entry))

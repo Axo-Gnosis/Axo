@@ -327,7 +327,7 @@ async fn tools_policy_state_command_and_events() {
         "<lab_rules>\nLab rules.\n</lab_rules>"
     );
     let url = session.schemes().exact("lab://a").unwrap();
-    assert_eq!(session.schemes().read(&url).await.unwrap(), "read:a");
+    assert_eq!(session.schemes().read_text(&url).await.unwrap(), "read:a");
 
     host.script(LAB, "policyBefore", "block");
     session.prompt("block it").await.unwrap();

@@ -424,7 +424,7 @@ impl SessionHooks {
         shape
             .tools
             .iter()
-            .chain(&shape.deferred)
+            .chain(shape.deferred.iter().map(|entry| &entry.tool))
             .map(|tool| tool.name())
             .filter(|name| !matches!(*name, ASK | YIELD | CALL | ENTER_MODE))
             .map(str::to_owned)
@@ -471,7 +471,9 @@ impl SessionHooks {
                     )));
                 }
                 if let Some(allowed) = &spec.tools
-                    && !allowed.contains(tool)
+                    && !allowed
+                        .iter()
+                        .any(|pattern| crate::context::modes::tool_pattern_matches(pattern, tool))
                 {
                     return Err(Error::InvalidInput(format!(
                         "Tool \"{tool}\" is not allowed by agent \"{}\"",

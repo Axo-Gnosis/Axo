@@ -486,7 +486,10 @@ impl Drop for SessionCleanupGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if send_cancel && !conn.is_closed() {
-                    let _ = conn.notify("session/cancel", &CancelNotification::new(session_id.clone()));
+                    let _ = conn.notify(
+                        "session/cancel",
+                        &CancelNotification::new(session_id.clone()),
+                    );
                 }
                 close_and_cleanup(&conn, &gemini_dir, &session_id, label).await;
             });

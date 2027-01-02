@@ -20,6 +20,8 @@ use std::sync::Arc;
 use axo_ai::{
     AuthMethod, ExternalAuth, ExternalStatus, KeyAuth, Model, ModelRules, Provider, ProviderLogin,
 };
+use axo_mcp::{McpServerConfig, parse_mcp_server_entry};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -264,10 +266,12 @@ struct Manifest {
     events: bool,
     #[serde(default)]
     model_policy: Option<ModelRules>,
+    #[serde(default)]
+    mcp_servers: IndexMap<String, Value>,
 }
 
-/// An admitted package. Sections and definitions never reach the runner, so they stay
-/// outside [`Member`].
+/// An admitted package. Sections, definitions, and MCP servers never reach the runner, so they
+/// stay outside [`Member`].
 #[derive(Debug)]
 pub(super) struct Discovered {
     pub(super) metadata: ExtensionPackage,
@@ -286,6 +290,8 @@ pub struct ExtensionPackage {
     pub session: SessionDecl,
     /// Which models this extension admits in its manager's view while enabled.
     pub model_policy: Option<ModelRules>,
+    /// Static MCP servers declared in `extension.json` `mcpServers`.
+    pub mcp_servers: IndexMap<String, McpServerConfig>,
     /// `(name, body)` in declaration order.
     pub sections: Vec<(String, String)>,
     pub definitions: Definitions,
@@ -357,7 +363,8 @@ pub async fn discover(
     options: &ExtensionOptions,
 ) -> Result<Discovered, ExtensionProblem> {
     let (package, diagnostics) = locate(id, options).await?;
-    let mut found = load(id, &package).await?;
+    let data_dir = options.data_dir(id);
+    let mut found = load_with_data_dir(id, &package, Some(&data_dir)).await?;
     found.metadata.diagnostics.splice(0..0, diagnostics);
     Ok(found)
 }
@@ -420,6 +427,14 @@ pub async fn locate(
 
 /// Reads and validates `<package>/extension.json` for `id`.
 pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProblem> {
+    load_with_data_dir(id, package, None).await
+}
+
+async fn load_with_data_dir(
+    id: &str,
+    package: &Path,
+    data_dir: Option<&Path>,
+) -> Result<Discovered, ExtensionProblem> {
     let path = package.join(MANIFEST);
     let mut diagnostics = Vec::new();
     let fail = |what: String| {
@@ -486,6 +501,9 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
             .validate()
             .map_err(|error| fail(format!("modelPolicy: {error}")))?;
     }
+    let mcp_servers =
+        validate_and_interpolate_mcp_servers(&manifest.mcp_servers, package, data_dir)
+            .map_err(fail)?;
 
     let mut sections = Vec::with_capacity(manifest.sections.len());
     for section in &manifest.sections {
@@ -570,6 +588,7 @@ pub async fn load(id: &str, package: &Path) -> Result<Discovered, ExtensionProbl
                 events: manifest.events,
             },
             model_policy: manifest.model_policy,
+            mcp_servers,
             entry_error,
             diagnostics,
             sections,
@@ -744,6 +763,28 @@ async fn resolve_inside(package: &Path, relative: &str) -> Result<PathBuf, Strin
         return Err("resolves outside the package".into());
     }
     Ok(resolved)
+}
+
+fn validate_and_interpolate_mcp_servers(
+    raw: &IndexMap<String, Value>,
+    package: &Path,
+    data_dir: Option<&Path>,
+) -> Result<IndexMap<String, McpServerConfig>, String> {
+    let ext_root = package.to_string_lossy();
+    let ext_data = data_dir.map(|d| d.to_string_lossy());
+    let mut vars: Vec<(&str, &str)> = vec![("${EXTENSION_ROOT}", &ext_root)];
+    if let Some(data) = ext_data.as_deref() {
+        vars.push(("${EXTENSION_DATA}", data));
+    }
+
+    let mut out = IndexMap::with_capacity(raw.len());
+    for (name, value) in raw {
+        let mut server = parse_mcp_server_entry(name, value, true)?;
+        server.interpolate_stdio_vars(&vars);
+        axo_mcp::validate_server_config(name, &server)?;
+        out.insert(name.clone(), server);
+    }
+    Ok(out)
 }
 
 /// A package-relative regular file that resolves inside the package.
@@ -1384,5 +1425,132 @@ mod tests {
             "package-relative",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn manifest_mcp_servers_validation_and_interpolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let data_root = temp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data_root).unwrap();
+
+        let pkg = package(
+            &root,
+            "mcp-ext",
+            &json!({
+                "id": "mcp-ext",
+                "entry": "index.ts",
+                "mcpServers": {
+                    "bundled": {
+                        "type": "stdio",
+                        "command": "${EXTENSION_ROOT}/bin/server",
+                        "args": ["--data", "${EXTENSION_DATA}/state.db"],
+                        "cwd": "${EXTENSION_ROOT}",
+                        "env": { "STATE_DIR": "${EXTENSION_DATA}" },
+                        "exposure": "deferred"
+                    },
+                    "remote": {
+                        "url": "https://mcp.example.test/v1",
+                        "headers": { "X-Api": "${API_TOKEN}" },
+                        "protocol": "2026-07-28"
+                    }
+                }
+            }),
+            Some("index.ts"),
+        );
+
+        let opts = ExtensionOptions {
+            bun: None,
+            roots: vec![root.clone()],
+            data_root: data_root.clone(),
+            runtime_dir: temp.path().join("rt"),
+            env: Default::default(),
+            store: None,
+            auto_install: false,
+        };
+        let found = super::discover("mcp-ext", &opts).await.unwrap();
+        assert_eq!(found.metadata.mcp_servers.len(), 2);
+        let bundled = found.metadata.mcp_servers.get("bundled").unwrap();
+        assert_eq!(bundled.exposure, Exposure::Deferred);
+        match &bundled.transport {
+            axo_mcp::McpTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                assert_eq!(command, &format!("{}/bin/server", pkg.display()));
+                assert_eq!(
+                    args,
+                    &vec![
+                        "--data".to_owned(),
+                        format!("{}/mcp-ext/state.db", data_root.display())
+                    ]
+                );
+                assert_eq!(cwd.as_deref(), Some(pkg.as_path()));
+                assert_eq!(
+                    env.get("STATE_DIR").map(String::as_str),
+                    Some(format!("{}/mcp-ext", data_root.display()).as_str())
+                );
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+        let remote = found.metadata.mcp_servers.get("remote").unwrap();
+        assert_eq!(remote.exposure, Exposure::Hidden);
+        assert_eq!(remote.protocol, axo_mcp::McpProtocolMode::V20260728);
+
+        // Static rejections: case-insensitive SSE, whitespace-padded `!`, unknown fields, dual command+url, bad protocol.
+        for (id, body, expected) in [
+            (
+                "bad-sse",
+                json!({ "mcpServers": { "old": { "type": "SSE", "url": "https://x.test/sse" } } }),
+                "legacy HTTP+SSE",
+            ),
+            (
+                "bad-bang-cmd",
+                json!({ "mcpServers": { "x": { "command": "  !sh" } } }),
+                "starts with '!'",
+            ),
+            (
+                "bad-bang-header",
+                json!({ "mcpServers": { "x": { "url": "https://x.test", "headers": { "Authorization": "!cat /etc/passwd" } } } }),
+                "starts with '!'",
+            ),
+            (
+                "bad-bang-secret",
+                json!({ "mcpServers": { "x": { "url": "https://x.test", "oauth": { "clientSecret": "!secret" } } } }),
+                "starts with '!'",
+            ),
+            (
+                "bad-both",
+                json!({ "mcpServers": { "x": { "command": "bin", "url": "https://x.test" } } }),
+                "cannot specify both",
+            ),
+            (
+                "bad-proto",
+                json!({ "mcpServers": { "x": { "url": "https://x.test", "protocol": "v99" } } }),
+                "unknown variant",
+            ),
+            (
+                "bad-unknown-key",
+                json!({ "mcpServers": { "x": { "url": "https://x.test", "timeOutMs": 1000 } } }),
+                "unknown field",
+            ),
+            (
+                "bad-oauth-unknown-key",
+                json!({ "mcpServers": { "x": { "url": "https://x.test", "oauth": { "client_secret": "s" } } } }),
+                "unknown field",
+            ),
+        ] {
+            let mut m = body;
+            m.as_object_mut().unwrap().insert("id".into(), json!(id));
+            m.as_object_mut()
+                .unwrap()
+                .insert("entry".into(), json!("index.ts"));
+            package(&root, id, &m, Some("index.ts"));
+            let err = super::discover(id, &opts).await.unwrap_err().message;
+            assert!(err.contains(expected), "{id}: {err} lacks {expected}");
+        }
     }
 }

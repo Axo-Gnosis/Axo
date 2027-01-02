@@ -105,9 +105,7 @@ struct PreparedCheckpoint {
 const COLD_CLEAR_MIN_PROMPT: u64 = 150_000;
 const COLD_CLEAR_MIN_REMOVED: u64 = 20_000;
 enum MaintenanceOperation {
-    Compact {
-        focus: Option<String>,
-    },
+    Compact { focus: Option<String> },
     Shake(ShakeMode),
 }
 
@@ -1227,7 +1225,13 @@ mod tests {
         }
     }
 
-    fn ds_entry(id: &str, parent: Option<&str>, conv: &str, lineage: &str, sub: Option<&str>) -> Entry {
+    fn ds_entry(
+        id: &str,
+        parent: Option<&str>,
+        conv: &str,
+        lineage: &str,
+        sub: Option<&str>,
+    ) -> Entry {
         Entry::DriverState {
             base: EntryBase::new(EntryId(id.into()), parent.map(|p| EntryId(p.into()))),
             driver: "acp".into(),
@@ -1248,7 +1252,12 @@ mod tests {
         let out_of_order = vec![
             seq(4, user_entry("u2_b2", Some("ds2"), "branch 2")),
             seq(3, ds_entry("ds2", Some("leaf1"), "S2", "S1", None)),
-            seq(2, Entry::Leaf { base: EntryBase::new(EntryId("leaf1".into()), Some(EntryId("u1".into()))) }),
+            seq(
+                2,
+                Entry::Leaf {
+                    base: EntryBase::new(EntryId("leaf1".into()), Some(EntryId("u1".into()))),
+                },
+            ),
             target_u1.clone(),
             target_ds.clone(),
         ];

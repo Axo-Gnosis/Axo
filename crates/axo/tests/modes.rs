@@ -446,9 +446,7 @@ async fn navigation_out_of_removed_mode_restores_selection() {
     assert_eq!(session.thinking(), Some(ThinkingLevel::High));
     assert_eq!(session.service_tier(), Some(ServiceTier::Standard));
     let before = EntryId(before.entry.id().unwrap().to_owned());
-    within(session.navigate(Some(before)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(before))).await.unwrap();
     assert_original_selection(&session);
     session.shutdown().await;
 }
@@ -496,9 +494,7 @@ async fn mode_follows_navigation_and_survives_reopening() {
     let entered_id = EntryId(conversation_leaf.entry.id().unwrap().to_owned());
     assert_eq!(entered.live.setup.selected.mode.as_deref(), Some("plan"));
     assert_eq!(session.mode().unwrap().name, "plan");
-    within(session.navigate(Some(before)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(before))).await.unwrap();
     assert!(session.mode().is_none());
     assert!(
         session
@@ -677,9 +673,7 @@ async fn navigation_across_a_mode_boundary_switches_its_model() {
         .find(|entry| entry["type"] == "message" && entry["message"]["role"] == "assistant")
         .expect("assistant entry");
     let entered = EntryId(entered["id"].as_str().unwrap().to_owned());
-    within(session.navigate(Some(before)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(before))).await.unwrap();
     assert_eq!(session.model().unwrap().id(), "m");
     assert!(session.mode().is_none());
     within(session.navigate(Some(entered))).await.unwrap();
@@ -1407,9 +1401,7 @@ async fn navigating_before_the_yield_clears_the_review() {
     within(session.prompt("Plan only.")).await.unwrap();
     let mut events = session.attach(None).await.events;
     let before = EntryId(before.entry.id().unwrap().to_owned());
-    within(session.navigate(Some(before)))
-        .await
-        .unwrap();
+    within(session.navigate(Some(before))).await.unwrap();
     result_resolved(&mut events, "final", ResultResolution::Superseded).await;
     assert_eq!(pending_call(&session).await, None);
     assert_eq!(session.mode().unwrap().name, "plan");

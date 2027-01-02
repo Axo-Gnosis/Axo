@@ -9,10 +9,11 @@ use axo_extensions::{
     ProblemKind, ProviderCollision, ProviderOrigin, inspect_package,
 };
 
-use crate::common::{alive, phase};
+use crate::common::{alive, model_json, phase};
 
 use super::{
-    Case, Host, Http, assert_unavailable, base_url, enabled, find, register_native, stream,
+    Case, Host, Http, assert_unavailable, base_url, enabled, find, kill, register_native, stream,
+    wait_for, wait_phase, wait_ready_after,
 };
 
 pub const CASES: &[Case] = &[
@@ -22,6 +23,7 @@ pub const CASES: &[Case] = &[
     case!(unadmitted_and_duplicate_packages_are_diagnosed),
     case!(rescan_retains_last_good_claims_until_deliberate_removal),
     case!(shutdown_removes_the_layer_and_closes_admission),
+    case!(mcp_servers_lifecycle_and_events),
 ];
 
 fn collision(provider: &str, winner: &str, hidden: Hidden) -> ProviderCollision {
@@ -470,6 +472,208 @@ async fn shutdown_removes_the_layer_and_closes_admission() {
     ));
     extensions.shutdown().await;
     assert_eq!(http.requests().len(), 1);
+}
+
+async fn mcp_servers_lifecycle_and_events() {
+    fn drain_mcp_changed(events: &mut tokio::sync::broadcast::Receiver<ExtensionEvent>) -> bool {
+        let mut saw = false;
+        while let Ok(event) = events.try_recv() {
+            if event == ExtensionEvent::McpServersChanged {
+                saw = true;
+            }
+        }
+        saw
+    }
+
+    let host = Host::new().await;
+    let http = Http::start();
+    let ext_dir = host.path("root").join("mcp-pack");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(ext_dir.join("index.ts"), "export default () => ({});").unwrap();
+    let write_manifest = |servers: serde_json::Value| {
+        std::fs::write(
+            ext_dir.join("extension.json"),
+            serde_json::json!({
+                "id": "mcp-pack",
+                "entry": "index.ts",
+                "providers": [{
+                    "id": "mcp-p",
+                    "models": [model_json("mcp-p", &http.url)],
+                    "auth": [],
+                    "rewrite": true
+                }],
+                "mcpServers": servers
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_manifest(serde_json::json!({
+        "local-bin": {
+            "command": "${EXTENSION_ROOT}/server",
+            "args": ["--state", "${EXTENSION_DATA}"],
+            "exposure": "deferred"
+        }
+    }));
+
+    let extensions = host.manager();
+    let mut events = extensions.subscribe();
+
+    extensions
+        .configure(&enabled(&[("mcp-pack", None)]))
+        .await
+        .unwrap();
+
+    let servers = extensions.mcp_servers();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].extension, "mcp-pack");
+    assert_eq!(servers[0].name, "local-bin");
+    match &servers[0].spec.transport {
+        axo_extensions::McpTransportConfig::Stdio { command, args, .. } => {
+            assert_eq!(command, &format!("{}/server", ext_dir.display()));
+            assert_eq!(
+                args[1],
+                host.path("data").join("mcp-pack").display().to_string()
+            );
+        }
+        other => panic!("expected stdio transport, got {other:?}"),
+    }
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged on enable"
+    );
+
+    // Reconfiguring with the same declarations should not emit a duplicate McpServersChanged.
+    extensions
+        .configure(&enabled(&[("mcp-pack", None)]))
+        .await
+        .unwrap();
+    assert!(
+        !drain_mcp_changed(&mut events),
+        "unchanged mcpServers should not re-emit event"
+    );
+
+    // Wake the runner; Cold -> Starting -> Ready must not emit McpServersChanged.
+    let model = find(&host.models, "mcp-p").expect("mcp-p model registered");
+    stream(&host.models, &model).await;
+    let running = phase(&extensions, "mcp-pack");
+    assert_eq!(running.phase, ExtensionPhase::Ready, "{running:?}");
+    let pids_before = host.pids();
+    assert_eq!(pids_before.len(), 1);
+    assert!(
+        !drain_mcp_changed(&mut events),
+        "Cold -> Ready must not emit McpServersChanged"
+    );
+
+    // Editing only mcpServers emits McpServersChanged without restarting or bumping generation.
+    let updated_servers = serde_json::json!({
+        "local-bin": {
+            "command": "${EXTENSION_ROOT}/server",
+            "args": ["--state", "${EXTENSION_DATA}", "--verbose"],
+            "exposure": "deferred"
+        },
+        "extra": {
+            "command": "${EXTENSION_ROOT}/extra"
+        }
+    });
+    write_manifest(updated_servers.clone());
+    extensions
+        .configure(&enabled(&[("mcp-pack", None)]))
+        .await
+        .unwrap();
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged on mcpServers edit"
+    );
+    let servers = extensions.mcp_servers();
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[1].name, "extra");
+    let after_edit = phase(&extensions, "mcp-pack");
+    assert_eq!(after_edit.phase, ExtensionPhase::Ready, "{after_edit:?}");
+    assert_eq!(
+        after_edit.generation, running.generation,
+        "mcpServers-only edit must not bump runner generation"
+    );
+    assert_eq!(
+        host.pids(),
+        pids_before,
+        "mcpServers-only edit must not restart runner"
+    );
+
+    // Transitioning to Unavailable (failed rescan) hides servers and emits McpServersChanged.
+    std::fs::write(ext_dir.join("extension.json"), "{invalid").unwrap();
+    extensions
+        .configure(&enabled(&[("mcp-pack", None)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        phase(&extensions, "mcp-pack").phase,
+        ExtensionPhase::Unavailable
+    );
+    assert!(extensions.mcp_servers().is_empty());
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged on Unavailable"
+    );
+
+    // Restoring the manifest brings the servers back and emits McpServersChanged.
+    write_manifest(updated_servers);
+    extensions
+        .configure(&enabled(&[("mcp-pack", None)]))
+        .await
+        .unwrap();
+    assert_eq!(phase(&extensions, "mcp-pack").phase, ExtensionPhase::Cold);
+    assert_eq!(extensions.mcp_servers().len(), 2);
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged leaving Unavailable"
+    );
+
+    // Transitioning to Disabled via change_status (crash budget exhaustion) emits McpServersChanged.
+    let model = find(&host.models, "mcp-p").expect("mcp-p model registered");
+    stream(&host.models, &model).await;
+    assert_eq!(phase(&extensions, "mcp-pack").phase, ExtensionPhase::Ready);
+    assert!(
+        !drain_mcp_changed(&mut events),
+        "Cold -> Ready must not emit McpServersChanged"
+    );
+    for _ in 0..2 {
+        let died = phase(&extensions, "mcp-pack").generation;
+        let pid_count = host.pids().len();
+        kill(*host.pids().last().unwrap());
+        wait_for("restart", || host.pids().len() == pid_count + 1).await;
+        wait_ready_after(&extensions, "mcp-pack", died).await;
+    }
+    assert!(
+        !drain_mcp_changed(&mut events),
+        "Ready -> Restarting -> Ready must not emit McpServersChanged"
+    );
+    kill(*host.pids().last().unwrap());
+    wait_phase(&extensions, "mcp-pack", ExtensionPhase::Disabled).await;
+    assert!(extensions.mcp_servers().is_empty());
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged on Disabled"
+    );
+
+    // Retrying from Disabled restores servers and emits McpServersChanged.
+    extensions.retry("mcp-pack").await.unwrap();
+    assert_eq!(phase(&extensions, "mcp-pack").phase, ExtensionPhase::Cold);
+    assert_eq!(extensions.mcp_servers().len(), 2);
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged leaving Disabled"
+    );
+
+    // Disabling the extension removes its MCP servers and emits McpServersChanged.
+    extensions.configure(&[]).await.unwrap();
+    assert!(extensions.mcp_servers().is_empty());
+    assert!(
+        drain_mcp_changed(&mut events),
+        "expected ExtensionEvent::McpServersChanged on disable"
+    );
+
+    extensions.shutdown().await;
 }
 
 /// A login UI that must never be reached.

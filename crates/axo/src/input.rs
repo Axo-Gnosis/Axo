@@ -287,7 +287,7 @@ async fn save(
     file.sync_all().await.map_err(io(&path))?;
     Ok(PromptPart::Saved {
         url: format!("local://{final_name}"),
-        image: detect_image_mime(&bytes[..bytes.len().min(IMAGE_SNIFF_BYTES)]).is_some(),
+        image: detect_image_mime(bytes).is_some(),
     })
 }
 
@@ -313,7 +313,7 @@ pub(crate) async fn render(
     tools: &SessionTools,
 ) -> Vec<UserBlock> {
     let text = match command_text(parts) {
-        Some(text) => expand_skill_command(&text, skills),
+        Some(text) => expand_skill_command(&text, skills).await,
         None => flatten(parts),
     };
     let mut blocks = vec![UserBlock::Text { text }];
@@ -353,8 +353,7 @@ async fn image_blocks(url: &str, tools: &SessionTools) -> Result<[UserBlock; 2],
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|error| unavailable(&error))?;
-    let mime = detect_image_mime(&bytes[..bytes.len().min(IMAGE_SNIFF_BYTES)])
-        .ok_or_else(|| unavailable(&"not a supported image"))?;
+    let mime = detect_image_mime(&bytes).ok_or_else(|| unavailable(&"not a supported image"))?;
     let image = tokio::task::spawn_blocking(move || process_image(&bytes, mime))
         .await
         .map_err(|error| unavailable(&error))??;

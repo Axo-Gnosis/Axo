@@ -59,7 +59,8 @@ fn definitions(dir: &Path) -> Definitions {
         skills: vec![Skill {
             name: "review".into(),
             description: "Review changes".into(),
-            path,
+            path: Some(path),
+            reader: None,
             argument_hint: None,
             disable_model_invocation: false,
             origin: None,
@@ -130,11 +131,11 @@ async fn set_definitions_is_live() {
     assert_eq!(
         schemes.resolve(&url).await.unwrap(),
         Target::File {
-            path: defs.skills[0].path.clone(),
+            path: defs.skills[0].path.clone().unwrap(),
             writable: false,
         }
     );
-    assert_eq!(schemes.read(&url).await.unwrap(), SKILL_FILE);
+    assert_eq!(schemes.read_text(&url).await.unwrap(), SKILL_FILE);
     assert!(
         read(schemes, "agent://helper")
             .await

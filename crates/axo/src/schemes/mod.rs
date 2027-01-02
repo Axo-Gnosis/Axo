@@ -89,6 +89,34 @@ pub enum Target {
     Virtual,
 }
 
+/// The result of reading a virtual [`Scheme`] resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemeRead {
+    /// UTF-8 text content.
+    Text(String),
+    /// Raw binary bytes (e.g. an image or blob from an MCP resource).
+    Binary {
+        bytes: Vec<u8>,
+        mime_type: Option<String>,
+    },
+}
+
+impl SchemeRead {
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Binary { bytes, .. } => bytes.len(),
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.into_bytes(),
+            Self::Binary { bytes, .. } => bytes,
+        }
+    }
+}
+
 /// A named resource namespace resolved against the calling session's context.
 #[async_trait]
 pub trait Scheme: Send + Sync {
@@ -102,7 +130,7 @@ pub trait Scheme: Send + Sync {
     async fn resolve(&self, url: &SchemeUrl, cx: &SchemeContext) -> Result<Target, ToolError>;
 
     /// Called only for [`Target::Virtual`].
-    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<String, ToolError> {
+    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<SchemeRead, ToolError> {
         Err(ToolError(format!("{url} cannot be read")))
     }
 
@@ -320,9 +348,9 @@ impl Schemes {
         Ok((handler, target))
     }
 
-    /// Reads a URL's virtual resource or resolved UTF-8 file.
+    /// Reads a URL's virtual resource or resolved file.
     #[ext(skip = "served by tools.locate, tools.readFile and tools.writeFile")]
-    pub async fn read(&self, url: &SchemeUrl) -> Result<String, ToolError> {
+    pub async fn read(&self, url: &SchemeUrl) -> Result<SchemeRead, ToolError> {
         let (handler, target) = self.resolve_handler(url).await?;
         match target {
             Target::Virtual => handler.read(url, &self.context).await,
@@ -334,12 +362,23 @@ impl Schemes {
                         ToolError(format!("{url}: {error}"))
                     }
                 })?;
-                String::from_utf8(bytes).map_err(|_| {
-                    ToolError(format!(
-                        "{url} is not UTF-8 text; resolve it and read the file"
-                    ))
-                })
+                match String::from_utf8(bytes) {
+                    Ok(text) => Ok(SchemeRead::Text(text)),
+                    Err(err) => Ok(SchemeRead::Binary {
+                        bytes: err.into_bytes(),
+                        mime_type: None,
+                    }),
+                }
             }
+        }
+    }
+
+    /// Reads a URL as UTF-8 text, returning an error for binary resources.
+    #[ext(skip = "served by tools.locate, tools.readFile and tools.writeFile")]
+    pub async fn read_text(&self, url: &SchemeUrl) -> Result<String, ToolError> {
+        match self.read(url).await? {
+            SchemeRead::Text(text) => Ok(text),
+            SchemeRead::Binary { .. } => Err(ToolError(format!("{url} is binary, not UTF-8 text"))),
         }
     }
 

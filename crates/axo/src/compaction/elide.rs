@@ -78,16 +78,27 @@ pub(crate) fn prepare(
                 }
                 _ => None,
             });
-    let skill_keys: HashSet<_> = skills.iter().map(|skill| file_key(&skill.path)).collect();
+    let skill_keys: HashSet<_> = skills
+        .iter()
+        .filter_map(|skill| skill.path.as_deref().map(file_key))
+        .collect();
+    let virtual_skill_urls: HashSet<String> = skills
+        .iter()
+        .filter(|skill| skill.path.is_none())
+        .map(|skill| format!("skill://{}", skill.name))
+        .collect();
     let mut protected = HashSet::new();
     for (index, message) in messages.iter().enumerate() {
-        if let AgentMessage::Llm(Message::ToolResult(result)) = message
-            && ledger_records(result).iter().any(|record| {
-                let path = Path::new(&record.path);
-                record.access == FileAccess::Read
-                    && (path.ends_with("SKILL.md") || skill_keys.contains(&file_key(path)))
-            })
-        {
+        let AgentMessage::Llm(Message::ToolResult(result)) = message else {
+            continue;
+        };
+        let is_disk_skill = ledger_records(result).iter().any(|record| {
+            let path = Path::new(&record.path);
+            record.access == FileAccess::Read
+                && (path.ends_with("SKILL.md") || skill_keys.contains(&file_key(path)))
+        });
+        let is_virtual_skill = is_virtual_skill_read(result, &virtual_skill_urls);
+        if is_disk_skill || is_virtual_skill {
             protected.insert(index);
         }
     }
@@ -594,6 +605,26 @@ fn block_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+fn is_virtual_skill_read(
+    result: &axo_ai::ToolResultMessage,
+    virtual_skill_urls: &HashSet<String>,
+) -> bool {
+    result
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reads"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|reads| {
+            reads.iter().any(|entry| {
+                entry.get("path").and_then(|v| v.as_str()).is_some_and(|p| {
+                    virtual_skill_urls.contains(p)
+                        || p.strip_prefix("skill://")
+                            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+                })
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +669,23 @@ mod skill_tests {
         assert_eq!(skill_spans(text), vec![0..text.len() - 4]);
         assert_eq!(skill_spans("prefix <skill"), vec![7..13]);
         assert!(skill_spans("<skillful>ordinary</skillful>").is_empty());
+    }
+
+    #[test]
+    fn virtual_skill_scheme_reads_are_protected_from_elision() {
+        let msg = axo_ai::ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![axo_ai::UserBlock::Text {
+                text: "skill://mcp:deploy\n1\tDeploy safely".into(),
+            }],
+            details: Some(serde_json::json!({
+                "reads": [{ "path": "skill://mcp:deploy" }]
+            })),
+            is_error: false,
+            timestamp: 0,
+            duration_ms: None,
+        };
+        assert!(super::is_virtual_skill_read(&msg, &Default::default()));
     }
 }

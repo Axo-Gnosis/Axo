@@ -9,7 +9,7 @@ use crate::context::Diagnostic;
 use crate::context::definitions::Definitions;
 use crate::error::Error;
 use crate::schemes::Scheme;
-use crate::tools::HostTool;
+use crate::tools::{HostTool, ToolGroupLoader};
 
 /// One set of live registrations, for a host or a composition layer.
 #[derive(Clone, Default)]
@@ -18,6 +18,8 @@ pub struct Registrations {
     pub definitions: Definitions,
     /// Tools built per session (and per fork) from its `SessionTools`; a tool named like a built-in replaces it.
     pub tools: Vec<HostTool>,
+    /// Lazy tool-group loaders invoked by `tool://<group>/` when a group currently has no registered tools.
+    pub tool_group_loaders: Vec<Arc<dyn ToolGroupLoader>>,
     /// Ordered tool policies, inherited by forks and children.
     pub tool_policies: Vec<Arc<dyn ToolPolicy>>,
     /// Ordered spawn policies, inherited by children.
@@ -48,8 +50,8 @@ impl Layers {
             .collect()
     }
 
-    /// Definition sources in merge precedence order: layers (in insertion order), then host
-    /// (later entries win over earlier ones, and all win over files).
+    /// Definition sources in merge precedence order: files (highest, merged first by `merge`),
+    /// then layers (in insertion order), then host (lowest, first name wins).
     pub(crate) fn definitions_chain(&self) -> Vec<&Definitions> {
         let mut chain: Vec<&Definitions> = self
             .layers
@@ -88,6 +90,9 @@ impl SessionHooks {
     /// writes land in the order the layers were stored.
     fn apply_registrations(&self, layers: &Layers) -> Vec<Diagnostic> {
         self.install_policies(layers.joined(|r| &r.tool_policies));
+        self.tools
+            .deferred
+            .set_loaders(layers.joined(|r| &r.tool_group_loaders));
         *self
             .spawn_hooks
             .lock()
@@ -104,7 +109,9 @@ impl SessionHooks {
     }
 
     fn rebuild_after_layer_change(&self) -> Vec<Diagnostic> {
-        let (_, definition_diagnostics) = self.stage_definitions();
+        let before_tools = self.tool_surface_signature();
+        let before_sections = self.prompt.sections();
+        let (defs_changed, definition_diagnostics) = self.stage_definitions();
         let (sections, tools, command_diagnostics) = {
             let layers = self.registrations();
             let command_diagnostics = self.apply_registrations(&layers);
@@ -115,9 +122,18 @@ impl SessionHooks {
             )
         };
         self.stage_sections(sections);
-        let mut diagnostics = self.stage_tools(tools);
+        // Install live tool handles silently first, then emit ToolsChanged / setup-changed only if
+        // the observable tool catalog, prompt sections, or definitions actually changed.
+        let mut diagnostics = self.stage_tools_quiet(tools);
         self.prompt.rebuild();
-        self.notify_driver_setup_changed();
+        let tools_changed = self.tool_surface_signature() != before_tools;
+        let sections_changed = self.prompt.sections() != before_sections;
+        if tools_changed {
+            self.emit_tools_changed();
+        }
+        if defs_changed || tools_changed || sections_changed {
+            self.notify_driver_setup_changed();
+        }
         diagnostics.extend(definition_diagnostics);
         diagnostics.extend(command_diagnostics);
         diagnostics
@@ -265,7 +281,8 @@ impl Session {
                 layers.host.tools = tools;
                 layers.joined(|r| &r.tools)
             };
-            let diagnostics = hooks.stage_tools(tools);
+            let diagnostics = hooks.stage_tools_quiet(tools);
+            hooks.emit_tools_changed();
             hooks.prompt.rebuild();
             hooks.notify_driver_setup_changed();
             Ok(diagnostics)

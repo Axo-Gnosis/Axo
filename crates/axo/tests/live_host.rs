@@ -495,6 +495,8 @@ fn registered(name: &str, origin: &str, handler: Arc<Hello>) -> RegisteredComman
         name: name.into(),
         description: format!("{name} from {origin}"),
         argument_hint: None,
+        parameters: None,
+        policy: axo::CommandPolicy::Alongside,
         origin: Some(origin.into()),
         handler,
     }
@@ -594,4 +596,130 @@ async fn registered_commands_list_after_modes_and_run_their_handler() {
     let fork = session.fork(&leaf).await.unwrap().session;
     assert!(fork.commands().iter().any(|info| info.name == "hello"));
     assert!(fork.parse_command("/hello").is_some());
+}
+
+#[tokio::test]
+async fn registered_command_policy_and_spawn_wildcard_narrowing() {
+    let dir = tempfile::tempdir().unwrap();
+    let hang_factory: ToolFactory = Arc::new(|_| Arc::new(common::Hang));
+    let gh_tool: ToolFactory = Arc::new(|_| Arc::new(Probe("mcp__github__list_issues")));
+    let other_tool: ToolFactory = Arc::new(|_| Arc::new(Probe("mcp__other__op")));
+    let hello = Arc::new(Hello::default());
+
+    let host = common::host(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[("h1", "hang", json!({}))])),
+            done(),
+            done(),
+        ],
+    )
+    .await;
+
+    let mut idle_cmd = registered("idle_only", "lab", hello.clone());
+    idle_cmd.policy = axo::CommandPolicy::WhenIdle;
+    let mut queued_cmd = registered("queued_only", "lab", hello.clone());
+    queued_cmd.policy = axo::CommandPolicy::Queued;
+
+    let mut opts = options(dir.path());
+    opts.host.tools = vec![
+        HostTool::direct(hang_factory),
+        HostTool::deferred(gh_tool),
+        HostTool::deferred(other_tool),
+    ];
+    opts.host.commands = vec![idle_cmd.clone(), queued_cmd.clone()];
+    opts.host
+        .definitions
+        .agents
+        .push(axo::context::agents::AgentSpec {
+            name: "gh-scout".into(),
+            description: "GitHub scout".into(),
+            tools: Some(vec!["read".into(), "mcp__github__*".into()]),
+            bash: axo::BashAccess::ReadOnly,
+            max_turns: Some(1),
+            body: "Use github tools.".into(),
+            ..Default::default()
+        });
+    let session = host.axo.create_session(opts).await.unwrap();
+
+    // 1) `CommandPolicy::WhenIdle` returns `Error::Busy` while a run is active.
+    let prompt_fut = session.prompt("hang now");
+    common::start_hanging(prompt_fut, || !host.api.requests().is_empty()).await;
+    let busy = session
+        .run_command(Command::Registered {
+            name: "idle_only".into(),
+            args: String::new(),
+        })
+        .await;
+    assert!(
+        matches!(busy, Err(Error::Busy)),
+        "WhenIdle registered command must fail with Error::Busy while running, got: {busy:?}"
+    );
+    session.abort();
+    common::runs_ended(&session, 1).await;
+
+    // Once idle, `WhenIdle` succeeds.
+    session
+        .run_command(Command::Registered {
+            name: "idle_only".into(),
+            args: "ok".into(),
+        })
+        .await
+        .unwrap();
+
+    // 2) Wildcard `mcp__github__*` on agent definition permits narrowing to `mcp__github__list_issues`
+    //    and rejects `mcp__other__op`.
+    let narrowed = session
+        .spawn(axo::SpawnRequest {
+            name: Some("s1".into()),
+            agent: Some("gh-scout".into()),
+            tools: Some(vec!["read".into(), "mcp__github__list_issues".into()]),
+            task: "list".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        narrowed.is_ok(),
+        "wildcard agent tools must allow concrete matching tool, got: {:?}",
+        narrowed.err()
+    );
+    let rejected = session
+        .spawn(axo::SpawnRequest {
+            name: Some("s2".into()),
+            agent: Some("gh-scout".into()),
+            tools: Some(vec!["mcp__other__op".into()]),
+            task: "list".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(rejected, Err(Error::InvalidInput(_))),
+        "non-matching tool must be rejected by agent wildcard allowlist, got: {:?}",
+        rejected.err()
+    );
+
+    // 3) On `SessionBackend::Driven` (`!can_prompt`), `CommandPolicy::Queued` is hidden from
+    //    `parse_command` and rejected by `run_command` with `Error::UnsupportedByBackend`.
+    let mut driven_opts = options(dir.path());
+    driven_opts.backend = Some(axo::SessionBackend::Driven);
+    driven_opts.model = None;
+    driven_opts.host.commands = vec![queued_cmd];
+    let driven = host.axo.create_session(driven_opts).await.unwrap();
+    assert!(
+        driven.parse_command("/queued_only hi").is_none(),
+        "Queued registered command must not parse on Driven sessions"
+    );
+    let unsupported = driven
+        .run_command(Command::Registered {
+            name: "queued_only".into(),
+            args: "hi".into(),
+        })
+        .await;
+    assert!(
+        matches!(unsupported, Err(Error::UnsupportedByBackend { .. })),
+        "Queued registered command must fail with UnsupportedByBackend on Driven sessions, got: {unsupported:?}"
+    );
+
+    driven.shutdown().await;
+    session.shutdown().await;
 }

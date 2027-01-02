@@ -1060,9 +1060,7 @@ impl Entry {
     pub(crate) fn rewrites_context(&self) -> bool {
         matches!(
             self,
-            Entry::Leaf { .. }
-                | Entry::ContextEdit { .. }
-                | Entry::Compaction { .. }
+            Entry::Leaf { .. } | Entry::ContextEdit { .. } | Entry::Compaction { .. }
         )
     }
 

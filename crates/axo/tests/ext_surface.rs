@@ -46,6 +46,14 @@ const FREE: &[(&str, &str)] = &[
     ("expand_skill_command", "served by session.renderSkill"),
     ("render_skill", "served by session.renderSkill"),
     (
+        "detect_image_mime",
+        "pure byte-sniffing helper for Rust host tools",
+    ),
+    (
+        "process_image",
+        "CPU-bound image decoding/resizing helper for Rust host tools",
+    ),
+    (
         "find_on_path",
         "takes a host environment map; tools.runBash resolves programs",
     ),

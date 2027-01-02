@@ -170,7 +170,15 @@ impl AcpCallbacks {
             .map_err(|err| AcpRpcError::new(ErrorCode::InternalError.into(), err.0))?;
 
         let text = match read {
-            FileRead::Virtual { text, .. } => text,
+            FileRead::Virtual { content, .. } => match content {
+                axo::SchemeRead::Text(text) => text,
+                axo::SchemeRead::Binary { .. } => {
+                    return Err(AcpRpcError::new(
+                        ErrorCode::InvalidParams.into(),
+                        format!("{} is not valid UTF-8 text", req.path.display()),
+                    ));
+                }
+            },
             FileRead::File { bytes, .. } => String::from_utf8(bytes).map_err(|_| {
                 AcpRpcError::new(
                     ErrorCode::InvalidParams.into(),

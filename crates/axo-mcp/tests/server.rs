@@ -1221,3 +1221,120 @@ async fn call_id_resolver_applies_to_session_target() {
     server.shutdown().await;
     session.shutdown().await;
 }
+
+#[tokio::test]
+async fn list_mcp_tools_filters_hidden_tools_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let visible = echo_tool_factory(
+        json!({ "type": "object", "properties": { "tag": { "type": "string" } } }),
+        json!({ "type": "object", "properties": { "tag": { "type": "string" } } }),
+        Arc::clone(&seen),
+    );
+    let hidden_factory = echo_tool_factory(
+        json!({ "type": "object", "properties": { "tag": { "type": "string" } } }),
+        json!({ "type": "object", "properties": { "tag": { "type": "string" } } }),
+        seen,
+    );
+    let hidden = axo::HostTool::hidden(Arc::new(move |st| {
+        struct HiddenTool(Arc<dyn axo_agent::Tool>);
+        #[async_trait::async_trait]
+        impl axo_agent::Tool for HiddenTool {
+            fn name(&self) -> &str {
+                "mcp__secret__op"
+            }
+            fn description(&self) -> &str {
+                "Hidden MCP operation."
+            }
+            fn parameters(&self) -> &serde_json::Value {
+                self.0.parameters()
+            }
+            async fn execute(
+                &self,
+                cx: axo_agent::ToolContext,
+            ) -> Result<axo_agent::ToolOutput, axo_agent::ToolError> {
+                self.0.execute(cx).await
+            }
+        }
+        Arc::new(HiddenTool((hidden_factory.factory)(st)))
+    }))
+    .with_group("secret");
+
+    let (session, _work) = make_driven_session(dir.path(), vec![visible, hidden], Vec::new()).await;
+
+    // Default (include_hidden_tools = false) omits hidden tools.
+    let server = serve_loopback(Arc::clone(&session), McpServerOptions::driven())
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let (_, sid, _) = post_mcp(
+        &client,
+        server.url(),
+        Some(server.token()),
+        None,
+        init_payload(1),
+    )
+    .await;
+    let sid = sid.unwrap();
+    let (status, _, msgs) = post_mcp(
+        &client,
+        server.url(),
+        Some(server.token()),
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let names: Vec<&str> = msgs[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"echo_structured"));
+    assert!(!names.contains(&"mcp__secret__op"));
+    let direct_srv =
+        axo_mcp::SessionMcpServer::new(Arc::clone(&session), McpServerOptions::driven());
+    assert!(
+        rmcp::handler::server::ServerHandler::get_tool(&direct_srv, "mcp__secret__op").is_none(),
+        "get_tool must filter Exposure::Hidden when include_hidden_tools is false"
+    );
+    server.shutdown().await;
+
+    // Opt-in include_hidden_tools = true includes them.
+    let mut opts = McpServerOptions::driven();
+    opts.include_hidden_tools = true;
+    let direct_srv2 = axo_mcp::SessionMcpServer::new(Arc::clone(&session), opts.clone());
+    assert!(
+        rmcp::handler::server::ServerHandler::get_tool(&direct_srv2, "mcp__secret__op").is_some(),
+        "get_tool must expose Exposure::Hidden when include_hidden_tools is true"
+    );
+    let server2 = serve_loopback(Arc::clone(&session), opts).await.unwrap();
+    let (_, sid2, _) = post_mcp(
+        &client,
+        server2.url(),
+        Some(server2.token()),
+        None,
+        init_payload(1),
+    )
+    .await;
+    let sid2 = sid2.unwrap();
+    let (status2, _, msgs2) = post_mcp(
+        &client,
+        server2.url(),
+        Some(server2.token()),
+        Some(&sid2),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status2, reqwest::StatusCode::OK);
+    let names2: Vec<&str> = msgs2[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names2.contains(&"mcp__secret__op"));
+    server2.shutdown().await;
+    session.shutdown().await;
+}

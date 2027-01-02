@@ -29,6 +29,7 @@ mod wire_value;
 #[doc = include_str!("../../axo/docs/extending.md")]
 mod extending_guide {}
 
+pub use axo_mcp::{McpOAuthConfig, McpProtocolMode, McpServerConfig, McpTransportConfig};
 pub use lifecycle::{
     ForkReceipt, Forked, Lifecycle, LifecycleSession, SessionRequest, lifecycle_methods,
 };
@@ -230,7 +231,16 @@ pub struct ExtensionDiagnostic {
     pub message: String,
 }
 
-/// Committed changes. On `RecvError::Lagged` reread `status`, `collisions` and `diagnostics`.
+/// One static MCP server contributed by an enabled extension (`extension.json` `mcpServers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionMcpServer {
+    pub extension: String,
+    pub name: String,
+    pub spec: McpServerConfig,
+}
+
+/// Committed changes. On `RecvError::Lagged` reread `status`, `collisions`, `diagnostics` and
+/// `mcp_servers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionEvent {
     StateChanged(ExtensionStatus),
@@ -242,6 +252,9 @@ pub enum ExtensionEvent {
         session: String,
         message: String,
     },
+    /// The effective list of static extension-declared MCP servers changed; reread
+    /// [`ExtensionSet::mcp_servers`].
+    McpServersChanged,
 }
 
 /// One live runner's memory. Reported per process container, never split among the members
@@ -578,6 +591,13 @@ impl ExtensionSet {
     /// `Layer` provider in neither list belongs to a host-owned [`ProviderLayer`].
     pub fn providers(&self) -> Vec<ExtensionProvider> {
         self.inner.providers()
+    }
+
+    /// Static MCP servers declared in `extension.json` (`mcpServers`) across currently enabled,
+    /// admitted extensions whose phase is neither `Disabled` nor `Unavailable`, in enabled order.
+    /// Hosts feed these directly into `axo_mcp::McpManager::set_servers`.
+    pub fn mcp_servers(&self) -> Vec<ExtensionMcpServer> {
+        self.inner.mcp_servers()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ExtensionEvent> {

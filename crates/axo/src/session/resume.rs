@@ -358,7 +358,7 @@ impl SessionHooks {
             Error::InvalidHistory("Native recovery without registry model".into())
         })?;
         let tools = self.declared_tools();
-        let catalog = self.catalog();
+        let catalog: Vec<_> = self.catalog().into_iter().map(|entry| entry.tool).collect();
         let replay_of = |call: &ToolCall| {
             axo_agent::route(&tools, &catalog, call)
                 .map_or(Replay::Never, |routed| routed.tool.replay(&routed.call))

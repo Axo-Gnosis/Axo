@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axo_agent::ToolError;
 
-use super::{Scheme, SchemeContext, SchemeUrl, Target};
+use super::{Scheme, SchemeContext, SchemeRead, SchemeUrl, Target};
 use crate::context::agents::{AgentDef, TeamMember};
 use crate::context::definitions::LiveDefinitions;
 use crate::jobs::{JobId, Namespace};
@@ -34,7 +34,7 @@ impl Scheme for AgentScheme {
         Ok(Target::Virtual)
     }
 
-    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<String, ToolError> {
+    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<SchemeRead, ToolError> {
         // The URL is already parsed; its path is the bare catalog name, never re-stripped.
         let name = url.path.as_str();
         if name.is_empty() {
@@ -76,6 +76,6 @@ impl Scheme for AgentScheme {
         lines.push(format!(
             r#"Example if available: spawn {{"agent":"agent://{name}","task":"…"}}"#
         ));
-        Ok(lines.join("\n"))
+        Ok(SchemeRead::Text(lines.join("\n")))
     }
 }

@@ -70,16 +70,24 @@ pub struct RegisteredCommand {
     pub name: String,
     pub description: String,
     pub argument_hint: Option<String>,
+    /// Optional JSON Schema object describing named arguments (e.g. MCP prompt arguments).
+    pub parameters: Option<Value>,
+    /// Mid-run behavior advertised in `CommandInfo::policy` and enforced by `Session::parse_command`
+    /// and `Session::run_command` (defaults to `CommandPolicy::Alongside`): `WhenIdle` returns
+    /// `Error::Busy` during a turn or maintenance, and `Queued` is hidden/rejected when
+    /// `!SessionCapabilities::can_prompt`.
+    pub policy: CommandPolicy,
     /// Who registered it, for diagnostics and [`CommandInfo::origin`].
     pub origin: Option<String>,
     pub handler: Arc<dyn CommandHandler>,
 }
 
 /// How a command behaves while a turn is running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum CommandPolicy {
     /// Runs during a turn or maintenance and takes effect from the next request.
+    #[default]
     Alongside,
     /// `Error::Busy` during a turn or maintenance.
     WhenIdle,
@@ -101,8 +109,12 @@ pub enum CommandKind {
     Mode { argument_hint: Option<String> },
     /// One free-text argument.
     Skill { argument_hint: Option<String> },
-    /// A host-registered command with one free-text argument.
-    Registered { argument_hint: Option<String> },
+    /// A host-registered command with optional free-text hint and/or JSON Schema parameters.
+    Registered {
+        argument_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameters: Option<Value>,
+    },
 }
 
 /// One entry of the command catalog; hosts expose whichever entries they want, in any form.
@@ -440,15 +452,19 @@ pub(crate) fn catalog_for(
             argument_hint: mode.argument_hint.clone(),
         },
     });
-    let registered = registered.iter().map(|command| CommandInfo {
-        name: command.name.clone(),
-        description: command.description.clone(),
-        policy: CommandPolicy::Alongside,
-        origin: command.origin.clone(),
-        kind: CommandKind::Registered {
-            argument_hint: command.argument_hint.clone(),
-        },
-    });
+    let registered = registered
+        .iter()
+        .filter(|command| command.policy != CommandPolicy::Queued || capabilities.can_prompt)
+        .map(|command| CommandInfo {
+            name: command.name.clone(),
+            description: command.description.clone(),
+            policy: command.policy,
+            origin: command.origin.clone(),
+            kind: CommandKind::Registered {
+                argument_hint: command.argument_hint.clone(),
+                parameters: command.parameters.clone(),
+            },
+        });
     builtins
         .chain(modes)
         .chain(registered)
@@ -554,7 +570,7 @@ pub(crate) fn registered_diagnostics(
             .iter()
             .filter(|skill| registered.iter().any(|command| command.name == skill.name))
             .map(|skill| Diagnostic {
-                origin: Some(DiagnosticOrigin::Path(skill.path.clone())),
+                origin: crate::context::skills::skill_diagnostic_origin(skill),
                 message: format!(
                     "skill name \"{name}\" is hidden by the command /{name}; the command catalog lists the command",
                     name = skill.name
@@ -570,7 +586,7 @@ pub(crate) fn reserved_skill_diagnostics(skills: &[Skill]) -> Vec<Diagnostic> {
         .iter()
         .filter(|skill| builtin(&skill.name).is_some())
         .map(|skill| Diagnostic {
-            origin: Some(DiagnosticOrigin::Path(skill.path.clone())),
+            origin: crate::context::skills::skill_diagnostic_origin(skill),
             message: format!(
                 "skill name \"{name}\" is reserved by the built-in /{name} command; the command catalog lists the built-in",
                 name = skill.name
@@ -588,7 +604,7 @@ pub(crate) fn hidden_skill_diagnostics(
         .iter()
         .filter(|skill| modes.iter().any(|mode| mode.name == skill.name))
         .map(|skill| Diagnostic {
-            origin: Some(DiagnosticOrigin::Path(skill.path.clone())),
+            origin: crate::context::skills::skill_diagnostic_origin(skill),
             message: format!(
                 "skill name \"{name}\" is hidden by the mode /{name}; the command catalog lists the mode",
                 name = skill.name
@@ -620,7 +636,8 @@ mod tests {
         Skill {
             name: name.to_owned(),
             description: format!("{name} skill"),
-            path: PathBuf::from(format!("/skills/{name}/SKILL.md")),
+            path: Some(PathBuf::from(format!("/skills/{name}/SKILL.md"))),
+            reader: None,
             disable_model_invocation: false,
             argument_hint: argument_hint.map(str::to_owned),
             origin: None,

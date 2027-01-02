@@ -11,6 +11,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | Method | Parameters | Summary |
 | --- | --- | --- |
 | path |  | The session file path, known even before a lazily created file exists. |
+| cwd |  | The session's working directory (for opened sessions, the header's cwd). |
 | backend |  | Which execution backend owns this session (Native, Driven, or Driver). |
 | capabilities |  | Operations supported by this session's backend. |
 | spawnLink |  | The spawn link of a child session; None for root sessions and forks. |
@@ -34,7 +35,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | modes |  | The mode definitions in force now; empty for children. |
 | keywords |  | Every keyword definition in force now, disabled ones included; empty for children. |
 | keywordMatches | text | The keywords that would fire in text typed as a message right now, as byte ranges into text. A leading /command token is skipped, as on submission. |
-| runCommand | command | Runs a command under its policy: model/thinking/tier, modes and registered commands alongside a turn, compact/shake/navigate only when idle (Error::Busy otherwise). |
+| runCommand | command | Runs a command under its policy: model/thinking/tier, modes and Alongside registered commands alongside a turn, compact/shake/navigate and WhenIdle registered commands only when idle (Error::Busy otherwise), and Queued registered commands only on prompting backends (Error::UnsupportedByBackend otherwise). |
 | abort |  | Stops the active run (CancelReason::User). Stopping an active run holds queued input and job results until the user's next input or resume_wakes; input sent after the Stop starts the next run once this one settles. An idle Stop changes nothing. |
 | setAgent | name? | Switches the root persona, applying its model selector when present: from the next request, immediately when no run is active. Changing the system prompt and tools is cache-heavy on models without mid-conversation system-message and tool changes. |
 | answer | callId, answers | Settles the pending question of tool call call_id. A submission that does not fit the document returns Error::InvalidInput and leaves the question pending. |
@@ -100,6 +101,8 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 
 | Rust method | Reason |
 | --- | --- |
+| SESSION_CORE::exec | runtime execution environment handle |
+| SESSION_CORE::supervisor | process supervisor handle |
 | SESSION_CORE::id | the handle carries it as the id property |
 | SESSION_CORE::active_driver_run | driver runtime handle |
 | SESSION_CORE::append_custom | namespaced per caller; see the wire method |
@@ -181,6 +184,7 @@ Wire arguments are positional. `?` marks a parameter that accepts `null` and can
 | SESSION_TOOLS::rewrite_urls | borrowed result; tools.rewriteUrls |
 | SESSION_TOOLS_WRITES::read_file | needs the call's cancellation; see the wire method |
 | SESSION_TOOLS_WRITES::write_file | needs the call's cancellation; see the wire method |
+| SESSION_TOOLS_WRITES::spill_output | host tool helper for spilling oversized text output to out:// |
 | SESSION_TOOLS_BASH::run_bash | needs the call's cancellation; see the wire method |
 
 ## host

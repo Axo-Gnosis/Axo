@@ -8,7 +8,7 @@ use axo_agent::ToolError;
 use axo_ai::now_ms;
 
 use super::proc::format_child_inline;
-use super::{Scheme, SchemeContext, SchemeUrl, Target};
+use super::{Scheme, SchemeContext, SchemeRead, SchemeUrl, Target};
 use crate::coordination::RoomScope;
 use crate::jobs::JobKind;
 use crate::session::children::{OwnedTeam, SessionTable};
@@ -89,7 +89,7 @@ impl Scheme for BoardScheme {
         Ok(Target::Virtual)
     }
 
-    async fn read(&self, url: &SchemeUrl, cx: &SchemeContext) -> Result<String, ToolError> {
+    async fn read(&self, url: &SchemeUrl, cx: &SchemeContext) -> Result<SchemeRead, ToolError> {
         let log = self
             .sessions
             .coordination(&self.root_session_id)
@@ -137,12 +137,12 @@ impl Scheme for BoardScheme {
 
         let text = log.read_room_text(&scope);
         let Some(members_line) = self.team_members_line(&scope) else {
-            return Ok(text);
+            return Ok(SchemeRead::Text(text));
         };
         if let Some((first, rest)) = text.split_once('\n') {
-            Ok(format!("{first}\n{members_line}\n{rest}"))
+            Ok(SchemeRead::Text(format!("{first}\n{members_line}\n{rest}")))
         } else {
-            Ok(format!("{text}\n{members_line}"))
+            Ok(SchemeRead::Text(format!("{text}\n{members_line}")))
         }
     }
 }

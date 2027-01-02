@@ -354,7 +354,7 @@ pub fn options(dir: &Path) -> SessionOptions {
 
 pub async fn read_scheme(schemes: &axo::Schemes, url: &str) -> Result<String, String> {
     let url = schemes.exact(url).expect("registered scheme");
-    schemes.read(&url).await.map_err(|error| error.0)
+    schemes.read_text(&url).await.map_err(|error| error.0)
 }
 
 pub async fn reopen(

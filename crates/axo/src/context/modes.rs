@@ -47,15 +47,44 @@ pub struct ToolLimits {
     pub deny: Vec<String>,
 }
 
+/// Matches a tool name against a pattern supporting `*` wildcards (zero or more chars).
+pub(crate) fn tool_pattern_matches(pattern: &str, tool: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(last) = parts.next_back() else {
+        return first == tool;
+    };
+    let Some(rest) = tool.strip_prefix(first) else {
+        return false;
+    };
+    let Some(mut rest) = rest.strip_suffix(last) else {
+        return false;
+    };
+    for middle in parts {
+        if middle.is_empty() {
+            continue;
+        }
+        let Some(idx) = rest.find(middle) else {
+            return false;
+        };
+        rest = &rest[idx + middle.len()..];
+    }
+    true
+}
+
 #[expose]
 impl ToolLimits {
-    /// `allow` (when set) must contain `tool`, and `deny` must not.
+    /// `allow` (when set) must match `tool`, and `deny` must not. Entries support `*` wildcards.
     #[ext(skip = "derivable from the value in TypeScript")]
     pub fn permits(&self, tool: &str) -> bool {
-        self.allow
-            .as_ref()
-            .is_none_or(|allow| allow.iter().any(|name| name == tool))
-            && !self.deny.iter().any(|name| name == tool)
+        self.allow.as_ref().is_none_or(|allow| {
+            allow
+                .iter()
+                .any(|pattern| tool_pattern_matches(pattern, tool))
+        }) && !self
+            .deny
+            .iter()
+            .any(|pattern| tool_pattern_matches(pattern, tool))
     }
 
     #[ext(skip = "derivable from the value in TypeScript")]
@@ -381,5 +410,48 @@ mod tests {
                 message: "mode \"draft\": writes entries must not be empty".into()
             }]
         );
+    }
+
+    #[test]
+    fn tool_limits_and_wildcards_match_without_overlap() {
+        let deny_mcp = ToolLimits {
+            allow: None,
+            deny: vec!["mcp__*".into()],
+        };
+        assert!(!deny_mcp.permits("mcp__github__list_issues"));
+        assert!(deny_mcp.permits("read"));
+
+        let allow_docs = ToolLimits {
+            allow: Some(vec!["read".into(), "mcp__docs__*".into()]),
+            deny: vec![],
+        };
+        assert!(allow_docs.permits("read"));
+        assert!(allow_docs.permits("mcp__docs__search"));
+        assert!(!allow_docs.permits("mcp__github__list_issues"));
+
+        for (pattern, tool, expected) in [
+            ("", "", true),
+            ("", "read", false),
+            ("read", "read", true),
+            ("read", "read_file", false),
+            ("*", "", true),
+            ("*", "anything", true),
+            ("**", "anything", true),
+            ("a*a", "a", false),
+            ("a*a", "aa", true),
+            ("a*a", "aba", true),
+            ("a**b", "ab", true),
+            ("a*b*c", "axbyc", true),
+            ("a*b*c", "axcyb", false),
+            ("a*b*b", "ab", false),
+            ("mcp__*__get", "mcp__srv__get", true),
+            ("mcp__*__get", "mcp__srv__list", false),
+        ] {
+            assert_eq!(
+                tool_pattern_matches(pattern, tool),
+                expected,
+                "pattern={pattern:?} tool={tool:?}"
+            );
+        }
     }
 }

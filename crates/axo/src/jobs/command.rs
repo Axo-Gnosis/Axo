@@ -23,17 +23,12 @@ use crate::exec::host::{
 };
 use crate::schemes::out::{LiveOutput, Outputs, command_log_tail, stream_index_path};
 use crate::tools::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, PROGRAM_COMMAND_BYTES, floor_char_boundary, format_size,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HEAD_BYTES, HEAD_LINES, PROGRAM_COMMAND_BYTES,
+    TAIL_BYTES, TAIL_LINES, floor_char_boundary, format_size,
 };
 use crate::tools::watch::CommandWatch;
 use crate::tools::{FileLedger, SnapshotStore};
 
-/// Inline output keeps the first `HEAD_*` and the last `TAIL_*`; together they are pi's
-/// 2000 lines / 50 KB budget.
-pub(crate) const HEAD_BYTES: usize = 20 * 1024;
-pub(crate) const TAIL_BYTES: usize = DEFAULT_MAX_BYTES - HEAD_BYTES;
-const HEAD_LINES: usize = DEFAULT_MAX_LINES * 2 / 5;
-const TAIL_LINES: usize = DEFAULT_MAX_LINES - HEAD_LINES;
 /// Longer lines are cut and marked `... [truncated]`.
 const MAX_LINE_BYTES: usize = 768;
 /// Raw bytes kept per `\r` segment before cleaning; the rest only marks the line as cut.

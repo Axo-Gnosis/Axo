@@ -13,9 +13,11 @@ axo = { path = "../axo" }
 axo-agent = { path = "../axo-agent" }
 axo-ai = { path = "../axo-ai" }
 axo-macros = { path = "../axo-macros" }
+axo-mcp = { path = "../axo-mcp", default-features = false, features = ["config"] }
 base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
+indexmap.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

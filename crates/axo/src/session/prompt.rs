@@ -7,14 +7,15 @@ use crate::config::EffectiveConfig;
 use crate::context::agents::{AgentSpec, ContextFiles};
 use crate::context::definitions::merge;
 use crate::context::files::{ContextFile, context_file_names, load_context_files};
-use crate::context::modes::ToolLimits;
+use crate::context::modes::{ToolLimits, tool_pattern_matches};
 use crate::context::{Diagnostic, DiagnosticOrigin, home_agents_dir, project_root};
 use crate::schemes::Scheme;
 use crate::tools::call::CALL;
+use crate::tools::deferred::DeferredEntry;
 use crate::tools::kill::KILL;
 use crate::tools::output::YIELD;
 use crate::tools::send::SEND;
-use crate::tools::{self, HostTool, Hosted};
+use crate::tools::{self, Exposure, HostTool, Hosted};
 use axo_agent::{AgentMessage, Tool};
 use axo_ai::{Message, SystemMessage, ToolSpec, now_ms};
 use axo_macros::expose;
@@ -231,7 +232,7 @@ pub(crate) struct NestedParts {
 
 struct ShapedTools {
     tools: Vec<Arc<dyn Tool>>,
-    deferred: Vec<Arc<dyn Tool>>,
+    deferred: Vec<DeferredEntry>,
     origins: HashMap<String, String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -348,7 +349,7 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
         }
         tools.retain(|tool| tool.name() != YIELD);
     }
-    let mut deferred: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut deferred: Vec<DeferredEntry> = Vec::new();
     let mut deferred_owners: HashMap<&str, Option<&str>> = HashMap::new();
     for hosted in &base.host_deferred {
         let name = hosted.tool.name();
@@ -374,7 +375,8 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
             });
         }
         deferred_owners.insert(name, hosted.origin.as_deref());
-        tools::replace_or_push(&mut deferred, hosted.tool.clone(), |tool| tool.name());
+        let entry = DeferredEntry::new(hosted.tool.clone(), hosted.exposure, hosted.group.clone());
+        tools::replace_or_push(&mut deferred, entry, |existing| existing.tool.name());
     }
     if let Some(enter_mode) = &base.enter_mode
         && !deferred_owners.contains_key(enter_mode.name())
@@ -391,17 +393,22 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
                 ),
             });
         } else {
-            deferred.push(enter_mode.clone());
+            deferred.push(DeferredEntry::new(
+                enter_mode.clone(),
+                Exposure::Deferred,
+                None,
+            ));
         }
     }
     if let Some(spec) = agent
         && let Some(allow) = &spec.tools
     {
         for name in allow {
-            if !base.withheld.contains(&name.as_str())
+            if !name.contains('*')
+                && !base.withheld.contains(&name.as_str())
                 && !tools
                     .iter()
-                    .chain(&deferred)
+                    .chain(deferred.iter().map(|entry| &entry.tool))
                     .any(|tool| tool.name() == name)
             {
                 diagnostics.push(Diagnostic {
@@ -411,14 +418,21 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
             }
         }
         tools.retain(|tool| {
-            matches!(tool.name(), KILL | SEND) || allow.iter().any(|name| name == tool.name())
+            matches!(tool.name(), KILL | SEND)
+                || allow
+                    .iter()
+                    .any(|pattern| tool_pattern_matches(pattern, tool.name()))
         });
-        deferred.retain(|tool| allow.iter().any(|name| name == tool.name()));
+        deferred.retain(|entry| {
+            allow
+                .iter()
+                .any(|pattern| tool_pattern_matches(pattern, entry.tool.name()))
+        });
     }
     // An inherited mode ceiling, unlike a persona allowlist, also removes kill and send.
     if !base.limits.is_empty() {
         tools.retain(|tool| base.limits.permits(tool.name()));
-        deferred.retain(|tool| base.limits.permits(tool.name()));
+        deferred.retain(|entry| base.limits.permits(entry.tool.name()));
     }
     if base.depth >= base.max_depth {
         tools.retain(|tool| tool.name() != SPAWN);
@@ -444,7 +458,7 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
     // Labels of the host registrations that survived, matched by instance.
     let origins = tools
         .iter()
-        .chain(&deferred)
+        .chain(deferred.iter().map(|entry| &entry.tool))
         .filter_map(|tool| {
             let hosted = base
                 .host_tools
@@ -527,7 +541,7 @@ impl SessionPrompt {
     }
 
     /// The last build's sections; `None` before the first.
-    fn sections(&self) -> Option<Sections> {
+    pub(super) fn sections(&self) -> Option<Sections> {
         self.state().sections.clone()
     }
 
@@ -658,9 +672,10 @@ impl SessionHooks {
     }
 
     /// Instantiates the joined host and layer tools, reshapes the tool lists under the
-    /// current persona and installs them without rebuilding the prompt; returns the tool
-    /// diagnostics. Callers hold `selection_order` inside `detached`.
-    pub(super) fn stage_tools(&self, tools: Vec<HostTool>) -> Vec<Diagnostic> {
+    /// current persona and installs them without rebuilding the prompt or emitting
+    /// `ToolsChanged`; returns the tool diagnostics. Callers hold `selection_order` inside
+    /// `detached`.
+    pub(super) fn stage_tools_quiet(&self, tools: Vec<HostTool>) -> Vec<Diagnostic> {
         let (host, deferred) = tools::instantiate(&tools, &self.tools);
         {
             let mut base = self
@@ -672,10 +687,16 @@ impl SessionHooks {
             base.host_tools = host;
             base.host_deferred = deferred;
         }
-        self.restage()
+        self.restage_quiet()
     }
 
     pub(super) fn restage(&self) -> Vec<Diagnostic> {
+        let diagnostics = self.restage_quiet();
+        self.emit_tools_changed();
+        diagnostics
+    }
+
+    pub(super) fn restage_quiet(&self) -> Vec<Diagnostic> {
         let base = self
             .shape_base
             .lock()
@@ -698,7 +719,7 @@ impl SessionHooks {
             shape.origins = shaped.origins;
             shape.tool_diagnostics = shaped.diagnostics.clone();
         }
-        self.install_tools();
+        self.install_tools_quiet();
         shaped.diagnostics
     }
 
@@ -835,14 +856,21 @@ impl Session {
             .skills
             .iter()
             .find(|skill| skill.name == name)
+            .cloned()
             .ok_or_else(|| Error::SkillNotFound(name.to_owned()))?;
-        let raw = tokio::fs::read_to_string(&skill.path)
+        drop(defs);
+        if let Some(path) = &skill.path {
+            let raw = tokio::fs::read_to_string(path)
+                .await
+                .map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            return Ok(crate::context::skills::render_block(&skill, &raw, args));
+        }
+        crate::context::skills::render_skill(&skill, args)
             .await
-            .map_err(|source| Error::Io {
-                path: skill.path.clone(),
-                source,
-            })?;
-        Ok(crate::context::skills::render_block(skill, &raw, args))
+            .map_err(|err| Error::Host(Box::new(std::io::Error::other(err.0))))
     }
 
     /// Builds structured session guidance (unwrapped prompt sections and active mode) for

@@ -8,10 +8,11 @@ use std::sync::PoisonError;
 use axo_agent::ToolError;
 use axo_macros::expose;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use super::files::{error_code, fs_error, open_regular, read_limited};
+use super::truncate;
 use super::{
     FileAccess, FileLedger, FileRecord, FileStat, Located, MAX_SNAPSHOT_BYTES, SessionTools,
     changes, file_key, lock_file,
@@ -66,7 +67,7 @@ pub enum FileRead<T = Vec<u8>> {
     },
     Virtual {
         url: SchemeUrl,
-        text: String,
+        content: crate::schemes::SchemeRead,
     },
 }
 
@@ -240,16 +241,16 @@ impl SessionTools {
             let target = located.existing();
             match (target, handler) {
                 (Located::Virtual { url }, Some(handler)) => {
-                    let text = handler.read(&url, self.schemes.context()).await?;
+                    let content = handler.read(&url, self.schemes.context()).await?;
                     if let Some(limit) = limit
-                        && text.len() as u64 > limit
+                        && content.byte_len() as u64 > limit
                     {
                         return Err(ToolError(format!(
                             "{url} is {} bytes; this read is limited to {limit} bytes",
-                            text.len()
+                            content.byte_len()
                         )));
                     }
-                    Ok(FileRead::Virtual { url, text })
+                    Ok(FileRead::Virtual { url, content })
                 }
                 (Located::File { url, path, .. }, None) => {
                     let label = url.map(|url| url.to_string());
@@ -484,6 +485,62 @@ impl SessionTools {
             .record_change(&absolute, label.as_deref(), before, after, stat)
             .await;
         Ok((record, absolute, label))
+    }
+
+    /// Spills oversized text output to `out://` using the default head+tail budget,
+    /// returning `text` unchanged when it fits.
+    #[ext(skip = "host tool helper for spilling oversized text output to out://")]
+    pub async fn spill_output(&self, text: String, tail: &str) -> String {
+        let Some(cut) = truncate::truncate_head_tail(&text, truncate::Limits::default()) else {
+            return text;
+        };
+        let saved_url = match self.schemes.outputs().create(tail).await {
+            Ok((id, _path, mut live)) => {
+                let mut file = live.take_file();
+                let written = async {
+                    file.write_all(text.as_bytes()).await?;
+                    file.flush().await
+                }
+                .await;
+                drop(file);
+                drop(live);
+                match written {
+                    Ok(()) => Some(format!("out://{id}")),
+                    Err(error) => {
+                        tracing::warn!(%error, tail, "failed to write spilled output");
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, tail, "failed to create spilled output");
+                None
+            }
+        };
+        let omitted = if cut.omitted_lines > 0 {
+            format!("{} lines omitted", cut.omitted_lines)
+        } else {
+            format!("{} omitted", truncate::format_size(cut.omitted_bytes))
+        };
+        let footer = match saved_url {
+            Some(url) => format!(
+                "[Truncated: {omitted} ({} / {} lines total). Full output: {url}]",
+                truncate::format_size(cut.total_bytes),
+                cut.total_lines
+            ),
+            None => format!(
+                "[Truncated: {omitted} ({} / {} lines total); full output could not be saved]",
+                truncate::format_size(cut.total_bytes),
+                cut.total_lines
+            ),
+        };
+        if cut.tail.is_empty() {
+            format!("{}\n\n{footer}", cut.head)
+        } else if cut.head.is_empty() {
+            format!("{}\n\n{footer}", cut.tail)
+        } else {
+            format!("{}\n[… {omitted} …]\n{}\n\n{footer}", cut.head, cut.tail)
+        }
     }
 }
 

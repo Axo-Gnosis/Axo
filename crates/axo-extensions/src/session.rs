@@ -255,6 +255,7 @@ impl Inner {
                         factory,
                         exposure,
                         origin: None,
+                        group: None,
                     }
                     .with_origin(c.origin.clone()),
                 );
@@ -287,6 +288,8 @@ impl Inner {
                     name: decl.name.clone(),
                     description: decl.description.clone(),
                     argument_hint: decl.argument_hint.clone(),
+                    parameters: None,
+                    policy: axo::CommandPolicy::Alongside,
                     origin: Some(c.origin.clone()),
                     handler: Arc::new(RemoteCommand {
                         remote: remote.clone(),

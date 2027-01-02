@@ -715,9 +715,13 @@ pub(super) mod tests {
                 Ok(Target::Virtual)
             }
 
-            async fn read(&self, _: &SchemeUrl, _: &SchemeContext) -> Result<String, ToolError> {
+            async fn read(
+                &self,
+                _: &SchemeUrl,
+                _: &SchemeContext,
+            ) -> Result<crate::schemes::SchemeRead, ToolError> {
                 self.reads.fetch_add(1, Ordering::Relaxed);
-                Ok("original".into())
+                Ok(crate::schemes::SchemeRead::Text("original".into()))
             }
         }
 
@@ -734,14 +738,21 @@ pub(super) mod tests {
                 .set_host(&[handler.clone() as Arc<dyn Scheme>])
                 .unwrap();
             let text = if direct {
-                schemes.read(&schemes.exact(path).unwrap()).await.unwrap()
+                schemes
+                    .read_text(&schemes.exact(path).unwrap())
+                    .await
+                    .unwrap()
             } else {
                 let read = fx
                     .session
                     .read_file(&CancellationToken::new(), path, None)
                     .await
                     .unwrap();
-                let FileRead::Virtual { text, .. } = read else {
+                let FileRead::Virtual {
+                    content: crate::schemes::SchemeRead::Text(text),
+                    ..
+                } = read
+                else {
                     panic!("expected virtual text")
                 };
                 text

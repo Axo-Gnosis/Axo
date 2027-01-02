@@ -355,7 +355,7 @@ async fn reading_tool_docs_promotes_only_on_native_tool_change_models() {
         assert!(
             session
                 .schemes()
-                .read(&docs)
+                .read_text(&docs)
                 .await
                 .unwrap()
                 .contains("Returns the supplied value.")
@@ -413,4 +413,321 @@ async fn reading_tool_docs_promotes_only_on_native_tool_change_models() {
         );
         session.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn hidden_tools_stay_unannounced_grouped_unpromoted_and_wildcard_gated() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = json!({"id":"m", "api":"anthropic-messages", "compat":{
+        "supportsMidConvoSystemMessages":true, "supportsMidConvoToolChanges":true
+    }});
+    let host = common::host_with(
+        dir.path(),
+        json!([model]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "list_group",
+                "read",
+                json!({ "path": "tool://github/" }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "read_doc",
+                "read",
+                json!({ "path": "tool://mcp__github__list_issues" }),
+            )])),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "run_hidden",
+                "call",
+                json!({
+                    "tool": "mcp__github__list_issues",
+                    "args": { "value": "open" }
+                }),
+            )])),
+            ScriptedTurn::Reply(reply_text("done")),
+        ],
+    )
+    .await;
+    let factory: ToolFactory = Arc::new(|_: &Arc<SessionTools>| -> Arc<dyn Tool> {
+        Arc::new(Probe("mcp__github__list_issues"))
+    });
+    let mut opts = options(dir.path());
+    opts.host.tools = vec![
+        HostTool::hidden(factory)
+            .with_group("github")
+            .with_origin("mcp:github"),
+        deferred("visible_deferred"),
+    ];
+    let session = host.axo.create_session(opts).await.unwrap();
+
+    let info = tool_info(&session, "mcp__github__list_issues");
+    assert_eq!(info.exposure, Exposure::Hidden);
+    assert_eq!(info.group.as_deref(), Some("github"));
+    assert!(!info.promoted);
+
+    // `tool://` lists group summary rather than individual hidden tools.
+    let index = session
+        .schemes()
+        .read_text(&axo::SchemeUrl {
+            scheme: "tool".into(),
+            path: String::new(),
+        })
+        .await
+        .unwrap();
+    assert!(index.contains("group github/ (1 tools)"));
+    assert!(!index.contains("mcp__github__list_issues"));
+    assert!(index.contains("visible_deferred"));
+
+    within(session.prompt("Inspect and call the github tool."))
+        .await
+        .unwrap();
+
+    let requests = host.api.requests();
+    assert_eq!(requests.len(), 4);
+    // Hidden tools never appear in TOOL_CATALOG notices or declared tools, even after read.
+    for req in &requests {
+        assert!(
+            !declared(req)
+                .iter()
+                .any(|n| n == "mcp__github__list_issues")
+        );
+        let has_hidden_announcement = req.transcript.iter().any(|m| match m {
+            Message::User(u) => u.content.iter().any(|b| match b {
+                UserBlock::Text { text } => {
+                    text.contains("Deferred tools changed")
+                        && text.contains("mcp__github__list_issues")
+                }
+                _ => false,
+            }),
+            _ => false,
+        });
+        assert!(!has_hidden_announcement);
+    }
+    assert!(successful_result(&requests[1], "list_group").contains("mcp__github__list_issues"));
+    assert!(successful_result(&requests[2], "read_doc").contains("Returns the supplied value."));
+    assert!(
+        successful_result(&requests[3], "run_hidden")
+            .contains("mcp__github__list_issues executed: open")
+    );
+    assert!(!tool_info(&session, "mcp__github__list_issues").promoted);
+
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_layer_syncs_direct_tools_fingerprints_deferred_and_emits_closed() {
+    struct VersionedProbe(&'static str, &'static str);
+    #[async_trait]
+    impl Tool for VersionedProbe {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            self.1
+        }
+        fn parameters(&self) -> &Value {
+            static P: LazyLock<Value> = LazyLock::new(|| json!({"type": "object"}));
+            &P
+        }
+        async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = json!({"id":"m", "api":"anthropic-messages", "compat":{
+        "supportsMidConvoSystemMessages":true, "supportsMidConvoToolChanges":true
+    }});
+    let host = common::host_with(
+        dir.path(),
+        json!([model]),
+        json!({}),
+        vec![
+            ScriptedTurn::Reply(reply_text("turn 1")),
+            ScriptedTurn::Reply(reply_text("turn 2")),
+            ScriptedTurn::Reply(reply_text("turn 3")),
+        ],
+    )
+    .await;
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    assert_eq!(session.cwd(), dir.path().join("work"));
+
+    let mut rx = session.subscribe();
+    let layer_v1 = axo::Registrations {
+        tools: vec![
+            HostTool::direct(Arc::new(|_| Arc::new(VersionedProbe("dyn_direct", "v1")))),
+            HostTool::deferred(Arc::new(|_| Arc::new(VersionedProbe("dyn_def", "v1 desc")))),
+        ],
+        ..Default::default()
+    };
+    session.set_layer("test", layer_v1.clone()).await.unwrap();
+    within(session.prompt("first")).await.unwrap();
+
+    // No-op re-apply of identical layer must not emit ToolsChanged.
+    while rx.try_recv().is_ok() {}
+    session.set_layer("test", layer_v1).await.unwrap();
+    let mut saw_tools_changed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(*ev, axo::SessionEvent::ToolsChanged) {
+            saw_tools_changed = true;
+        }
+    }
+    assert!(
+        !saw_tools_changed,
+        "identical layer update must not emit spurious ToolsChanged"
+    );
+
+    // Update deferred description (fingerprint changes) and remove dyn_direct.
+    let layer_v2 = axo::Registrations {
+        tools: vec![HostTool::deferred(Arc::new(|_| {
+            Arc::new(VersionedProbe("dyn_def", "v2 desc"))
+        }))],
+        ..Default::default()
+    };
+    session.set_layer("test", layer_v2).await.unwrap();
+    within(session.prompt("second")).await.unwrap();
+
+    let requests = host.api.requests();
+    assert!(declared(&requests[0]).iter().any(|n| n == "dyn_direct"));
+    assert!(!declared(&requests[1]).iter().any(|n| n == "dyn_direct"));
+    // Verify Updated notice appeared in turn 2.
+    let saw_updated = requests[1].transcript.iter().any(|m| match m {
+        Message::User(u) => u.content.iter().any(|b| match b {
+            UserBlock::Text { text } => {
+                text.contains("Updated (re-read tool://<name> before calling):")
+                    && text.contains("dyn_def: v2 desc")
+            }
+            _ => false,
+        }),
+        _ => false,
+    });
+    assert!(
+        saw_updated,
+        "expected Updated notice for fingerprint change"
+    );
+
+    // Verify SessionEvent::Closed fires on shutdown.
+    while rx.try_recv().is_ok() {}
+    session.shutdown().await;
+    let mut saw_closed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(*ev, axo::SessionEvent::Closed) {
+            saw_closed = true;
+        }
+    }
+    assert!(
+        saw_closed,
+        "Session::shutdown must emit SessionEvent::Closed"
+    );
+}
+
+#[tokio::test]
+async fn layer_update_emits_tools_changed_for_output_schema_and_execution_mode() {
+    struct MetaProbe {
+        output_schema: Option<Value>,
+        execution_mode: axo_agent::ExecutionMode,
+    }
+    #[async_trait]
+    impl Tool for MetaProbe {
+        fn name(&self) -> &str {
+            "meta_probe"
+        }
+        fn description(&self) -> &str {
+            "Probes tool surface change detection."
+        }
+        fn parameters(&self) -> &Value {
+            static P: LazyLock<Value> = LazyLock::new(|| json!({"type": "object"}));
+            &P
+        }
+        fn top_level_output_schema(&self) -> Option<&Value> {
+            self.output_schema.as_ref()
+        }
+        fn execution_mode(&self) -> axo_agent::ExecutionMode {
+            self.execution_mode
+        }
+        async fn execute(&self, _cx: ToolContext) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::default())
+        }
+    }
+
+    fn layer(
+        output_schema: Option<Value>,
+        execution_mode: axo_agent::ExecutionMode,
+    ) -> axo::Registrations {
+        axo::Registrations {
+            tools: vec![HostTool::deferred(Arc::new(move |_| {
+                Arc::new(MetaProbe {
+                    output_schema: output_schema.clone(),
+                    execution_mode,
+                })
+            }))],
+            ..Default::default()
+        }
+    }
+
+    fn drain_tools_changed(
+        rx: &mut tokio::sync::broadcast::Receiver<Arc<axo::SessionEvent>>,
+    ) -> bool {
+        let mut saw = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(*ev, axo::SessionEvent::ToolsChanged) {
+                saw = true;
+            }
+        }
+        saw
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = common::host_with(
+        dir.path(),
+        json!([{"id":"m"}]),
+        json!({}),
+        vec![ScriptedTurn::Reply(reply_text("ready"))],
+    )
+    .await;
+    let session = host.axo.create_session(options(dir.path())).await.unwrap();
+    let mut rx = session.subscribe();
+
+    let v1 = layer(None, axo_agent::ExecutionMode::Parallel);
+    session.set_layer("meta", v1.clone()).await.unwrap();
+    within(session.prompt("init")).await.unwrap();
+
+    // Identical re-apply must not emit ToolsChanged.
+    drain_tools_changed(&mut rx);
+    session.set_layer("meta", v1).await.unwrap();
+    assert!(
+        !drain_tools_changed(&mut rx),
+        "identical layer update must not emit ToolsChanged"
+    );
+
+    // Updating top_level_output_schema must emit ToolsChanged.
+    let v2 = layer(
+        Some(json!({"type": "object", "properties": {"ok": {"type": "boolean"}}})),
+        axo_agent::ExecutionMode::Parallel,
+    );
+    session.set_layer("meta", v2.clone()).await.unwrap();
+    assert!(
+        drain_tools_changed(&mut rx),
+        "updating top_level_output_schema must emit ToolsChanged"
+    );
+
+    // Identical re-apply of v2 must not emit ToolsChanged.
+    session.set_layer("meta", v2).await.unwrap();
+    assert!(
+        !drain_tools_changed(&mut rx),
+        "identical v2 re-apply must not emit ToolsChanged"
+    );
+
+    // Updating execution_mode must emit ToolsChanged.
+    let v3 = layer(
+        Some(json!({"type": "object", "properties": {"ok": {"type": "boolean"}}})),
+        axo_agent::ExecutionMode::Sequential,
+    );
+    session.set_layer("meta", v3).await.unwrap();
+    assert!(
+        drain_tools_changed(&mut rx),
+        "updating execution_mode must emit ToolsChanged"
+    );
+
+    session.shutdown().await;
 }

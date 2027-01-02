@@ -146,7 +146,49 @@ pub(crate) fn render_setup_update(
         );
     }
 
+    let (hidden_groups, ungrouped_hidden) = hidden_group_counts(tools, true);
+    if !hidden_groups.is_empty() || ungrouped_hidden > 0 {
+        let mut summary: Vec<String> = hidden_groups
+            .into_iter()
+            .map(|(group, count)| format!("{group}/ ({count})"))
+            .collect();
+        if ungrouped_hidden > 0 {
+            summary.push(format!("{ungrouped_hidden} ungrouped (read tool://)"));
+        }
+        let _ = write!(
+            out,
+            "\nHidden axo tools (read tool://<group>/ or tool://, invoke via call): {}",
+            summary.join(", ")
+        );
+    }
+
     Some(out)
+}
+
+fn hidden_group_counts(
+    tools: &[SessionToolInfo],
+    only_allowed: bool,
+) -> (Vec<(String, usize)>, usize) {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    let mut ungrouped = 0usize;
+    for tool in tools {
+        if tool.exposure != Exposure::Hidden || tool.promoted {
+            continue;
+        }
+        if only_allowed && !tool.allowed_in_mode {
+            continue;
+        }
+        let Some(key) = tool.group.as_deref() else {
+            ungrouped += 1;
+            continue;
+        };
+        if let Some((_, count)) = groups.iter_mut().find(|(name, _)| name == key) {
+            *count += 1;
+        } else {
+            groups.push((key.to_owned(), 1));
+        }
+    }
+    (groups, ungrouped)
 }
 
 fn render_tool_catalog(tools: &[SessionToolInfo], mcp_server_name: &str) -> String {
@@ -158,6 +200,7 @@ fn render_tool_catalog(tools: &[SessionToolInfo], mcp_server_name: &str) -> Stri
         .iter()
         .filter(|t| t.exposure == Exposure::Deferred && !t.promoted)
         .collect();
+    let (hidden_groups, ungrouped_hidden) = hidden_group_counts(tools, false);
 
     let mut out = String::new();
     let _ = writeln!(out, "<axo_mcp_tools server=\"{mcp_server_name}\">");
@@ -217,6 +260,60 @@ fn render_tool_catalog(tools: &[SessionToolInfo], mcp_server_name: &str) -> Stri
         }
     }
 
+    if !hidden_groups.is_empty() || ungrouped_hidden > 0 {
+        out.push_str("\n## Hidden Tools\n");
+        let _ = writeln!(
+            out,
+            "Read `tool://<group>/` (or `tool://` for ungrouped hidden tools) via `call_mcp_tool(ServerName=\"{mcp_server_name}\", ToolName=\"read\", Arguments={{\"path\": \"tool://<group>/\"}})` to list tools, then `tool://<name>` for parameters and `call` to run one."
+        );
+        for (group, count) in hidden_groups {
+            let _ = writeln!(out, "- {group} ({count} tools): read tool://{group}/");
+        }
+        if ungrouped_hidden > 0 {
+            let _ = writeln!(
+                out,
+                "- {ungrouped_hidden} ungrouped hidden tools: read tool://"
+            );
+        }
+    }
+
     out.push_str("</axo_mcp_tools>");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn hidden_tool(name: &str, group: Option<&str>, origin: Option<&str>) -> SessionToolInfo {
+        SessionToolInfo {
+            name: name.into(),
+            summary: "summary".into(),
+            description: "desc".into(),
+            parameters: json!({"type": "object"}),
+            exposure: Exposure::Hidden,
+            promoted: false,
+            allowed_in_mode: true,
+            origin: origin.map(str::to_owned),
+            group: group.map(str::to_owned),
+            prompt_guidelines: Vec::new(),
+            output_schema: None,
+            nested_output_schema: None,
+            execution_mode: axo_agent::ExecutionMode::Parallel,
+        }
+    }
+
+    #[test]
+    fn hidden_tools_prompt_handles_grouped_and_ungrouped_separately() {
+        let tools = vec![
+            hidden_tool("mcp__gh__list", Some("gh"), Some("mcp:gh")),
+            hidden_tool("ungrouped_tool", None, Some("ext:foo")),
+        ];
+        let rendered = render_tool_catalog(&tools, "axo");
+        assert!(rendered.contains("- gh (1 tools): read tool://gh/"));
+        assert!(rendered.contains("- 1 ungrouped hidden tools: read tool://"));
+        assert!(!rendered.contains("tool://ext:foo/"));
+        assert!(!rendered.contains("tool://hidden/"));
+    }
 }

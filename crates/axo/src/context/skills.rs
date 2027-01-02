@@ -3,24 +3,41 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
+use async_trait::async_trait;
+use axo_agent::ToolError;
 use regex::{Captures, Regex};
 
 use crate::context::markdown::{
     self, derived_dir_name, namespaced_name_problems, split_frontmatter,
 };
 use crate::context::{Diagnostic, DiagnosticOrigin, project_dirs, project_root};
+use crate::schemes::SchemeRead;
 
-/// One discovered skill.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+/// Async backing reader for a virtual (non-disk) skill, such as an MCP-bundled skill.
+#[async_trait]
+pub trait SkillReader: Send + Sync {
+    /// Reads `SKILL.md` (when `relative_path` is `None`) or a supporting file under the skill.
+    async fn read(&self, relative_path: Option<&str>) -> Result<SchemeRead, ToolError>;
+    /// Lists supporting file paths for `skill://<name>/`.
+    async fn list(&self) -> Result<Vec<String>, ToolError>;
+}
+
+/// One discovered skill (backed either by a local `SKILL.md` `path` or a virtual `reader`).
+#[derive(Clone, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Skill {
     pub name: String,
     pub description: String,
-    /// The skill's `SKILL.md`.
-    pub path: PathBuf,
+    /// The skill's local `SKILL.md` path, or `None` for virtual skills.
+    pub path: Option<PathBuf>,
+    /// Optional async reader for virtual skills (e.g. MCP-bundled skills).
+    #[serde(skip)]
+    #[specta(skip)]
+    pub reader: Option<Arc<dyn SkillReader>>,
     /// `disable-model-invocation: true`: hidden from the prompt; only `/name` starts it.
     pub disable_model_invocation: bool,
     /// `argument-hint`: placeholder text shown after `/name` until arguments are typed.
@@ -28,6 +45,38 @@ pub struct Skill {
     /// Who supplied it in code; `None` for a skill read from a definition root.
     pub origin: Option<String>,
 }
+
+impl fmt::Debug for Skill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Skill")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("path", &self.path)
+            .field("has_reader", &self.reader.is_some())
+            .field("disable_model_invocation", &self.disable_model_invocation)
+            .field("argument_hint", &self.argument_hint)
+            .field("origin", &self.origin)
+            .finish()
+    }
+}
+
+impl PartialEq for Skill {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.description == other.description
+            && self.path == other.path
+            && self.disable_model_invocation == other.disable_model_invocation
+            && self.argument_hint == other.argument_hint
+            && self.origin == other.origin
+            && match (&self.reader, &other.reader) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Skill {}
 
 const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
@@ -80,7 +129,10 @@ pub fn load_skills(
     let mut collisions = Vec::new();
     for root in roots {
         for skill in load_skills_from_dir(&root, &mut diagnostics) {
-            let real = std::fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
+            let Some(skill_path) = skill.path.as_ref() else {
+                continue;
+            };
+            let real = std::fs::canonicalize(skill_path).unwrap_or_else(|_| skill_path.clone());
             // The same file reached twice (a symlink, or overlapping roots) is skipped silently.
             if real_paths.contains(&real) {
                 continue;
@@ -88,7 +140,7 @@ pub fn load_skills(
             if names.contains(&skill.name) {
                 collisions.push(Diagnostic {
                     message: format!("name \"{}\" collision", skill.name),
-                    origin: Some(DiagnosticOrigin::Path(skill.path.clone())),
+                    origin: Some(DiagnosticOrigin::Path(skill_path.clone())),
                 });
             } else {
                 names.insert(skill.name.clone());
@@ -101,6 +153,14 @@ pub fn load_skills(
     (skills, diagnostics)
 }
 
+pub(crate) fn skill_diagnostic_origin(skill: &Skill) -> Option<DiagnosticOrigin> {
+    skill
+        .path
+        .clone()
+        .map(DiagnosticOrigin::Path)
+        .or_else(|| skill.origin.clone().map(DiagnosticOrigin::Host))
+}
+
 pub(crate) fn merge_skills(files: &[Skill], code: &[Skill]) -> (Vec<Skill>, Vec<Diagnostic>) {
     let mut skills = files.to_vec();
     let mut diagnostics = Vec::new();
@@ -109,11 +169,18 @@ pub(crate) fn merge_skills(files: &[Skill], code: &[Skill]) -> (Vec<Skill>, Vec<
         let mut warn = |message| {
             diagnostics.push(Diagnostic {
                 message,
-                origin: Some(DiagnosticOrigin::Path(skill.path.clone())),
+                origin: skill_diagnostic_origin(skill),
             })
         };
         if !validate_skill(&skill.name, &skill.description, &mut warn) {
             continue;
+        }
+        if skill.path.is_none() && skill.reader.is_none() {
+            warn("skill has neither a file path nor a virtual reader".into());
+            continue;
+        }
+        if skill.path.is_some() && skill.reader.is_some() {
+            warn("skill has both a file path and a virtual reader; using path".into());
         }
         if names.insert(skill.name.as_str()) {
             skills.push(skill.clone());
@@ -189,7 +256,8 @@ fn load_skill_file(root: &Path, path: &Path, diagnostics: &mut Vec<Diagnostic>) 
     Some(Skill {
         name,
         description: description.to_owned(),
-        path: path.to_path_buf(),
+        path: Some(path.to_path_buf()),
+        reader: None,
         disable_model_invocation: frontmatter
             .get("disable-model-invocation")
             .and_then(serde_norway::Value::as_bool)
@@ -215,11 +283,11 @@ pub(crate) fn escape_xml(text: &str) -> String {
 
 /// Expands a leading `/name args` naming one of `skills` into
 /// `<skill name="<name>" location="skill://<name>">\nReferences are relative to skill://<name>/.\n\n{body}\n</skill>`.
+/// Supports both disk-backed and virtual (`SkillReader`) skills.
 /// Arguments fill the body's `$` placeholders; a body without any gets the args line
 /// appended after the block instead. Any other text, an unknown name, or an unreadable
-/// skill file returns `text` unchanged (the last with a `tracing::warn!`). Blocking
-/// filesystem I/O.
-pub fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
+/// skill returns `text` unchanged (the last with a `tracing::warn!`).
+pub async fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
     let Some(rest) = text.strip_prefix('/') else {
         return text.to_owned();
     };
@@ -233,15 +301,35 @@ pub fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
     else {
         return text.to_owned();
     };
-    render_skill(skill, args).unwrap_or_else(|error| {
-        tracing::warn!(path = %skill.path.display(), %error, "skill expansion failed");
+    render_skill(skill, args).await.unwrap_or_else(|error| {
+        tracing::warn!(skill = %skill.name, %error, "skill expansion failed");
         text.to_owned()
     })
 }
 
-/// Reads a skill and renders its body with the supplied command arguments.
-pub fn render_skill(skill: &Skill, args: &str) -> std::io::Result<String> {
-    let raw = std::fs::read_to_string(&skill.path)?;
+/// Reads a local or virtual (`SkillReader`) skill asynchronously and renders its body with the
+/// supplied command arguments.
+pub async fn render_skill(skill: &Skill, args: &str) -> Result<String, ToolError> {
+    let raw = if let Some(path) = &skill.path {
+        tokio::fs::read_to_string(path)
+            .await
+            .map_err(|err| ToolError(format!("Failed to read skill '{}': {err}", skill.name)))?
+    } else if let Some(reader) = &skill.reader {
+        match reader.read(None).await? {
+            SchemeRead::Text(text) => text,
+            SchemeRead::Binary { .. } => {
+                return Err(ToolError(format!(
+                    "Skill '{}' returned binary content for SKILL.md",
+                    skill.name
+                )));
+            }
+        }
+    } else {
+        return Err(ToolError(format!(
+            "Skill '{}' has neither a file path nor a virtual reader",
+            skill.name
+        )));
+    };
     Ok(render_block(skill, &raw, args))
 }
 
@@ -389,7 +477,7 @@ mod tests {
             let explicit = &roots[first.clamp(1, 3)..3];
             let (skills, diagnostics) = load_skills(explicit, Some(&home), &cwd, first == 0);
             assert_eq!(skills.len(), 1);
-            assert_eq!(skills[0].path, roots[first].join("shared/SKILL.md"));
+            assert_eq!(skills[0].path, Some(roots[first].join("shared/SKILL.md")));
             assert_eq!(diagnostics.len(), roots.len() - first - 1);
         }
     }
@@ -481,8 +569,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn skill_args_fill_placeholders_or_follow_the_block() {
+    #[tokio::test]
+    async fn skill_args_fill_placeholders_or_follow_the_block() {
         let dir = tempfile::tempdir().unwrap();
         let skill = |name: &str, body: &str| {
             let path = dir.path().join(format!("{name}.md"));
@@ -490,7 +578,8 @@ mod tests {
             Skill {
                 name: name.into(),
                 description: "d".into(),
-                path,
+                path: Some(path),
+                reader: None,
                 disable_model_invocation: false,
                 argument_hint: None,
                 origin: None,
@@ -500,14 +589,14 @@ mod tests {
             skill("greet", "Say hello to $1 in a ${2:-friendly} tone."),
             skill("plain", "Do the thing."),
         ];
-        let expanded = expand_skill_command("/greet Alice cheerful", &skills);
+        let expanded = expand_skill_command("/greet Alice cheerful", &skills).await;
         assert!(expanded.contains("Say hello to Alice in a cheerful tone."));
         assert!(!expanded.contains("$1"));
         assert!(!expanded.contains("${2:-friendly}"));
-        let plain = expand_skill_command("/plain", &skills);
+        let plain = expand_skill_command("/plain", &skills).await;
         assert!(plain.contains("Do the thing."));
         assert_eq!(
-            expand_skill_command("/plain Alice cheerful", &skills),
+            expand_skill_command("/plain Alice cheerful", &skills).await,
             format!("{plain}\n\nAlice cheerful")
         );
     }
@@ -516,5 +605,59 @@ mod tests {
     fn text_without_placeholders_is_unchanged() {
         let text = "Cost is $ 5, see {braces} and $ alone; ${unknown} stays.";
         assert_eq!(substitute_args(text, &args(&["x"])), text);
+    }
+
+    struct StubReader;
+
+    #[async_trait]
+    impl SkillReader for StubReader {
+        async fn read(&self, _relative_path: Option<&str>) -> Result<SchemeRead, ToolError> {
+            Ok(SchemeRead::Text("stub".into()))
+        }
+        async fn list(&self) -> Result<Vec<String>, ToolError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn merge_skills_validates_backing_source() {
+        let neither = Skill {
+            name: "neither".into(),
+            description: "missing source".into(),
+            path: None,
+            reader: None,
+            disable_model_invocation: false,
+            argument_hint: None,
+            origin: Some("host".into()),
+        };
+        let both = Skill {
+            name: "both".into(),
+            description: "dual source".into(),
+            path: Some(PathBuf::from("/tmp/SKILL.md")),
+            reader: Some(Arc::new(StubReader)),
+            disable_model_invocation: false,
+            argument_hint: None,
+            origin: Some("host".into()),
+        };
+        let (merged, diagnostics) = merge_skills(&[], &[neither, both]);
+        assert_eq!(
+            merged.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["both"]
+        );
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("neither a file path nor a virtual reader"),
+            "{}",
+            diagnostics[0].message
+        );
+        assert!(
+            diagnostics[1]
+                .message
+                .contains("both a file path and a virtual reader"),
+            "{}",
+            diagnostics[1].message
+        );
     }
 }

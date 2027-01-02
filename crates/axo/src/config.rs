@@ -669,6 +669,8 @@ pub struct ProjectFiles {
     pub skills: bool,
     /// Acquisition of the host's project layer (`ConfigSource::project`).
     pub config: bool,
+    /// Project `.mcp.json` / `mcp.json` server discovery (still requires `ProjectAccess::Trust`).
+    pub mcp: bool,
 }
 
 impl Default for ProjectFiles {
@@ -676,6 +678,7 @@ impl Default for ProjectFiles {
         Self {
             skills: true,
             config: true,
+            mcp: true,
         }
     }
 }

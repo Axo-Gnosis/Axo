@@ -954,8 +954,8 @@ export type CommandKind_Deserialize =
 { kind: "mode"; argumentHint?: string | null } | 
 /**  One free-text argument. */
 { kind: "skill"; argumentHint?: string | null } | 
-/**  A host-registered command with one free-text argument. */
-{ kind: "registered"; argumentHint?: string | null };
+/**  A host-registered command with optional free-text hint and/or JSON Schema parameters. */
+{ kind: "registered"; argumentHint?: string | null; parameters?: Value | null };
 
 export type CommandKind_Serialize = 
 /**
@@ -967,8 +967,8 @@ export type CommandKind_Serialize =
 { kind: "mode"; argumentHint: string | null } | 
 /**  One free-text argument. */
 { kind: "skill"; argumentHint: string | null } | 
-/**  A host-registered command with one free-text argument. */
-{ kind: "registered"; argumentHint: string | null };
+/**  A host-registered command with optional free-text hint and/or JSON Schema parameters. */
+{ kind: "registered"; argumentHint: string | null; parameters?: Value };
 
 /**  How a command behaves while a turn is running. */
 export type CommandPolicy = 
@@ -2361,8 +2361,17 @@ export type ExpectedDisk =
 /**  File must currently be absent on disk (for example, reverting a deletion). */
 { type: "absent" };
 
-/**  Whether a host tool is declared directly or discovered through `tool://`. */
-export type Exposure = "direct" | "deferred";
+/**
+ *  Whether a host tool is declared directly, announced as deferred, or kept hidden
+ *  behind `tool://<group>/` and `codemode` discovery.
+ */
+export type Exposure = "direct" | "deferred" | 
+/**
+ *  Kept out of both declared tools and the `tool_catalog` announcement;
+ *  discoverable via `tool://<group>/`, `tool://<name>`, and `codemode` `searchTools()`,
+ *  and callable via `call` or `codemode`. Never promoted into native declarations.
+ */
+"hidden";
 
 export type FileAccess = "read" | "modify";
 
@@ -3915,6 +3924,8 @@ export type ProjectFiles_Deserialize = {
 	skills?: boolean,
 	/**  Acquisition of the host's project layer (`ConfigSource::project`). */
 	config?: boolean,
+	/**  Project `.mcp.json` / `mcp.json` server discovery (still requires `ProjectAccess::Trust`). */
+	mcp?: boolean,
 };
 
 export type ProjectFiles_Serialize = {
@@ -3922,6 +3933,8 @@ export type ProjectFiles_Serialize = {
 	skills: boolean,
 	/**  Acquisition of the host's project layer (`ConfigSource::project`). */
 	config: boolean,
+	/**  Project `.mcp.json` / `mcp.json` server discovery (still requires `ProjectAccess::Trust`). */
+	mcp: boolean,
 };
 
 /**  What projects may contribute. Read from user settings only. */
@@ -5072,6 +5085,8 @@ export type SessionCustomResult_Deserialize = Value | null;
 
 export type SessionCustomResult_Serialize = Value | null;
 
+export type SessionCwdResult = string;
+
 export type SessionDiagnosticsResult = SessionDiagnosticsResult_Serialize | SessionDiagnosticsResult_Deserialize;
 
 export type SessionDiagnosticsResult_Deserialize = Diagnostic_Deserialize[];
@@ -5109,7 +5124,7 @@ export type SessionEntriesResult_Serialize = EntryPage_Serialize;
 export type SessionEvent = SessionEvent_Serialize | SessionEvent_Deserialize;
 
 /**  The `type` tag of a [`SessionEvent`], used to select which events to receive. */
-export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side" | "selectionKept" | "backendChanged";
+export type SessionEventKind = "agent" | "activity" | "entry" | "queueChanged" | "questionPending" | "questionResolved" | "maintenanceStart" | "maintenanceEnd" | "retry" | "job" | "jobGone" | "context" | "autoPaused" | "setup" | "toolsChanged" | "modeResult" | "modeResultResolved" | "treeUsage" | "treeFilesChanged" | "side" | "selectionKept" | "backendChanged" | "closed";
 
 export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deserialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -5193,7 +5208,9 @@ export type SessionEvent_Deserialize = { type: "agent"; value: AgentEvent_Deseri
 { type: "backendChanged"; value: {
 	backend: SessionBackend,
 	capabilities: SessionCapabilities,
-} };
+} } | 
+/**  The session finished shutting down (`Session::shutdown`). */
+{ type: "closed" };
 
 export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serialize } | 
 /**  Authoritative ownership state, including maintenance and navigation. */
@@ -5277,7 +5294,9 @@ export type SessionEvent_Serialize = { type: "agent"; value: AgentEvent_Serializ
 { type: "backendChanged"; value: {
 	backend: SessionBackend,
 	capabilities: SessionCapabilities,
-} };
+} } | 
+/**  The session finished shutting down (`Session::shutdown`). */
+{ type: "closed" };
 
 export type SessionFileLedgerResult = { [key in string]: string };
 
@@ -5830,6 +5849,8 @@ export type SessionToolInfo_Deserialize = {
 	allowedInMode: boolean,
 	/**  Who registered it (`HostTool::origin`); `None` for built-ins and unlabeled host tools. */
 	origin?: string | null,
+	/**  Optional catalog group (`HostTool::group`), e.g. an MCP server name for `tool://<group>/`. */
+	group?: string | null,
 	/**  Guidance lines contributed by this tool. */
 	promptGuidelines?: string[],
 	/**
@@ -5857,6 +5878,8 @@ export type SessionToolInfo_Serialize = {
 	allowedInMode: boolean,
 	/**  Who registered it (`HostTool::origin`); `None` for built-ins and unlabeled host tools. */
 	origin: string | null,
+	/**  Optional catalog group (`HostTool::group`), e.g. an MCP server name for `tool://<group>/`. */
+	group?: string,
 	/**  Guidance lines contributed by this tool. */
 	promptGuidelines?: string[],
 	/**
@@ -6232,15 +6255,15 @@ export type SimpleStreamOptions_Serialize = {
 	warm: boolean,
 };
 
-/**  One discovered skill. */
+/**  One discovered skill (backed either by a local `SKILL.md` `path` or a virtual `reader`). */
 export type Skill = Skill_Serialize | Skill_Deserialize;
 
-/**  One discovered skill. */
+/**  One discovered skill (backed either by a local `SKILL.md` `path` or a virtual `reader`). */
 export type Skill_Deserialize = {
 	name: string,
 	description: string,
-	/**  The skill's `SKILL.md`. */
-	path: string,
+	/**  The skill's local `SKILL.md` path, or `None` for virtual skills. */
+	path?: string | null,
 	/**  `disable-model-invocation: true`: hidden from the prompt; only `/name` starts it. */
 	disableModelInvocation: boolean,
 	/**  `argument-hint`: placeholder text shown after `/name` until arguments are typed. */
@@ -6249,12 +6272,12 @@ export type Skill_Deserialize = {
 	origin?: string | null,
 };
 
-/**  One discovered skill. */
+/**  One discovered skill (backed either by a local `SKILL.md` `path` or a virtual `reader`). */
 export type Skill_Serialize = {
 	name: string,
 	description: string,
-	/**  The skill's `SKILL.md`. */
-	path: string,
+	/**  The skill's local `SKILL.md` path, or `None` for virtual skills. */
+	path: string | null,
 	/**  `disable-model-invocation: true`: hidden from the prompt; only `/name` starts it. */
 	disableModelInvocation: boolean,
 	/**  `argument-hint`: placeholder text shown after `/name` until arguments are typed. */
@@ -7593,6 +7616,12 @@ export interface Session {
    * The session file path, known even before a lazily created file exists.
    */
   path(signal?: AbortSignal): Promise<SessionPathResult>;
+  /**
+   * The session's working directory (for opened sessions, the header's `cwd`).
+   */
+  cwd(signal?: AbortSignal): Promise<SessionCwdResult>;
+  // withheld: exec — runtime execution environment handle
+  // withheld: supervisor — process supervisor handle
   // withheld: id — the handle carries it as the `id` property
   /**
    * Which execution backend owns this session (`Native`, `Driven`, or `Driver`).
@@ -7706,9 +7735,10 @@ export interface Session {
   keywordMatches(text: SessionKeywordMatchesArgs["text"], signal?: AbortSignal): Promise<SessionKeywordMatchesResult>;
   // withheld: parseCommand — nested result; the wire method flattens it
   /**
-   * Runs a command under its policy: `model`/`thinking`/`tier`, modes and registered commands
-   * alongside a turn, `compact`/`shake`/`navigate` only when idle (`Error::Busy`
-   * otherwise).
+   * Runs a command under its policy: `model`/`thinking`/`tier`, modes and `Alongside`
+   * registered commands alongside a turn, `compact`/`shake`/`navigate` and `WhenIdle`
+   * registered commands only when idle (`Error::Busy` otherwise), and `Queued` registered
+   * commands only on prompting backends (`Error::UnsupportedByBackend` otherwise).
    */
   runCommand(command: SessionRunCommandArgs_Deserialize["command"], signal?: AbortSignal): Promise<void>;
   /**
@@ -8157,6 +8187,7 @@ export interface Tools {
   checkWrite(target: ToolsCheckWriteArgs_Deserialize["target"], signal?: AbortSignal): Promise<void>;
   // withheld: readFile — needs the call's cancellation; see the wire method
   // withheld: writeFile — needs the call's cancellation; see the wire method
+  // withheld: spillOutput — host tool helper for spilling oversized text output to out://
   // withheld: runBash — needs the call's cancellation; see the wire method
 }
 

@@ -115,6 +115,30 @@ fn lex(item: &str) -> Option<(LineSpec, Option<String>)> {
     Some((LineSpec::Range { start, end }, zero.or(problem)))
 }
 
+/// Returns true when a single `:digits` suffix on a virtual URL is part of a nested URI
+/// (e.g. `svc://x/https://host:443` or `svc://lib/urn:isbn:0451450523`) rather than a
+/// line selector. Explicit ranges (`10-20`, `10+5`, `-50`) and comma lists still split,
+/// and paths whose final segment has no colon (e.g. `skill://ns:name/notes.md:42`) still
+/// split on `:digits`.
+fn is_literal_virtual_uri(raw: &str, base: &str) -> bool {
+    let Some(suffix) = raw.strip_prefix(base).and_then(|s| s.strip_prefix(':')) else {
+        return false;
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((_, path)) = crate::schemes::split(base) else {
+        return false;
+    };
+    if let Some((_, after_nested_scheme)) = path.rsplit_once("://")
+        && !after_nested_scheme.contains('/')
+    {
+        return true;
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or(path);
+    last_segment.contains(':')
+}
+
 /// Splits `raw` into target and line specs, preferring a literal path that exists.
 pub(crate) async fn split_target(
     tools: &SessionTools,
@@ -125,6 +149,7 @@ pub(crate) async fn split_target(
     };
     let literal = match tools.locate(raw).await.map(Located::existing) {
         Ok(Located::File { path, .. }) => tokio::fs::symlink_metadata(&path).await.is_ok(),
+        Ok(Located::Virtual { .. }) => is_literal_virtual_uri(raw, base),
         _ => false,
     };
     if literal {
@@ -284,5 +309,61 @@ mod tests {
             render(&[(5, 16), (960, 973), (980, 980)]),
             "5-16,960-973,980"
         );
+    }
+
+    #[test]
+    fn virtual_url_selector_is_scheme_agnostic() {
+        // Skill with colon in namespace + line selector on a file path MUST split!
+        let raw_skill = "skill://github:deploy/notes.md:42";
+        let (base, specs) = split_selector(raw_skill).unwrap();
+        assert_eq!(base, "skill://github:deploy/notes.md");
+        assert!(!is_literal_virtual_uri(raw_skill, base));
+        assert_eq!(
+            specs.unwrap(),
+            vec![LineSpec::Range {
+                start: 42,
+                end: Some(42)
+            }]
+        );
+
+        // Nested URL port and URN trailing digits MUST stay literal!
+        let raw_port = "mcp://svc/https://host:443";
+        let (base_port, _) = split_selector(raw_port).unwrap();
+        assert!(is_literal_virtual_uri(raw_port, base_port));
+
+        let raw_urn = "mcp://lib/urn:isbn:0451450523";
+        let (base_urn, _) = split_selector(raw_urn).unwrap();
+        assert!(is_literal_virtual_uri(raw_urn, base_urn));
+
+        // Explicit range selector on a nested URL still splits!
+        let raw_range = "mcp://svc/https://host:443/spec.txt:10-20";
+        let (base_range, specs_range) = split_selector(raw_range).unwrap();
+        assert_eq!(base_range, "mcp://svc/https://host:443/spec.txt");
+        assert!(!is_literal_virtual_uri(raw_range, base_range));
+        assert_eq!(
+            specs_range.unwrap(),
+            vec![LineSpec::Range {
+                start: 10,
+                end: Some(20)
+            }]
+        );
+
+        // Single-line selectors on trailing-slash virtual listings MUST split!
+        for (raw, expected_base, expected_line) in [
+            ("tool://github/:1", "tool://github/", 1),
+            ("mcp://srv/:5", "mcp://srv/", 5),
+        ] {
+            let (base, specs) = split_selector(raw).unwrap();
+            assert_eq!(base, expected_base, "{raw}");
+            assert!(!is_literal_virtual_uri(raw, base), "{raw}");
+            assert_eq!(
+                specs.unwrap(),
+                vec![LineSpec::Range {
+                    start: expected_line,
+                    end: Some(expected_line)
+                }],
+                "{raw}"
+            );
+        }
     }
 }
