@@ -439,6 +439,7 @@ impl SessionHooks {
         tools: Option<Vec<String>>,
         output: Option<Value>,
         parent_tools: &[String],
+        origin: &SpawnOrigin,
     ) -> Result<AgentSpec, Error> {
         let mut spec = match agent {
             Some(selector) => {
@@ -452,10 +453,16 @@ impl SessionHooks {
                 }
                 spec.clone()
             }
-            None => AgentSpec {
-                tools: self.effective_agent().and_then(|a| a.tools.clone()),
-                ..Default::default()
-            },
+            None => {
+                let persona = match origin {
+                    SpawnOrigin::Host => self.selected_agent(),
+                    SpawnOrigin::Tool { .. } => self.effective_agent(),
+                };
+                AgentSpec {
+                    tools: persona.and_then(|a| a.tools),
+                    ..Default::default()
+                }
+            }
         };
         if let Some(extra) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
             if spec.body.trim().is_empty() {
@@ -913,18 +920,19 @@ impl SessionHooks {
             model,
             output,
         } = request;
+        let origin = tool
+            .as_ref()
+            .map_or(SpawnOrigin::Host, |tool| SpawnOrigin::Tool {
+                call_id: tool.call_id.clone(),
+            });
         let spec = self.base_spec(
             agent.as_deref(),
             instructions.as_deref(),
             tools,
             output,
             &parent_tools,
+            &origin,
         )?;
-        let origin = tool
-            .as_ref()
-            .map_or(SpawnOrigin::Host, |tool| SpawnOrigin::Tool {
-                call_id: tool.call_id.clone(),
-            });
         let resolved = self
             .resolve(spec, model.as_deref(), &task, depth, &origin, None)
             .await?;
@@ -1087,6 +1095,7 @@ impl SessionHooks {
                 member.tools,
                 member.output,
                 &parent_tools,
+                &origin,
             )?;
             let resolved = self
                 .resolve(

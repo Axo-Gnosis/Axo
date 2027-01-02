@@ -125,6 +125,7 @@ mod tests {
         let scheme = MemoryScheme::new(banks);
         let cx = SchemeContext {
             session_id: "s".into(),
+            root_session_id: "s".into(),
             session_dir: root.clone(),
             cwd: root.join("project"),
         };

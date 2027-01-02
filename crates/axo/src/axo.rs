@@ -795,11 +795,17 @@ impl Axo {
                 .unwrap_or_else(|| path.to_path_buf()),
             None => path.to_path_buf(),
         };
+        let root_session_id = header
+            .spawn
+            .as_ref()
+            .map(|spawn| spawn.root_id().to_owned())
+            .unwrap_or_else(|| header.id.clone());
         let (schemes, diagnostics, _) = session_schemes(
             self.docs_dir().as_deref(),
             &self.name,
             SchemeContext {
                 session_id: header.id,
+                root_session_id,
                 session_dir: path.with_extension(""),
                 cwd: header.cwd,
             },

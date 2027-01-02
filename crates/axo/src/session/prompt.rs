@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -9,7 +9,7 @@ use crate::context::definitions::merge;
 use crate::context::files::{ContextFile, context_file_names, load_context_files};
 use crate::context::modes::{ToolLimits, tool_pattern_matches};
 use crate::context::{Diagnostic, DiagnosticOrigin, home_agents_dir, project_root};
-use crate::schemes::Scheme;
+use crate::schemes::{Scheme, SchemeContext};
 use crate::tools::call::CALL;
 use crate::tools::deferred::DeferredEntry;
 use crate::tools::kill::KILL;
@@ -403,6 +403,18 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
             ));
         }
     }
+    // Collect every known built-in and already-registered tool name from `base` BEFORE filtering,
+    // so `can_allow_lazy_tools` never mistakes a filtered-out built-in (`spawn` at max depth,
+    // `ask`, `kill`, `send`, or a tool denied by `limits.deny`) for a potential lazy tool.
+    let mut known_tools: HashSet<&str> = base
+        .builtin
+        .iter()
+        .map(|tool| tool.name())
+        .chain(base.host_tools.iter().map(|hosted| hosted.tool.name()))
+        .chain(base.host_deferred.iter().map(|hosted| hosted.tool.name()))
+        .collect();
+    known_tools.extend([CALL, YIELD, KILL, SEND, SPAWN, "ask", "enter_mode"]);
+
     if let Some(spec) = agent
         && let Some(allow) = &spec.tools
     {
@@ -455,18 +467,13 @@ fn shape_tools(base: &ToolBase, agent: Option<&AgentSpec>) -> ShapedTools {
         tools.retain(|tool| tool.name() != YIELD);
         tools.push(yield_tool.clone());
     }
-    let allow_can_match_lazy = |allow: Option<&[String]>| {
-        allow.is_none_or(|patterns| {
-            patterns.iter().any(|pattern| {
-                pattern.contains('*')
-                    || (!base.withheld.contains(&pattern.as_str())
-                        && !tools.iter().any(|tool| tool.name() == pattern))
-            })
-        })
-    };
     let allow_lazy_call = base.has_tool_group_loaders
-        && allow_can_match_lazy(agent.and_then(|spec| spec.tools.as_deref()))
-        && allow_can_match_lazy(base.limits.allow.as_deref());
+        && can_allow_lazy_tools(
+            &known_tools,
+            &base.withheld,
+            agent.and_then(|spec| spec.tools.as_deref()),
+            &base.limits,
+        );
     if !deferred.is_empty() || base.reserve_mode_tools || allow_lazy_call {
         tools.push(base.call.clone());
     }
@@ -704,12 +711,171 @@ impl SessionHooks {
         }
         self.restage_quiet()
     }
+}
 
-    /// Imports host tool factories belonging to `group` from `root` into this child session and
-    /// restages through the child's own allowlist and inherited `ToolLimits`.
-    pub(crate) async fn import_tool_group_from(&self, root: &SessionHooks, group: &str) {
-        let imported: Vec<HostTool> = {
-            let root_base = root
+/// Outcome of [`SessionHooks::load_tool_group`] when `tool://<group>/` currently has no deferred
+/// entries.
+pub(crate) enum GroupLoadOutcome {
+    /// No loader owns `group`, or this session's policy cannot allow any lazy tool.
+    Unknown,
+    /// A loader owns `group` and its tools (if any) are exposed through `deferred`.
+    LoadedDeferred,
+    /// A loader owns `group`, and its permitted tools are directly callable (`Exposure::Direct`).
+    LoadedDirect(Vec<String>),
+}
+
+/// Returns `true` when `agent_allow` and `limits` can permit at least one lazily loaded tool that
+/// is not already in `known_tools` or `withheld`.
+fn can_allow_lazy_tools(
+    known_tools: &HashSet<&str>,
+    withheld: &[&str],
+    agent_allow: Option<&[String]>,
+    limits: &ToolLimits,
+) -> bool {
+    if limits.deny.iter().any(|pattern| pattern == "*") {
+        return false;
+    }
+    let allow_matches = |allow: Option<&[String]>| {
+        allow.is_none_or(|patterns| {
+            patterns.iter().any(|pattern| {
+                if pattern.contains('*') {
+                    !limits
+                        .deny
+                        .iter()
+                        .any(|deny| deny == pattern || deny == "*")
+                } else {
+                    !withheld.contains(&pattern.as_str())
+                        && !known_tools.contains(pattern.as_str())
+                        && !limits
+                            .deny
+                            .iter()
+                            .any(|deny| tool_pattern_matches(deny, pattern))
+                }
+            })
+        })
+    };
+    allow_matches(agent_allow) && allow_matches(limits.allow.as_deref())
+}
+
+impl SessionHooks {
+    fn can_load_lazy_tools(&self) -> bool {
+        let base = self
+            .shape_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tool_base
+            .clone();
+        if !base.has_tool_group_loaders {
+            return false;
+        }
+        let agent = self.effective_agent();
+        let mut known_tools: HashSet<&str> = base
+            .builtin
+            .iter()
+            .map(|t| t.name())
+            .chain(base.host_tools.iter().map(|h| h.tool.name()))
+            .chain(base.host_deferred.iter().map(|h| h.tool.name()))
+            .collect();
+        known_tools.extend([CALL, YIELD, KILL, SEND, SPAWN, "ask", "enter_mode"]);
+        can_allow_lazy_tools(
+            &known_tools,
+            &base.withheld,
+            agent.as_ref().and_then(|spec| spec.tools.as_deref()),
+            &base.limits,
+        )
+    }
+
+    fn direct_tools_in_group(&self, group: &str) -> Vec<String> {
+        let allowed_names: HashSet<String> = self
+            .prompt
+            .shape
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tools
+            .iter()
+            .map(|t| t.name().to_owned())
+            .collect();
+        let base = self
+            .shape_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        base.tool_base
+            .host_tools
+            .iter()
+            .filter(|h| h.group.as_deref() == Some(group))
+            .map(|h| h.tool.name().to_owned())
+            .filter(|name| allowed_names.contains(name))
+            .collect()
+    }
+
+    /// Loads a lazy tool `group` on demand via registered `ToolGroupLoader`s. Enforces the
+    /// session's allowlist/`ToolLimits` before invoking any loader, imports allowed group tools
+    /// from the root session on child sessions (persisting across park/revive), rebuilds the
+    /// prompt and notifies drivers when the surface changes, and caches rejected groups on
+    /// children to avoid repeated re-staging.
+    pub(crate) async fn load_tool_group(
+        &self,
+        group: &str,
+        cx: &SchemeContext,
+    ) -> Result<GroupLoadOutcome, axo_agent::ToolError> {
+        if !self.can_load_lazy_tools() {
+            return Ok(GroupLoadOutcome::Unknown);
+        }
+
+        // Child fast path: if this group was already evaluated and yielded zero permitted tools
+        // against root's current factories, avoid invoking loaders or re-staging.
+        if self.child.is_some()
+            && let Some(root_hooks) = self.inherited.sessions.open_hooks(&self.root_session_id)
+        {
+            let root_group_count = root_hooks
+                .shape_base
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .host_tool_factories
+                .iter()
+                .filter(|t| t.group.as_deref() == Some(group))
+                .count();
+            if root_group_count > 0
+                && self
+                    .rejected_lazy_groups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(group)
+                    .is_some_and(|names| names.len() == root_group_count)
+            {
+                return Ok(GroupLoadOutcome::LoadedDeferred);
+            }
+        }
+
+        let loaders = self.tools.deferred.loaders();
+        let mut owned = false;
+        for loader in loaders {
+            if loader.load_group(group, cx).await? {
+                owned = true;
+                break;
+            }
+        }
+        if !owned {
+            return Ok(GroupLoadOutcome::Unknown);
+        }
+
+        if self.child.is_none() {
+            if !self.tools.deferred.group(group).is_empty() {
+                return Ok(GroupLoadOutcome::LoadedDeferred);
+            }
+            let direct = self.direct_tools_in_group(group);
+            return Ok(if direct.is_empty() {
+                GroupLoadOutcome::LoadedDeferred
+            } else {
+                GroupLoadOutcome::LoadedDirect(direct)
+            });
+        }
+
+        let Some(root_hooks) = self.inherited.sessions.open_hooks(&self.root_session_id) else {
+            return Ok(GroupLoadOutcome::LoadedDeferred);
+        };
+        let candidates: Vec<HostTool> = {
+            let root_base = root_hooks
                 .shape_base
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -720,10 +886,51 @@ impl SessionHooks {
                 .cloned()
                 .collect()
         };
-        if imported.is_empty() {
-            return;
+        if candidates.is_empty() {
+            return Ok(GroupLoadOutcome::LoadedDeferred);
         }
+
         let _order = self.selection_order.lock().await;
+        let agent_allow = self.effective_agent().and_then(|spec| spec.tools);
+        let limits = self
+            .shape_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tool_base
+            .limits
+            .clone();
+
+        // Filter candidate group tools against this child's allowlist and inherited `ToolLimits`
+        // before mutating `shape_base.host_tool_factories` or restaging.
+        let mut candidate_names = Vec::with_capacity(candidates.len());
+        let mut accepted = Vec::new();
+        for factory in candidates {
+            let tool = (factory.factory)(&self.tools);
+            let name = tool.name().to_owned();
+            candidate_names.push(name.clone());
+            let allowed_by_agent = agent_allow.as_ref().is_none_or(|patterns| {
+                patterns
+                    .iter()
+                    .any(|pattern| tool_pattern_matches(pattern, &name))
+            });
+            let allowed_by_limits = limits.is_empty() || limits.permits(&name);
+            if allowed_by_agent && allowed_by_limits {
+                accepted.push(factory);
+            }
+        }
+
+        if accepted.is_empty() {
+            self.rejected_lazy_groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(group.to_owned(), candidate_names);
+            return Ok(GroupLoadOutcome::LoadedDeferred);
+        }
+        self.rejected_lazy_groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(group);
+
         let before = self.tool_surface_signature();
         let mut factories = {
             let base = self
@@ -733,11 +940,26 @@ impl SessionHooks {
             base.host_tool_factories.clone()
         };
         factories.retain(|tool| tool.group.as_deref() != Some(group));
-        factories.extend(imported);
+        factories.extend(accepted.iter().cloned());
         let _ = self.stage_tools_quiet(factories);
+        self.prompt.rebuild();
+        self.inherited
+            .sessions
+            .update_child_tools(&self.session_id, group, &accepted);
         if self.tool_surface_signature() != before {
             self.emit_tools_changed();
+            self.notify_driver_setup_changed();
         }
+
+        if !self.tools.deferred.group(group).is_empty() {
+            return Ok(GroupLoadOutcome::LoadedDeferred);
+        }
+        let direct = self.direct_tools_in_group(group);
+        Ok(if direct.is_empty() {
+            GroupLoadOutcome::LoadedDeferred
+        } else {
+            GroupLoadOutcome::LoadedDirect(direct)
+        })
     }
 
     pub(super) fn restage(&self) -> Vec<Diagnostic> {
@@ -1007,5 +1229,63 @@ impl Session {
             )
             .await;
         self.hooks.refresh_prompt(resolved.prompt_note);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_call_omits_filtered_builtins_and_deny_all_modes() {
+        let known: HashSet<&str> = ["read", "bash", "spawn", "kill", "send", "ask", "call"]
+            .into_iter()
+            .collect();
+        let withheld = ["codemode"];
+        let no_limits = ToolLimits::default();
+
+        // Only known built-ins (including `spawn` which may be filtered at max depth) -> false.
+        let allow_builtins = vec!["read".to_owned(), "spawn".to_owned(), "ask".to_owned()];
+        assert!(!can_allow_lazy_tools(
+            &known,
+            &withheld,
+            Some(&allow_builtins),
+            &no_limits
+        ));
+
+        // Wildcard deny-all mode -> false even with unrestricted agent allowlist.
+        let deny_all = ToolLimits {
+            allow: None,
+            deny: vec!["*".to_owned()],
+        };
+        assert!(!can_allow_lazy_tools(&known, &withheld, None, &deny_all));
+
+        // Specific lazy tool name denied by limits -> false.
+        let deny_mcp = ToolLimits {
+            allow: None,
+            deny: vec!["mcp__*".to_owned()],
+        };
+        let allow_mcp = vec!["read".to_owned(), "mcp__srv__tool".to_owned()];
+        assert!(!can_allow_lazy_tools(
+            &known,
+            &withheld,
+            Some(&allow_mcp),
+            &deny_mcp
+        ));
+
+        // Permitted lazy tool name or wildcard -> true.
+        assert!(can_allow_lazy_tools(
+            &known,
+            &withheld,
+            Some(&allow_mcp),
+            &no_limits
+        ));
+        let allow_wild = vec!["read".to_owned(), "mcp__*".to_owned()];
+        assert!(can_allow_lazy_tools(
+            &known,
+            &withheld,
+            Some(&allow_wild),
+            &no_limits
+        ));
     }
 }

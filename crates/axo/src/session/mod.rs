@@ -122,7 +122,7 @@ use crate::schemes::proc::ProcScheme;
 use crate::schemes::skill::SkillScheme;
 use crate::schemes::{Scheme, SchemeContext, Schemes};
 use crate::store::{self, Entry, NameSource, Projection, SeqEntry, SessionStore};
-use crate::tools::{self, Answer, Exposure, PendingQuestions, SessionTools};
+use crate::tools::{Answer, Exposure, PendingQuestions, SessionTools};
 
 pub struct SessionOptions {
     /// Ignored by `Axo::open_session`, which uses the cwd in the session header.
@@ -347,6 +347,9 @@ pub(crate) struct SessionHooks {
     /// The host's registrations and the layer, kept apart so either can be replaced; the
     /// cells above hold their joined lists.
     registrations: Mutex<Layers>,
+    /// Lazy tool groups already evaluated on a child session whose tools were all filtered out by
+    /// the child's allowlist/`ToolLimits`, keyed by group -> root tool names snapshot.
+    rejected_lazy_groups: Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 /// Starts `work` on its own task now and returns its result, so dropping the caller's
@@ -815,7 +818,7 @@ pub(crate) struct LiveSchemes {
     pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) sessions: Arc<SessionTable>,
     pub(crate) store: Arc<dyn SessionStore>,
-    pub(crate) deferred: Arc<tools::deferred::Deferred>,
+    pub(crate) tool_scheme: Arc<crate::schemes::tool::ToolScheme>,
     pub(crate) root_session_id: String,
     /// `Some((owner_session_id, team_id))` for team members; `None` for spawners/root.
     pub(crate) board_team: Option<(String, String)>,
@@ -865,11 +868,7 @@ pub(crate) fn session_schemes(
             live.store,
         )));
         builtins.push(Arc::new(AgentScheme::new(definitions)));
-        builtins.push(Arc::new(crate::schemes::tool::ToolScheme::with_root(
-            live.deferred,
-            live.sessions.clone(),
-            live.root_session_id.clone(),
-        )));
+        builtins.push(live.tool_scheme);
         builtins.push(Arc::new(crate::schemes::board::BoardScheme::new(
             live.root_session_id,
             live.board_team,

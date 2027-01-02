@@ -130,6 +130,7 @@ mod tests {
     async fn bare_docs_url_is_the_docs_directory() {
         let context = SchemeContext {
             session_id: "t".into(),
+            root_session_id: "t".into(),
             session_dir: "/x".into(),
             cwd: "/x".into(),
         };

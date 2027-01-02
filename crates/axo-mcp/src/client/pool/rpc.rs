@@ -28,7 +28,8 @@ use super::super::{McpEvent, McpServerPhase, McpServerStatus, McpTarget};
 use super::ManagerInner;
 use super::session::{cache_key_for, normalize_filtered_tools};
 use super::state::{
-    ConfiguredServer, LiveConnection, ManagedConnection, PhaseUpdate, ServerRecord, TargetRef,
+    ConfiguredServer, LiveConnection, ManagedConnection, PhaseUpdate, PoolPartition, ServerRecord,
+    TargetRef,
 };
 
 /// Default timeout for metadata/resource/prompt/skill RPCs when the server disables tool timeouts.
@@ -393,45 +394,57 @@ impl ManagerInner {
 
         // Collect existing normalized tool names in the target scope(s) off-lock before
         // running JSON Schema compilation on `spawn_blocking`.
-        let (target_scopes, target_sessions, update_global, scope_used_names) = {
+        let (
+            target_scopes,
+            target_sessions,
+            catalog_only_sessions,
+            update_global,
+            scope_used_names,
+        ) = {
             let state = self.lock_state();
             let mut target_scopes = Vec::new();
             let mut target_sessions = Vec::new();
+            let mut catalog_only_sessions = Vec::new();
             let mut used = HashSet::new();
-            let update_global = (managed.is_pooled() || matches!(target, TargetRef::Global))
-                && state
-                    .global_records
-                    .get(server_name)
-                    .is_some_and(|r| r.matches_digest(digest));
+
+            let matches_bound_conn = |rec: &ServerRecord| -> bool {
+                rec.matches_digest(digest)
+                    && (managed.partition == PoolPartition::ContextFreeHttp
+                        || rec.active_conn_key.as_deref() == Some(managed.key.as_str()))
+            };
+
+            let update_global = state.global_records.get(server_name).is_some_and(|r| {
+                r.matches_digest(digest)
+                    && (matches!(target, TargetRef::Global)
+                        || (managed.is_pooled() && matches_bound_conn(r)))
+            });
 
             if update_global {
                 collect_used_tool_names(state.global_records.values(), server_name, &mut used);
             }
             if managed.is_pooled() {
                 for (key, scope) in &state.scopes {
-                    if scope
-                        .records
-                        .get(server_name)
-                        .is_some_and(|r| r.matches_digest(digest))
-                    {
+                    if scope.records.get(server_name).is_some_and(|r| {
+                        r.matches_digest(digest)
+                            && (target.matches_scope(key) || matches_bound_conn(r))
+                    }) {
                         target_scopes.push(key.clone());
                         collect_used_tool_names(scope.records.values(), server_name, &mut used);
                     }
                 }
                 for (sid, attached) in &state.sessions {
-                    if attached
-                        .records
-                        .get(server_name)
-                        .is_some_and(|r| r.matches_digest(digest))
-                    {
+                    if attached.records.get(server_name).is_some_and(|r| {
+                        r.matches_digest(digest)
+                            && (target == TargetRef::Session(sid.as_str()) || matches_bound_conn(r))
+                    }) {
                         target_sessions.push(sid.clone());
                         collect_used_tool_names(attached.records.values(), server_name, &mut used);
                     }
                 }
             } else {
                 match target {
-                    TargetRef::Scope(key) => {
-                        if let Some(scope) = state.scopes.get(key)
+                    TargetRef::Scope { key, id } => {
+                        if let Some(scope) = state.scope_matching(key, id)
                             && scope
                                 .records
                                 .get(server_name)
@@ -439,6 +452,23 @@ impl ManagerInner {
                         {
                             target_scopes.push(key.to_owned());
                             collect_used_tool_names(scope.records.values(), server_name, &mut used);
+                        }
+                        // Propagate catalog/auth updates to attached sessions sharing this scope
+                        // and digest without sharing the non-pooled `active_conn_key`.
+                        for (sid, attached) in &state.sessions {
+                            if attached.scope_key.as_deref() == Some(key)
+                                && attached
+                                    .records
+                                    .get(server_name)
+                                    .is_some_and(|r| r.matches_digest(digest))
+                            {
+                                catalog_only_sessions.push(sid.clone());
+                                collect_used_tool_names(
+                                    attached.records.values(),
+                                    server_name,
+                                    &mut used,
+                                );
+                            }
                         }
                     }
                     TargetRef::Session(sid) => {
@@ -459,7 +489,13 @@ impl ManagerInner {
                     TargetRef::Global => {}
                 }
             }
-            (target_scopes, target_sessions, update_global, used)
+            (
+                target_scopes,
+                target_sessions,
+                catalog_only_sessions,
+                update_global,
+                used,
+            )
         };
 
         let srv_owned = server_name.to_owned();
@@ -493,6 +529,20 @@ impl ManagerInner {
                 record.problem = None;
                 record.last_stderr = stderr_lines.clone();
                 record.normalized_tools = Arc::clone(&norm_tools);
+                record.layer_synced = false;
+            };
+            let apply_catalog_only = |record: &mut ServerRecord| {
+                record.protocol_version = Some(protocol_version.clone());
+                record.catalog = Some(Arc::clone(&catalog));
+                record.required_scope = None;
+                record.last_www_authenticate = None;
+                record.problem = None;
+                record.last_stderr = stderr_lines.clone();
+                record.normalized_tools = Arc::clone(&norm_tools);
+                record.layer_synced = false;
+                if record.active_conn_key.is_none() {
+                    record.phase = McpServerPhase::Cached;
+                }
             };
 
             if update_global
@@ -523,35 +573,47 @@ impl ManagerInner {
                     }
                 }
             }
+            for sid in &catalog_only_sessions {
+                if let Some(attached) = state.sessions.get_mut(sid) {
+                    attached.skill_readers.retain(|(s, _), _| s != server_name);
+                    if let Some(rec) = attached.records.get_mut(server_name)
+                        && rec.matches_digest(digest)
+                    {
+                        apply_catalog_only(rec);
+                        emitted_statuses.push((McpTarget::Session(sid.clone()), rec.status()));
+                    }
+                }
+            }
         }
 
-        let primary_target = target.to_owned();
-        for d in schema_diags {
-            self.emit(McpEvent::Diagnostic {
-                target: primary_target.clone(),
-                diagnostic: d,
-            });
-        }
-        for (ev_target, status) in &emitted_statuses {
-            self.emit(McpEvent::ServerStatusChanged {
-                target: ev_target.clone(),
-                status: status.clone(),
-            });
-            self.emit(McpEvent::ToolsUpdated {
-                target: ev_target.clone(),
-                server: server_name.to_owned(),
-                tool_count,
-            });
-        }
-        if emitted_statuses.is_empty() {
-            self.emit(McpEvent::ToolsUpdated {
-                target: primary_target,
-                server: server_name.to_owned(),
-                tool_count,
-            });
+        if !emitted_statuses.is_empty() {
+            let primary_target = target.into_target();
+            for d in schema_diags {
+                self.emit(McpEvent::Diagnostic {
+                    target: primary_target.clone(),
+                    diagnostic: d,
+                });
+            }
+            for (ev_target, status) in &emitted_statuses {
+                self.emit(McpEvent::ServerStatusChanged {
+                    target: ev_target.clone(),
+                    status: status.clone(),
+                });
+                self.emit(McpEvent::ToolsUpdated {
+                    target: ev_target.clone(),
+                    server: server_name.to_owned(),
+                    tool_count,
+                });
+            }
         }
 
-        self.sync_sessions(&target_sessions).await;
+        let mut all_sync_sessions = target_sessions;
+        for sid in catalog_only_sessions {
+            if !all_sync_sessions.contains(&sid) {
+                all_sync_sessions.push(sid);
+            }
+        }
+        self.sync_sessions(&all_sync_sessions).await;
         Ok(())
     }
 

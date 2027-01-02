@@ -132,6 +132,7 @@ impl Drop for WaiterGuard<'_> {
 }
 
 /// What reopening a child needs.
+#[derive(Clone)]
 pub(crate) struct ChildSeed {
     pub(crate) path: PathBuf,
     pub(crate) inherited: Arc<Inherited>,
@@ -470,6 +471,24 @@ impl SessionTable {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .map(|slot| slot.seed.clone())
+    }
+
+    /// Updates a child slot's persisted `ChildSeed.registrations.tools` for `group` so parking and
+    /// reviving the child retains lazily discovered tools.
+    pub(crate) fn update_child_tools(
+        &self,
+        child_id: &str,
+        group: &str,
+        tools: &[crate::tools::HostTool],
+    ) {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(child_id) {
+            let seed = Arc::make_mut(&mut slot.seed);
+            seed.registrations
+                .tools
+                .retain(|tool| tool.group.as_deref() != Some(group));
+            seed.registrations.tools.extend(tools.iter().cloned());
+        }
     }
 
     /// The seed of a known child; an unknown id first waits for reopened sessions to

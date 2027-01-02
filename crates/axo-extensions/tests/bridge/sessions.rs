@@ -1550,6 +1550,7 @@ async fn failures_reach_the_host_typed() {
     };
     let cx = SchemeContext {
         session_id: "s".into(),
+        root_session_id: "s".into(),
         session_dir: bad.clone(),
         cwd: host.path("work"),
     };

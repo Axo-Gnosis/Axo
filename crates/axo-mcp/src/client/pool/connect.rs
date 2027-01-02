@@ -20,7 +20,8 @@ use super::super::auth::{
     extract_scope_from_www_authenticate, run_interactive_login,
 };
 use super::super::config::{
-    McpProblem, McpProblemKind, McpTransportConfig, auth_slot_key, canonical_url_key,
+    McpProblem, McpProblemKind, McpServerConfig, McpTransportConfig, auth_slot_key,
+    canonical_url_key,
 };
 use super::super::http::{
     AxoStreamableHttpClient, HttpConnectOutcome, ResolvedHttpTarget, connect_http,
@@ -33,8 +34,20 @@ use super::session::cache_key_for;
 
 use super::state::{
     ConfiguredServer, ConnectionScope, LiveConnection, ManagedConnection, ManagerState,
-    PhaseUpdate, ResolvedRecord, ServerRecord, TargetRef,
+    PhaseUpdate, PoolPartition, ResolvedRecord, ServerRecord, TargetRef,
 };
+
+/// Returns `true` when a server's pooled connection key depends on per-target execution context
+/// (`cwd`, `ExecEnv`, or `ProjectAccess`): all `stdio` servers depend on `(cwd, env, access)`,
+/// and `http` servers depend on `env` whenever their raw URL or headers contain `${...}`.
+pub(super) fn config_uses_env_interpolation(config: &McpServerConfig) -> bool {
+    match &config.transport {
+        McpTransportConfig::Stdio { .. } => true,
+        McpTransportConfig::Http { url, headers, .. } => {
+            url.contains("${") || headers.values().any(|v| v.contains("${"))
+        }
+    }
+}
 
 /// Short TTL for caching `Session::exec().resolve(...)` results inside one session.
 const RESOLVED_ENV_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -64,7 +77,14 @@ fn record_active_conn_locked(
             rec.pooled = conn.is_pooled();
         }
     };
-    if conn.is_pooled() {
+    if let Some(rec) = state.record_mut(target, server_name) {
+        apply(rec);
+    }
+    // Only broadcast `active_conn_key` across other targets when the pooled key is provably
+    // invariant across `(cwd, env, access)` (non-interpolated stateless HTTP). Context-dependent
+    // pools (`shared: true` stdio or env-interpolated HTTP) must resolve their own exec context
+    // before binding to a pool key.
+    if conn.partition == PoolPartition::ContextFreeHttp {
         if let Some(rec) = state.global_records.get_mut(server_name) {
             apply(rec);
         }
@@ -78,8 +98,6 @@ fn record_active_conn_locked(
                 apply(rec);
             }
         }
-    } else if let Some(rec) = state.record_mut(target, server_name) {
-        apply(rec);
     }
 }
 
@@ -247,11 +265,13 @@ impl ManagerInner {
             cancel,
         };
 
-        let (live, final_key, scope, handler_id) = self.establish_transport(&plan).await?;
+        let (live, final_key, scope, partition, handler_id) =
+            self.establish_transport(&plan).await?;
         let managed = Arc::new(ManagedConnection::new(
             final_key.clone(),
             server_name.to_owned(),
             scope,
+            partition,
             &configured,
             handler_id,
             live,
@@ -330,7 +350,7 @@ impl ManagerInner {
     async fn establish_transport(
         self: &Arc<Self>,
         plan: &ConnectPlan<'_>,
-    ) -> Result<(LiveConnection, String, ConnectionScope, u64), Error> {
+    ) -> Result<(LiveConnection, String, ConnectionScope, PoolPartition, u64), Error> {
         let handler_id = self.next_handler_id();
         let digest = &plan.configured.config_digest;
         let slot_scope = || plan.target.connection_scope();
@@ -370,10 +390,11 @@ impl ManagerInner {
                         self.record_connect_error(plan, McpProblemKind::Transport, err);
                     })?;
 
-                let (scope, key) = if plan.configured.config.shared == Some(true) {
+                let (scope, partition, key) = if plan.configured.config.shared == Some(true) {
                     let env_dig = stdio_env_digest(plan.base_env, env);
                     (
                         ConnectionScope::Pooled,
+                        PoolPartition::ContextDependent,
                         format!(
                             "stdio_pool:{digest}|{}|{env_dig}|{:?}",
                             plan.session_cwd.display(),
@@ -381,12 +402,13 @@ impl ManagerInner {
                         ),
                     )
                 } else {
-                    (slot_scope(), slot_key())
+                    (slot_scope(), PoolPartition::Exclusive, slot_key())
                 };
                 Ok((
                     LiveConnection::Stdio(Box::new(conn)),
                     key,
                     scope,
+                    partition,
                     handler_id,
                 ))
             }
@@ -445,9 +467,15 @@ impl ManagerInner {
                 // Legacy stateful HTTP stays isolated to its owning target.
                 let pooled =
                     conn.is_stateless_2026() && plan.configured.config.shared != Some(false);
-                let (scope, key) = if pooled {
+                let (scope, partition, key) = if pooled {
+                    let partition = if config_uses_env_interpolation(&plan.configured.config) {
+                        PoolPartition::ContextDependent
+                    } else {
+                        PoolPartition::ContextFreeHttp
+                    };
                     (
                         ConnectionScope::Pooled,
+                        partition,
                         format!(
                             "http_pool:{}|{}|{}|{}|{digest}",
                             canonical_url_key(&target.url),
@@ -457,9 +485,15 @@ impl ManagerInner {
                         ),
                     )
                 } else {
-                    (slot_scope(), slot_key())
+                    (slot_scope(), PoolPartition::Exclusive, slot_key())
                 };
-                Ok((LiveConnection::Http(conn), key, scope, handler_id))
+                Ok((
+                    LiveConnection::Http(conn),
+                    key,
+                    scope,
+                    partition,
+                    handler_id,
+                ))
             }
         }
     }
@@ -469,11 +503,26 @@ impl ManagerInner {
         target: TargetRef<'_>,
         cancel: Option<&CancellationToken>,
     ) -> Result<(PathBuf, Arc<EnvMap>, ProjectAccess), Error> {
-        match target {
-            TargetRef::Session(sid) => {
-                let session_info = {
-                    let state = self.lock_state();
-                    state.sessions.get(sid).map(|attached| {
+        if matches!(target, TargetRef::Global) {
+            return Ok((
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                Arc::clone(&self.options.base_env),
+                ProjectAccess::Read,
+            ));
+        }
+
+        struct ExecTargetInfo {
+            cwd: PathBuf,
+            access: ProjectAccess,
+            exec: Option<Arc<dyn axo::ExecEnv>>,
+            cached_env: Option<Arc<EnvMap>>,
+        }
+        let read_target = |state: &ManagerState| -> Result<ExecTargetInfo, Error> {
+            match target {
+                TargetRef::Session(sid) => state
+                    .sessions
+                    .get(sid)
+                    .map(|attached| {
                         let access = attached
                             .scope_key
                             .as_deref()
@@ -485,92 +534,102 @@ impl ManagerInner {
                             .as_ref()
                             .filter(|(ts, _)| ts.elapsed() < RESOLVED_ENV_CACHE_TTL)
                             .map(|(_, env)| Arc::clone(env));
-                        (
-                            attached.cwd.clone(),
+                        let exec = attached
+                            .session
+                            .upgrade()
+                            .map(|session| Arc::clone(session.exec()));
+                        ExecTargetInfo {
+                            cwd: attached.cwd.clone(),
                             access,
-                            attached.session.upgrade(),
+                            exec,
                             cached_env,
-                        )
-                    })
-                };
-                match session_info {
-                    Some((cwd, access, _, Some(env))) => Ok((cwd, env, access)),
-                    Some((cwd, access, Some(session), None)) => {
-                        let child_cancel = self.shutdown_token.child_token();
-                        let resolve_fut = async {
-                            let resolved =
-                                session.exec().resolve(&cwd, &child_cancel, &|_| {}).await;
-                            Ok(resolved)
-                        };
-                        let resolved = match self.race_cancel(resolve_fut, cancel).await {
-                            Ok(r) => r,
-                            Err(err) => {
-                                child_cancel.cancel();
-                                return Err(err);
-                            }
-                        };
-                        if let Some(attached) = self.lock_state().sessions.get_mut(sid) {
-                            attached.resolved_env_cache =
-                                Some((Instant::now(), Arc::clone(&resolved.env)));
                         }
-                        Ok((cwd, resolved.env, access))
-                    }
-                    Some((cwd, access, None, None)) => {
-                        Ok((cwd, Arc::clone(&self.options.base_env), access))
-                    }
-                    None => Err(Error::SessionNotAttached(sid.to_owned())),
-                }
-            }
-            TargetRef::Scope(key) => {
-                let scope_info = {
-                    let state = self.lock_state();
-                    state.scopes.get(key).map(|scope| {
+                    })
+                    .ok_or_else(|| Error::SessionNotAttached(sid.to_owned())),
+                TargetRef::Scope { key, id } => state
+                    .scope_matching(key, id)
+                    .map(|scope| {
                         let cached_env = scope
                             .resolved_env_cache
                             .as_ref()
                             .filter(|(ts, _)| ts.elapsed() < RESOLVED_ENV_CACHE_TTL)
                             .map(|(_, env)| Arc::clone(env));
-                        (
-                            scope.cwd.clone(),
-                            scope.access,
-                            scope.exec.clone(),
+                        ExecTargetInfo {
+                            cwd: scope.cwd.clone(),
+                            access: scope.access,
+                            exec: scope.exec.clone(),
                             cached_env,
-                        )
-                    })
-                };
-                match scope_info {
-                    Some((cwd, access, _, Some(env))) => Ok((cwd, env, access)),
-                    Some((cwd, access, Some(exec), None)) => {
-                        let child_cancel = self.shutdown_token.child_token();
-                        let resolve_fut = async {
-                            let resolved = exec.resolve(&cwd, &child_cancel, &|_| {}).await;
-                            Ok(resolved)
-                        };
-                        let resolved = match self.race_cancel(resolve_fut, cancel).await {
-                            Ok(r) => r,
-                            Err(err) => {
-                                child_cancel.cancel();
-                                return Err(err);
-                            }
-                        };
-                        if let Some(scope) = self.lock_state().scopes.get_mut(key) {
-                            scope.resolved_env_cache =
-                                Some((Instant::now(), Arc::clone(&resolved.env)));
                         }
-                        Ok((cwd, resolved.env, access))
-                    }
-                    Some((cwd, access, None, None)) => {
-                        Ok((cwd, Arc::clone(&self.options.base_env), access))
-                    }
-                    None => Err(Error::ScopeNotFound(key.to_owned())),
-                }
+                    })
+                    .ok_or_else(|| Error::ScopeNotFound(key.to_owned())),
+                TargetRef::Global => unreachable!(),
             }
-            TargetRef::Global => Ok((
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                Arc::clone(&self.options.base_env),
-                ProjectAccess::Read,
-            )),
+        };
+
+        // Fast path: warm cache or no custom ExecEnv.
+        {
+            let state = self.lock_state();
+            let info = read_target(&state)?;
+            if let Some(env) = info.cached_env {
+                return Ok((info.cwd, env, info.access));
+            }
+            if info.exec.is_none() {
+                return Ok((info.cwd, Arc::clone(&self.options.base_env), info.access));
+            }
         }
+
+        // Coalesce concurrent cold resolves on the same session/scope so parallel connects (e.g.
+        // `reconnect_all`) run `exec.resolve` (such as `direnv export`) once.
+        let lock_key = target.slot_prefix();
+        let resolve_lock = self
+            .lock_state()
+            .exec_resolve_locks
+            .get_or_insert(&lock_key);
+        let _guard = resolve_lock.lock().await;
+
+        let (cwd, access, exec) = {
+            let state = self.lock_state();
+            let info = read_target(&state)?;
+            if let Some(env) = info.cached_env {
+                return Ok((info.cwd, env, info.access));
+            }
+            let Some(exec) = info.exec else {
+                return Ok((info.cwd, Arc::clone(&self.options.base_env), info.access));
+            };
+            (info.cwd, info.access, exec)
+        };
+
+        let child_cancel = self.shutdown_token.child_token();
+        let resolve_fut = async {
+            let resolved = exec.resolve(&cwd, &child_cancel, &|_| {}).await;
+            Ok(resolved)
+        };
+        let resolved = match self.race_cancel(resolve_fut, cancel).await {
+            Ok(r) => r,
+            Err(err) => {
+                child_cancel.cancel();
+                return Err(err);
+            }
+        };
+
+        {
+            let mut state = self.lock_state();
+            let cache_entry = Some((Instant::now(), Arc::clone(&resolved.env)));
+            match target {
+                TargetRef::Session(sid) => {
+                    if let Some(attached) = state.sessions.get_mut(sid) {
+                        attached.resolved_env_cache = cache_entry;
+                    }
+                }
+                TargetRef::Scope { key, id } => {
+                    if let Some(scope) = state.scope_matching_mut(key, id) {
+                        scope.resolved_env_cache = cache_entry;
+                    }
+                }
+                TargetRef::Global => {}
+            }
+        }
+        Ok((cwd, resolved.env, access))
     }
 
     async fn is_connection_alive(conn: &Arc<ManagedConnection>) -> bool {
@@ -706,31 +765,47 @@ impl ManagerInner {
             };
 
             let mut events: Vec<(McpTarget, McpServerStatus)> = Vec::new();
+            let (target_conn_key, context_free) = state
+                .record(update.target, update.server_name)
+                .map(|r| {
+                    let cf = r
+                        .configured
+                        .as_ref()
+                        .is_some_and(|c| !config_uses_env_interpolation(&c.config));
+                    (r.active_conn_key.clone(), cf)
+                })
+                .unwrap_or((None, false));
+
             if let Some(st) = state
                 .record_mut(update.target, update.server_name)
                 .and_then(apply)
             {
-                events.push((update.target.to_owned(), st));
+                events.push((update.target.into_target(), st));
             }
 
             if update.propagate_pooled
                 && let Some(d) = update.digest
             {
+                let should_propagate = |rec: &ServerRecord| -> bool {
+                    rec.pooled
+                        && rec.matches_digest(d)
+                        && (context_free
+                            || (target_conn_key.is_some()
+                                && rec.active_conn_key == target_conn_key))
+                };
                 if update.target != TargetRef::Global
                     && let Some(rec) = state.global_records.get_mut(update.server_name)
-                    && rec.pooled
-                    && rec.matches_digest(d)
+                    && should_propagate(rec)
                     && let Some(st) = apply(rec)
                 {
                     events.push((McpTarget::Global, st));
                 }
                 for (key, scope) in &mut state.scopes {
-                    if update.target == TargetRef::Scope(key.as_str()) {
+                    if update.target.matches_scope(key) {
                         continue;
                     }
                     if let Some(rec) = scope.records.get_mut(update.server_name)
-                        && rec.pooled
-                        && rec.matches_digest(d)
+                        && should_propagate(rec)
                         && let Some(st) = apply(rec)
                     {
                         events.push((McpTarget::Scope(key.clone()), st));
@@ -740,9 +815,15 @@ impl ManagerInner {
                     if update.target == TargetRef::Session(sid.as_str()) {
                         continue;
                     }
+                    let same_scope_auth = matches!(
+                        update.target,
+                        TargetRef::Scope { key, .. } if attached.scope_key.as_deref() == Some(key)
+                    ) && matches!(
+                        update.phase,
+                        McpServerPhase::NeedsAuth | McpServerPhase::Error
+                    );
                     if let Some(rec) = attached.records.get_mut(update.server_name)
-                        && rec.pooled
-                        && rec.matches_digest(d)
+                        && (should_propagate(rec) || (same_scope_auth && rec.matches_digest(d)))
                         && let Some(st) = apply(rec)
                     {
                         events.push((McpTarget::Session(sid.clone()), st));
@@ -781,7 +862,7 @@ impl ManagerInner {
             propagate_pooled: true,
         });
         self.emit(McpEvent::AuthRequired {
-            target: target.to_owned(),
+            target: target.into_target(),
             server: server_name.to_owned(),
             required_scope: req_scope,
         });
@@ -920,7 +1001,7 @@ impl ManagerInner {
         let (statuses, affected_sessions) = {
             let mut state = self.lock_state();
             let mut statuses: Vec<(McpTarget, McpServerStatus)> = Vec::new();
-            let mut affected = Vec::new();
+            let mut affected: HashSet<String> = HashSet::new();
             let clear_rec = |rec: &mut ServerRecord| -> McpServerStatus {
                 rec.catalog = None;
                 rec.normalized_tools = Arc::from([]);
@@ -929,6 +1010,7 @@ impl ManagerInner {
                 rec.last_www_authenticate = None;
                 rec.phase = McpServerPhase::Cold;
                 rec.problem = None;
+                rec.layer_synced = false;
                 rec.status()
             };
 
@@ -941,13 +1023,13 @@ impl ManagerInner {
                             was_pooled = rec.pooled;
                             statuses.push((McpTarget::Session(sid.to_owned()), clear_rec(rec)));
                         }
-                        affected.push(sid.to_owned());
+                        affected.insert(sid.to_owned());
                     }
                     was_pooled
                 }
-                TargetRef::Scope(key) => {
+                TargetRef::Scope { key, id } => {
                     let mut was_pooled = false;
-                    if let Some(scope) = state.scopes.get_mut(key)
+                    if let Some(scope) = state.scope_matching_mut(key, id)
                         && let Some(rec) = scope.records.get_mut(server_name)
                     {
                         was_pooled = rec.pooled;
@@ -961,7 +1043,7 @@ impl ManagerInner {
                         {
                             attached.skill_readers.retain(|(s, _), _| s != server_name);
                             statuses.push((McpTarget::Session(sid.clone()), clear_rec(rec)));
-                            affected.push(sid.clone());
+                            affected.insert(sid.clone());
                         }
                     }
                     was_pooled
@@ -977,7 +1059,7 @@ impl ManagerInner {
                     statuses.push((McpTarget::Global, clear_rec(rec)));
                 }
                 for (key, scope) in &mut state.scopes {
-                    if target == TargetRef::Scope(key.as_str()) {
+                    if target.matches_scope(key) {
                         continue;
                     }
                     if let Some(rec) = scope.records.get_mut(server_name)
@@ -988,9 +1070,7 @@ impl ManagerInner {
                     }
                 }
                 for (sid, attached) in &mut state.sessions {
-                    if target == TargetRef::Session(sid.as_str())
-                        || affected.iter().any(|s| s == sid)
-                    {
+                    if target == TargetRef::Session(sid.as_str()) || affected.contains(sid) {
                         continue;
                     }
                     if let Some(rec) = attached.records.get_mut(server_name)
@@ -999,11 +1079,12 @@ impl ManagerInner {
                     {
                         attached.skill_readers.retain(|(s, _), _| s != server_name);
                         statuses.push((McpTarget::Session(sid.clone()), clear_rec(rec)));
-                        affected.push(sid.clone());
+                        affected.insert(sid.clone());
                     }
                 }
             }
-            (statuses, affected)
+            let affected_vec: Vec<String> = affected.into_iter().collect();
+            (statuses, affected_vec)
         };
 
         for (ev_target, status) in statuses {
@@ -1041,15 +1122,33 @@ impl ManagerInner {
                     })
                     .map(|(k, _)| k.clone())
                     .collect(),
-                TargetRef::Scope(key) => state
-                    .connections
-                    .iter()
-                    .filter(|(k, c)| {
-                        active_key.as_deref() == Some(k.as_str())
-                            || (c.server_name == server_name && c.owner_scope() == Some(key))
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect(),
+                TargetRef::Scope { key, .. } => {
+                    // Include both scope-owned connections and session-owned connections for
+                    // attached sessions in this scope that share the same server digest.
+                    let scope_sessions: HashSet<&str> = state
+                        .sessions
+                        .iter()
+                        .filter(|(_, a)| {
+                            a.scope_key.as_deref() == Some(key)
+                                && a.records
+                                    .get(server_name)
+                                    .is_some_and(|r| r.matches_digest(digest))
+                        })
+                        .map(|(sid, _)| sid.as_str())
+                        .collect();
+                    state
+                        .connections
+                        .iter()
+                        .filter(|(k, c)| {
+                            active_key.as_deref() == Some(k.as_str())
+                                || (c.server_name == server_name
+                                    && (c.owner_scope() == Some(key)
+                                        || c.owner_session()
+                                            .is_some_and(|sid| scope_sessions.contains(sid))))
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                }
                 TargetRef::Global => state
                     .connections
                     .iter()
@@ -1082,7 +1181,7 @@ impl ManagerInner {
             for (sid, attached) in &mut state.sessions {
                 let clear_skills = match target {
                     TargetRef::Session(t) => sid == t,
-                    TargetRef::Scope(key) => {
+                    TargetRef::Scope { key, .. } => {
                         attached.scope_key.as_deref() == Some(key)
                             && attached
                                 .records
@@ -1107,7 +1206,7 @@ impl ManagerInner {
                     cleared.push((McpTarget::Session(sid.clone()), server_name.to_owned()));
                 }
             }
-            let owned_target = target.to_owned();
+            let owned_target = target.into_target();
             if !cleared.iter().any(|(t, _)| t == &owned_target) {
                 cleared.push((owned_target, server_name.to_owned()));
             }
@@ -1190,6 +1289,29 @@ impl ManagerInner {
         self.current_status(target, server_name)
     }
 
+    /// Disconnects and reconnects `server_name` in `target`, refreshing its catalog.
+    pub(crate) async fn reconnect_server(
+        self: &Arc<Self>,
+        target: TargetRef<'_>,
+        server_name: &str,
+    ) -> Result<McpServerStatus, Error> {
+        let _ = self.disconnect_server(target, server_name).await;
+        self.refresh_server(target, server_name).await
+    }
+
+    /// Reconnects every enabled server in `target` concurrently.
+    pub(crate) async fn reconnect_all(
+        self: &Arc<Self>,
+        target: TargetRef<'_>,
+    ) -> Vec<(String, Result<McpServerStatus, Error>)> {
+        let names = self.active_server_names(target);
+        join_all(names.into_iter().map(|name| async move {
+            let res = self.reconnect_server(target, &name).await;
+            (name, res)
+        }))
+        .await
+    }
+
     /// Refreshes the live catalog for `server_name` in `target`.
     /// Skips a second catalog fetch when `ensure_connected` just opened a fresh connection.
     pub(crate) async fn refresh_server(
@@ -1223,38 +1345,48 @@ impl ManagerInner {
             else {
                 return;
             };
-            let owned_target = conn
-                .owner_target()
-                .map(TargetRef::to_owned)
-                .unwrap_or(McpTarget::Global);
-            let configured = match conn.owner_target() {
+            let resolved = match conn.owner_target() {
                 Some(t) => state
                     .record(t, &conn.server_name)
                     .filter(|r| r.matches_digest(&conn.config_digest))
-                    .and_then(|r| r.configured.clone()),
-                None => state
-                    .global_records
-                    .get(&conn.server_name)
-                    .filter(|r| r.matches_digest(&conn.config_digest))
                     .and_then(|r| r.configured.clone())
-                    .or_else(|| {
-                        state.scopes.values().find_map(|s| {
-                            s.records
-                                .get(&conn.server_name)
-                                .filter(|r| r.matches_digest(&conn.config_digest))
-                                .and_then(|r| r.configured.clone())
-                        })
-                    })
-                    .or_else(|| {
-                        state.sessions.values().find_map(|a| {
-                            a.records
-                                .get(&conn.server_name)
-                                .filter(|r| r.matches_digest(&conn.config_digest))
-                                .and_then(|r| r.configured.clone())
-                        })
-                    }),
+                    .map(|cfg| (t.into_target(), cfg)),
+                None => {
+                    let find_record = |require_key_match: bool| {
+                        let matches = |r: &ServerRecord| {
+                            r.matches_digest(&conn.config_digest)
+                                && (!require_key_match
+                                    || r.active_conn_key.as_deref() == Some(conn.key.as_str()))
+                        };
+                        state
+                            .global_records
+                            .get(&conn.server_name)
+                            .filter(|r| matches(r))
+                            .and_then(|r| r.configured.clone())
+                            .map(|cfg| (McpTarget::Global, cfg))
+                            .or_else(|| {
+                                state.scopes.iter().find_map(|(k, s)| {
+                                    s.records
+                                        .get(&conn.server_name)
+                                        .filter(|r| matches(r))
+                                        .and_then(|r| r.configured.clone())
+                                        .map(|cfg| (McpTarget::Scope(k.clone()), cfg))
+                                })
+                            })
+                            .or_else(|| {
+                                state.sessions.iter().find_map(|(sid, a)| {
+                                    a.records
+                                        .get(&conn.server_name)
+                                        .filter(|r| matches(r))
+                                        .and_then(|r| r.configured.clone())
+                                        .map(|cfg| (McpTarget::Session(sid.clone()), cfg))
+                                })
+                            })
+                    };
+                    find_record(true).or_else(|| find_record(false))
+                }
             };
-            configured.map(|cfg| (conn, owned_target, cfg))
+            resolved.map(|(owned_target, cfg)| (conn, owned_target, cfg))
         };
         if let Some((conn, owned_target, cfg)) = target {
             let _ = self

@@ -43,7 +43,7 @@ pub(crate) type ProgressSink = ToolUpdates;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TargetRef<'a> {
     Global,
-    Scope(&'a str),
+    Scope { key: &'a str, id: Option<u64> },
     Session(&'a str),
 }
 
@@ -55,10 +55,18 @@ impl<'a> TargetRef<'a> {
         }
     }
 
-    pub(crate) fn to_owned(self) -> McpTarget {
+    pub(crate) fn scope(key: &'a str) -> Self {
+        Self::Scope { key, id: None }
+    }
+
+    pub(crate) fn matches_scope(self, key: &str) -> bool {
+        matches!(self, Self::Scope { key: k, .. } if k == key)
+    }
+
+    pub(crate) fn into_target(self) -> McpTarget {
         match self {
             Self::Global => McpTarget::Global,
-            Self::Scope(key) => McpTarget::Scope(key.to_owned()),
+            Self::Scope { key, .. } => McpTarget::Scope(key.to_owned()),
             Self::Session(sid) => McpTarget::Session(sid.to_owned()),
         }
     }
@@ -66,7 +74,10 @@ impl<'a> TargetRef<'a> {
     pub(crate) fn as_borrowed(target: &'a McpTarget) -> Self {
         match target {
             McpTarget::Global => Self::Global,
-            McpTarget::Scope(key) => Self::Scope(key.as_str()),
+            McpTarget::Scope(key) => Self::Scope {
+                key: key.as_str(),
+                id: None,
+            },
             McpTarget::Session(sid) => Self::Session(sid.as_str()),
         }
     }
@@ -74,7 +85,7 @@ impl<'a> TargetRef<'a> {
     pub(crate) fn connection_scope(self) -> ConnectionScope {
         match self {
             Self::Global => ConnectionScope::Global,
-            Self::Scope(key) => ConnectionScope::Scope(key.to_owned()),
+            Self::Scope { key, .. } => ConnectionScope::Scope(key.to_owned()),
             Self::Session(sid) => ConnectionScope::Session(sid.to_owned()),
         }
     }
@@ -82,10 +93,24 @@ impl<'a> TargetRef<'a> {
     pub(crate) fn slot_prefix(self) -> String {
         match self {
             Self::Global => "__global__".to_owned(),
-            Self::Scope(key) => format!("scope:{key}"),
+            Self::Scope { key, .. } => format!("scope:{key}"),
             Self::Session(sid) => format!("session:{sid}"),
         }
     }
+}
+
+/// Partitioning mode governing when a pooled connection's key can be shared across targets without
+/// re-resolving `(cwd, env, access)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolPartition {
+    /// Exclusively owned by one target (global, scope, or session).
+    Exclusive,
+    /// Stateless 2026 HTTP whose raw URL and headers contain zero `${...}` env references, so its
+    /// pool key is invariant across all `(cwd, env, access)` contexts.
+    ContextFreeHttp,
+    /// Context-dependent pool (`stdio` with `shared: true`, or HTTP with `${...}` in URL/headers);
+    /// each target must resolve its own `(cwd, env, access)` before binding `active_conn_key`.
+    ContextDependent,
 }
 
 /// Ownership scope of a live MCP connection.
@@ -111,7 +136,7 @@ impl ConnectionScope {
         match self {
             Self::Pooled => None,
             Self::Global => Some(TargetRef::Global),
-            Self::Scope(key) => Some(TargetRef::Scope(key.as_str())),
+            Self::Scope(key) => Some(TargetRef::scope(key.as_str())),
             Self::Session(sid) => Some(TargetRef::Session(sid.as_str())),
         }
     }
@@ -130,6 +155,9 @@ impl ConnectionScope {
         }
     }
 
+    /// Maps connection ownership to a reporting target for `process_memory()`.
+    /// Pooled processes (`shared: true` stdio) have no single owning scope or session, so they are
+    /// reported under `McpTarget::Global`.
     pub(crate) fn memory_target(&self) -> McpTarget {
         match self {
             Self::Pooled | Self::Global => McpTarget::Global,
@@ -205,6 +233,7 @@ pub(crate) struct ManagedConnection {
     pub(crate) key: String,
     pub(crate) server_name: String,
     pub(crate) scope: ConnectionScope,
+    pub(crate) partition: PoolPartition,
     pub(crate) idle_stop_secs: Option<u64>,
     /// Full config digest of the server definition that opened this connection.
     pub(crate) config_digest: String,
@@ -224,6 +253,7 @@ impl ManagedConnection {
         key: String,
         server_name: String,
         scope: ConnectionScope,
+        partition: PoolPartition,
         configured: &ConfiguredServer,
         handler_id: u64,
         live: LiveConnection,
@@ -232,6 +262,7 @@ impl ManagedConnection {
             key,
             server_name,
             scope,
+            partition,
             idle_stop_secs: configured.config.effective_idle_stop_secs(),
             config_digest: configured.config_digest.clone(),
             handler_id,
@@ -337,6 +368,7 @@ pub(crate) struct ConfiguredServer {
 pub(crate) struct EffectiveServer {
     pub(crate) source: McpServerSource,
     pub(crate) config: McpServerConfig,
+    pub(crate) config_digest: String,
 }
 
 /// Snapshot returned by `ManagerInner::get_effective_record`.
@@ -363,6 +395,9 @@ pub(crate) struct ServerRecord {
     pub(crate) problem: Option<McpProblem>,
     pub(crate) last_stderr: Vec<String>,
     pub(crate) normalized_tools: Arc<[Arc<NormalizedTool>]>,
+    /// True once `sync_session_layer` has installed this record's current catalog into the
+    /// session's `"mcp"` layer (prevents concurrent lazy `load_group` callers from racing ahead).
+    pub(crate) layer_synced: bool,
 }
 
 impl ServerRecord {
@@ -381,6 +416,7 @@ impl ServerRecord {
             problem: None,
             last_stderr: Vec::new(),
             normalized_tools: Arc::from([]),
+            layer_synced: false,
         }
     }
 
@@ -438,6 +474,26 @@ impl ServerRecord {
             .is_some_and(|c| c.config_digest == digest)
     }
 
+    pub(crate) fn status_eq(&self, other: &Self) -> bool {
+        let counts = |rec: &Self| match &rec.catalog {
+            Some(c) => (
+                c.resources.len() + c.resource_templates.len(),
+                c.prompts.len(),
+                c.skills.len(),
+            ),
+            None => (0, 0, 0),
+        };
+        self.name == other.name
+            && self.source == other.source
+            && self.phase == other.phase
+            && self.protocol_version == other.protocol_version
+            && self.normalized_tools.len() == other.normalized_tools.len()
+            && counts(self) == counts(other)
+            && self.pooled == other.pooled
+            && self.required_scope == other.required_scope
+            && self.problem == other.problem
+    }
+
     pub(crate) fn status(&self) -> McpServerStatus {
         let (resource_count, prompt_count, skill_count) = match &self.catalog {
             Some(c) => (
@@ -477,20 +533,38 @@ impl ServerRecord {
 
 /// Isolated workspace/project scope tracked by `McpManager`.
 pub(crate) struct ProjectScope {
+    /// Monotonic instance ID so closing and reusing a scope key cannot be hijacked or torn down by
+    /// an earlier `McpScope` handle.
+    pub(crate) id: u64,
     pub(crate) cwd: PathBuf,
     pub(crate) access: ProjectAccess,
     pub(crate) allow_project_mcp: bool,
     pub(crate) exec: Option<Arc<dyn ExecEnv>>,
     /// Scoped server configs (e.g. project `Extension(id)`, scoped `Host(..)`).
-    pub(crate) sources: IndexMap<McpServerSource, McpConfig>,
-    pub(crate) project_config: McpConfig,
+    pub(crate) sources: IndexMap<McpServerSource, Arc<McpConfig>>,
+    pub(crate) project_config: Arc<McpConfig>,
     pub(crate) project_source: Option<McpServerSource>,
     pub(crate) untrusted_servers: Vec<String>,
     /// Effective servers resolved for this scope (global + scoped sources + `.mcp.json`).
     pub(crate) records: IndexMap<String, ServerRecord>,
     /// Cached `exec.resolve()` environment for warm connects from this scope.
     pub(crate) resolved_env_cache: Option<(Instant, Arc<EnvMap>)>,
-    pub(crate) diagnostics: Vec<McpDiagnostic>,
+    /// Diagnostics produced by `.mcp.json` disk discovery (preserved across source updates).
+    pub(crate) discovery_diagnostics: Vec<McpDiagnostic>,
+    /// Diagnostics produced by layer merging and schema normalization (recomputed on reconcile).
+    pub(crate) derived_diagnostics: Vec<McpDiagnostic>,
+}
+
+impl ProjectScope {
+    pub(crate) fn all_diagnostics(&self) -> Vec<McpDiagnostic> {
+        let mut out = self.discovery_diagnostics.clone();
+        for d in &self.derived_diagnostics {
+            if !out.iter().any(|existing| existing.message == d.message) {
+                out.push(d.clone());
+            }
+        }
+        out
+    }
 }
 
 /// Attached session entry tracked by `McpManager`, holding its own isolated server records and
@@ -503,7 +577,7 @@ pub(crate) struct AttachedSession {
     pub(crate) access: ProjectAccess,
     pub(crate) allow_project_mcp: bool,
     pub(crate) overrides: SessionMcpOverrides,
-    pub(crate) project_config: McpConfig,
+    pub(crate) project_config: Arc<McpConfig>,
     pub(crate) project_source: Option<McpServerSource>,
     pub(crate) untrusted_servers: Vec<String>,
     /// Effective servers resolved specifically for this session (never shared with other sessions).
@@ -514,7 +588,10 @@ pub(crate) struct AttachedSession {
     pub(crate) known_hidden_groups: HashSet<String>,
     /// Cached virtual `SkillReader` handles keyed by `(server_name, skill_uri)`.
     pub(crate) skill_readers: HashMap<(String, String), Arc<dyn axo::SkillReader>>,
-    pub(crate) diagnostics: Vec<String>,
+    /// Diagnostics from unscoped `.mcp.json` discovery (empty when attached via an `McpScope`).
+    pub(crate) discovery_diagnostics: Vec<McpDiagnostic>,
+    /// Diagnostics from layer merging and schema normalization (recomputed on every reconcile).
+    pub(crate) derived_diagnostics: Vec<McpDiagnostic>,
     /// Static `"mcp"` prompt section built once at attach time to preserve prompt caches.
     pub(crate) static_section: Option<String>,
     pub(crate) watcher_task: Option<JoinHandle<()>>,
@@ -601,7 +678,7 @@ impl<'a> PhaseUpdate<'a> {
 /// `.await`).
 pub(crate) struct ManagerState {
     /// Layered manager-global server configs keyed by source (`User`, `Host(..)`, `Extension(..)`).
-    pub(crate) sources: IndexMap<McpServerSource, McpConfig>,
+    pub(crate) sources: IndexMap<McpServerSource, Arc<McpConfig>>,
     /// Merged manager-global server records (no project or session overrides).
     pub(crate) global_records: IndexMap<String, ServerRecord>,
     /// Workspace/project scopes keyed by `McpScopeOptions::key`, in insertion order.
@@ -617,6 +694,10 @@ pub(crate) struct ManagerState {
     pub(crate) progress_sinks: HashMap<(u64, ProgressToken), ProgressSink>,
     /// Per-slot async locks serializing concurrent connect/refresh attempts.
     pub(crate) connect_locks: KeyedLocks,
+    /// Per-target async locks coalescing concurrent `ExecEnv::resolve` calls.
+    pub(crate) exec_resolve_locks: KeyedLocks,
+    /// Per-session async locks serializing `sync_session_layer` calls.
+    pub(crate) layer_sync_locks: KeyedLocks,
     /// Cached per-slot OAuth bearer providers (reset in place on login/logout).
     pub(crate) oauth_providers: HashMap<String, Arc<OAuthBearerProvider>>,
     /// Background idle-reaper task handle.
@@ -634,15 +715,37 @@ impl ManagerState {
             diagnostics: Vec::new(),
             progress_sinks: HashMap::new(),
             connect_locks: KeyedLocks::default(),
+            exec_resolve_locks: KeyedLocks::default(),
+            layer_sync_locks: KeyedLocks::default(),
             oauth_providers: HashMap::new(),
             reaper_task: None,
         }
     }
 
+    pub(crate) fn scope_matching(&self, key: &str, id: Option<u64>) -> Option<&ProjectScope> {
+        let scope = self.scopes.get(key)?;
+        if id.is_some_and(|expected| scope.id != expected) {
+            return None;
+        }
+        Some(scope)
+    }
+
+    pub(crate) fn scope_matching_mut(
+        &mut self,
+        key: &str,
+        id: Option<u64>,
+    ) -> Option<&mut ProjectScope> {
+        let scope = self.scopes.get_mut(key)?;
+        if id.is_some_and(|expected| scope.id != expected) {
+            return None;
+        }
+        Some(scope)
+    }
+
     pub(crate) fn target_exists(&self, target: TargetRef<'_>) -> bool {
         match target {
             TargetRef::Global => true,
-            TargetRef::Scope(key) => self.scopes.contains_key(key),
+            TargetRef::Scope { key, id } => self.scope_matching(key, id).is_some(),
             TargetRef::Session(sid) => self.sessions.contains_key(sid),
         }
     }
@@ -650,7 +753,7 @@ impl ManagerState {
     pub(crate) fn records(&self, target: TargetRef<'_>) -> Option<&IndexMap<String, ServerRecord>> {
         match target {
             TargetRef::Global => Some(&self.global_records),
-            TargetRef::Scope(key) => self.scopes.get(key).map(|s| &s.records),
+            TargetRef::Scope { key, id } => self.scope_matching(key, id).map(|s| &s.records),
             TargetRef::Session(sid) => self.sessions.get(sid).map(|a| &a.records),
         }
     }
@@ -666,7 +769,9 @@ impl ManagerState {
     ) -> Option<&mut ServerRecord> {
         match target {
             TargetRef::Global => self.global_records.get_mut(server),
-            TargetRef::Scope(key) => self.scopes.get_mut(key)?.records.get_mut(server),
+            TargetRef::Scope { key, id } => {
+                self.scope_matching_mut(key, id)?.records.get_mut(server)
+            }
             TargetRef::Session(sid) => self.sessions.get_mut(sid)?.records.get_mut(server),
         }
     }
@@ -686,8 +791,8 @@ impl ManagerState {
             )
     }
 
-    /// Removes every connection matching `predicate` and clears `active_conn_key` on any global or
-    /// session record that pointed to a removed connection.
+    /// Removes every connection matching `predicate` and clears `active_conn_key` on any global,
+    /// scope, or session record that pointed to a removed connection.
     pub(crate) fn remove_connections(
         &mut self,
         predicate: impl Fn(&ManagedConnection) -> bool,
@@ -717,5 +822,7 @@ impl ManagerState {
 
     pub(crate) fn prune_stale_locks(&mut self) {
         self.connect_locks.prune();
+        self.exec_resolve_locks.prune();
+        self.layer_sync_locks.prune();
     }
 }

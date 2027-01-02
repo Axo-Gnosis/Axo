@@ -828,6 +828,78 @@ async fn scope_oauth_login_and_logout_without_open_session() {
     );
     assert!(scope.server_tools("hosted").is_empty());
 
-    scope.close().await;
+    scope.shutdown().await;
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn nonpooled_scope_login_and_logout_propagate_to_attached_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let creds = Arc::new(FileCredentialStore::new(dir.path().join("auth.json")));
+    let (state, server) = start_mock_oauth_mcp(false, false).await;
+
+    std::fs::write(
+        proj.join(".mcp.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "legacy": {
+                    "url": server.url,
+                    "protocol": "legacy",
+                    "shared": false
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mgr = new_oauth_manager(creds, None);
+    let mut scope_opts = McpScopeOptions::new("oauth-nonpooled", &proj);
+    scope_opts.access = axo::ProjectAccess::Trust;
+    let scope = mgr.scope(scope_opts).await.unwrap();
+
+    let (axo, _) = common::make_test_axo(dir.path(), vec![], serde_json::json!({})).await;
+    let sess = Arc::new(
+        axo.create_session(common::session_opts(&proj))
+            .await
+            .unwrap(),
+    );
+    scope.attach(&sess).await.unwrap();
+
+    // Session hits 401 -> NeedsAuth.
+    assert!(mgr.connect(Some(sess.id()), "legacy").await.is_err());
+    assert_eq!(
+        mgr.server_status(Some(sess.id()), "legacy").unwrap().phase,
+        McpServerPhase::NeedsAuth
+    );
+
+    // `scope.login` on the non-pooled server propagates catalog & clears NeedsAuth on session.
+    let st = scope
+        .login("legacy", ScriptedLogin::loopback(&state.base_url))
+        .await
+        .unwrap();
+    assert_eq!(st.phase, McpServerPhase::Ready);
+    assert_eq!(
+        mgr.server_status(Some(sess.id()), "legacy").unwrap().phase,
+        McpServerPhase::Cached
+    );
+    assert!(!mgr.server_tools(Some(sess.id()), "legacy").is_empty());
+
+    // Session connects its own non-pooled slot, then `scope.logout` disconnects & clears it.
+    assert_eq!(
+        mgr.connect(Some(sess.id()), "legacy").await.unwrap().phase,
+        McpServerPhase::Ready
+    );
+    scope.logout("legacy").await.unwrap();
+    assert_eq!(
+        mgr.server_status(Some(sess.id()), "legacy").unwrap().phase,
+        McpServerPhase::Cold
+    );
+    assert!(mgr.server_tools(Some(sess.id()), "legacy").is_empty());
+
+    sess.shutdown().await;
+    scope.shutdown().await;
     mgr.shutdown().await;
 }

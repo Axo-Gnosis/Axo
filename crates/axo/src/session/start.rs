@@ -269,6 +269,7 @@ impl Session {
         };
         let deferred = Arc::new(tools::deferred::Deferred::default());
         deferred.set_loaders(layers.joined(|r| &r.tool_group_loaders));
+        let tool_scheme = Arc::new(crate::schemes::tool::ToolScheme::new(deferred.clone()));
         let board_team = link.as_ref().and_then(|l| {
             l.team
                 .as_ref()
@@ -283,6 +284,7 @@ impl Session {
             &inherited.harness_name,
             SchemeContext {
                 session_id: session_id.clone(),
+                root_session_id: root_session_id.clone(),
                 session_dir: path.with_extension(""),
                 cwd: cwd.clone(),
             },
@@ -292,7 +294,7 @@ impl Session {
                 jobs: jobs.clone(),
                 sessions: inherited.sessions.clone(),
                 store: inherited.store.clone(),
-                deferred: deferred.clone(),
+                tool_scheme: tool_scheme.clone(),
                 root_session_id: root_session_id.clone(),
                 board_team,
             }),
@@ -553,6 +555,7 @@ impl Session {
         };
         let hooks = Arc::new_cyclic(|this: &Weak<SessionHooks>| {
             session_tools.attach(this.clone());
+            tool_scheme.attach(this.clone());
             jobs.attach(this.clone() as Weak<dyn JobHost>);
             spawn_tool.attach(this.clone());
             if let Some(tool) = &codemode_tool {
@@ -647,6 +650,7 @@ impl Session {
                 host_schemes: Mutex::new(joined_schemes),
                 commands: Mutex::new(joined_commands),
                 registrations: Mutex::new(layers),
+                rejected_lazy_groups: Mutex::new(std::collections::HashMap::new()),
                 root_session_id,
                 coordination,
                 child,

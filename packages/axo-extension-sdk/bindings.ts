@@ -4722,6 +4722,8 @@ export type RunOutcome = "done" | "aborted" | "failed" | "interrupted";
 /**  Per-session facts every scheme call receives, so one handler can serve many sessions. */
 export type SchemeContext = {
 	sessionId: string,
+	/**  The root session owning this session (equals `session_id` for root sessions and forks). */
+	rootSessionId: string,
 	sessionDir: string,
 	cwd: string,
 };

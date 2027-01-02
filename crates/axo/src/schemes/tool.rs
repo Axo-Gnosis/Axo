@@ -1,13 +1,14 @@
 //! Read-only documentation for the session's deferred and hidden tools.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use axo_agent::ToolError;
 use indexmap::IndexMap;
 
 use super::{Scheme, SchemeContext, SchemeRead, SchemeUrl, Target};
-use crate::session::children::SessionTable;
+use crate::session::SessionHooks;
+use crate::session::prompt::GroupLoadOutcome;
 use crate::tools::Exposure;
 use crate::tools::deferred::{Deferred, DeferredEntry, summary};
 
@@ -16,27 +17,19 @@ const MAX_TOOL_DOC_BYTES: usize = 32 * 1024;
 
 pub(crate) struct ToolScheme {
     deferred: Arc<Deferred>,
-    child_sync: Option<(Arc<SessionTable>, String)>,
+    hooks: OnceLock<Weak<SessionHooks>>,
 }
 
 impl ToolScheme {
-    #[cfg(test)]
     pub(crate) fn new(deferred: Arc<Deferred>) -> Self {
         Self {
             deferred,
-            child_sync: None,
+            hooks: OnceLock::new(),
         }
     }
 
-    pub(crate) fn with_root(
-        deferred: Arc<Deferred>,
-        sessions: Arc<SessionTable>,
-        root_session_id: String,
-    ) -> Self {
-        Self {
-            deferred,
-            child_sync: Some((sessions, root_session_id)),
-        }
+    pub(crate) fn attach(&self, hooks: Weak<SessionHooks>) {
+        let _ = self.hooks.set(hooks);
     }
 }
 
@@ -102,29 +95,39 @@ impl Scheme for ToolScheme {
             }
             let mut entries = self.deferred.group(group);
             if entries.is_empty() {
-                let loaders = self.deferred.loaders();
-                let mut owned = false;
-                for loader in loaders {
-                    if loader.load_group(group, cx).await? {
-                        owned = true;
-                        break;
+                if let Some(hooks) = self.hooks.get().and_then(Weak::upgrade) {
+                    match hooks.load_tool_group(group, cx).await? {
+                        GroupLoadOutcome::Unknown => {}
+                        GroupLoadOutcome::LoadedDirect(names) => {
+                            return Ok(SchemeRead::Text(format!(
+                                "Group {group} ({} direct tools — invoke directly by name, no call wrapper needed):\n- {}",
+                                names.len(),
+                                names.join("\n- ")
+                            )));
+                        }
+                        GroupLoadOutcome::LoadedDeferred => {
+                            entries = self.deferred.group(group);
+                            if entries.is_empty() {
+                                return Ok(SchemeRead::Text(format!(
+                                    "Group {group} has no tools."
+                                )));
+                            }
+                        }
                     }
-                }
-                if owned {
-                    entries = self.deferred.group(group);
-                    if entries.is_empty()
-                        && let Some((sessions, root_id)) = &self.child_sync
-                        && cx.session_id != *root_id
-                        && let (Some(root_hooks), Some(child_hooks)) = (
-                            sessions.open_hooks(root_id),
-                            sessions.open_hooks(&cx.session_id),
-                        )
-                    {
-                        child_hooks.import_tool_group_from(&root_hooks, group).await;
+                } else {
+                    let loaders = self.deferred.loaders();
+                    let mut owned = false;
+                    for loader in loaders {
+                        if loader.load_group(group, cx).await? {
+                            owned = true;
+                            break;
+                        }
+                    }
+                    if owned {
                         entries = self.deferred.group(group);
-                    }
-                    if entries.is_empty() {
-                        return Ok(SchemeRead::Text(format!("Group {group} has no tools.")));
+                        if entries.is_empty() {
+                            return Ok(SchemeRead::Text(format!("Group {group} has no tools.")));
+                        }
                     }
                 }
             }
@@ -246,6 +249,7 @@ mod tests {
     fn cx() -> SchemeContext {
         SchemeContext {
             session_id: "t".into(),
+            root_session_id: "t".into(),
             session_dir: "/x".into(),
             cwd: "/x".into(),
         }

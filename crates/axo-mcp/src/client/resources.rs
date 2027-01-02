@@ -50,7 +50,12 @@ impl Scheme for McpScheme {
         Ok(Target::Virtual)
     }
 
-    async fn read(&self, url: &SchemeUrl, _cx: &SchemeContext) -> Result<SchemeRead, ToolError> {
+    async fn read(&self, url: &SchemeUrl, cx: &SchemeContext) -> Result<SchemeRead, ToolError> {
+        if cx.root_session_id != *self.session_id {
+            return Err(ToolError(
+                "MCP resources are not attached to this session".into(),
+            ));
+        }
         let manager = self
             .manager
             .upgrade()

@@ -1769,8 +1769,8 @@ async fn mcp_scope_isolation_and_extension_precedence() {
 
     sess_a.shutdown().await;
     sess_b.shutdown().await;
-    scope_a.close().await;
-    scope_b.close().await;
+    scope_a.shutdown().await;
+    scope_b.shutdown().await;
     mgr.shutdown().await;
 }
 
@@ -1890,7 +1890,7 @@ async fn mcp_scope_sessionless_project_connect_and_live_reload() {
     );
 
     sess.shutdown().await;
-    scope.close().await;
+    scope.shutdown().await;
     mgr.shutdown().await;
 }
 
@@ -2040,7 +2040,267 @@ async fn subagent_lazily_discovers_and_calls_cold_mcp_server() {
         !saw_cold2_tool,
         "restricted child must not bypass its allowlist via tool://cold2/"
     );
+    assert_eq!(
+        mgr.server_status(Some(parent.id()), "cold2").unwrap().phase,
+        McpServerPhase::Cold,
+        "restricted child with tools=[\"read\"] must not wake cold2 on root"
+    );
 
     parent.shutdown().await;
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn scope_generation_isolation_source_restriction_and_server_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    // Write a malformed `.mcp.json` to produce a discovery diagnostic.
+    std::fs::write(proj.join(".mcp.json"), "{ invalid json").unwrap();
+
+    let (http, _, _) = start_mock_http_server(false).await;
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+    let mut ev_rx = mgr.subscribe();
+
+    let mut opts1 = McpScopeOptions::new("workspace", &proj);
+    opts1.access = axo::ProjectAccess::Trust;
+    let scope1 = mgr.scope(opts1).await.unwrap();
+    let stale_clone = scope1.clone();
+
+    // `McpScope::set_servers` rejects User, Project, and Session sources.
+    let cfg = mcp_config([("s1", McpServerConfig::http(&http.url))]);
+    assert!(matches!(
+        scope1.set_servers(McpServerSource::User, cfg.clone()).await,
+        Err(axo_mcp::Error::Config(_))
+    ));
+    assert!(matches!(
+        scope1
+            .set_servers(
+                McpServerSource::Project(proj.join(".mcp.json")),
+                cfg.clone()
+            )
+            .await,
+        Err(axo_mcp::Error::Config(_))
+    ));
+    assert!(matches!(
+        scope1
+            .set_servers(McpServerSource::Session("sid".into()), cfg.clone())
+            .await,
+        Err(axo_mcp::Error::Config(_))
+    ));
+
+    // Discovery diagnostic survives `set_servers` and isn't duplicated on `attach`.
+    let diags_before = scope1.diagnostics();
+    assert!(!diags_before.is_empty());
+    scope1
+        .set_servers(McpServerSource::Extension("ext".into()), cfg.clone())
+        .await
+        .unwrap();
+    assert!(
+        scope1.diagnostics().len() >= diags_before.len(),
+        "discovery diagnostics must survive scoped set_servers"
+    );
+
+    let (axo, _) = make_test_axo(dir.path(), vec![], json!({})).await;
+    let sess = Arc::new(axo.create_session(session_opts(&proj)).await.unwrap());
+    scope1.attach(&sess).await.unwrap();
+    let sess_diags = mgr.session_diagnostics(sess.id());
+    let unique_diags: std::collections::HashSet<&str> =
+        sess_diags.iter().map(String::as_str).collect();
+    assert_eq!(
+        sess_diags.len(),
+        unique_diags.len(),
+        "session diagnostics must not duplicate scope diagnostics"
+    );
+
+    // Removing the extension source emits `McpEvent::ServerRemoved`.
+    scope1
+        .remove_source(&McpServerSource::Extension("ext".into()))
+        .await
+        .unwrap();
+    let mut saw_removed = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let McpEvent::ServerRemoved { target, server } = ev
+            && target == McpTarget::Scope("workspace".into())
+            && server == "s1"
+        {
+            saw_removed = true;
+        }
+    }
+    assert!(
+        saw_removed,
+        "removing a server must emit McpEvent::ServerRemoved"
+    );
+
+    // Shut down scope1 and immediately reuse the same key for scope2.
+    scope1.shutdown().await;
+    let mut opts2 = McpScopeOptions::new("workspace", &proj);
+    opts2.access = axo::ProjectAccess::Trust;
+    let scope2 = mgr.scope(opts2).await.unwrap();
+    scope2
+        .set_servers(McpServerSource::Extension("ext2".into()), cfg)
+        .await
+        .unwrap();
+
+    // Old handle (and its clone) must fail closed and dropping it must NOT tear down scope2.
+    assert!(matches!(
+        stale_clone.connect("s1").await,
+        Err(axo_mcp::Error::ScopeNotFound(_))
+    ));
+    assert!(stale_clone.servers().is_empty());
+    drop(stale_clone);
+    drop(scope1);
+    tokio::task::yield_now().await;
+    assert!(
+        scope2.server_status("s1").is_some(),
+        "dropping a closed scope handle must not remove a replacement scope with the same key"
+    );
+
+    sess.shutdown().await;
+    scope2.shutdown().await;
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn pooled_stdio_partition_isolation_across_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_a = dir.path().join("proj_a");
+    let proj_b = dir.path().join("proj_b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+    let mut cfg = fake_stdio_config("shared_cwd");
+    cfg.shared = Some(true);
+    mgr.set_servers(McpServerSource::User, mcp_config([("shr", cfg)]))
+        .await;
+
+    let mut opts_a = McpScopeOptions::new("a", &proj_a);
+    opts_a.access = axo::ProjectAccess::Trust;
+    let scope_a = mgr.scope(opts_a).await.unwrap();
+
+    let mut opts_b = McpScopeOptions::new("b", &proj_b);
+    opts_b.access = axo::ProjectAccess::Trust;
+    let scope_b = mgr.scope(opts_b).await.unwrap();
+
+    // Connecting in scope_a must NOT mark scope_b Ready or hand scope_a's connection to scope_b.
+    assert_eq!(
+        scope_a.connect("shr").await.unwrap().phase,
+        McpServerPhase::Ready
+    );
+    assert_ne!(
+        scope_b.server_status("shr").unwrap().phase,
+        McpServerPhase::Ready,
+        "context-dependent shared stdio must not broadcast Ready/active_conn_key to another cwd"
+    );
+
+    // Connecting scope_b spawns its own pooled process partitioned by cwd_b.
+    assert_eq!(
+        scope_b.connect("shr").await.unwrap().phase,
+        McpServerPhase::Ready
+    );
+    assert_eq!(
+        mgr.process_memory()
+            .iter()
+            .filter(|m| m.server == "shr")
+            .count(),
+        2,
+        "two scopes with different cwds must run two separate stdio_pool processes"
+    );
+
+    scope_a.shutdown().await;
+    scope_b.shutdown().await;
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn nonpooled_scope_disconnect_and_unattached_fork_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let mgr = McpManager::new(McpManagerOptions::new(test_supervisor())).unwrap();
+    mgr.set_servers(
+        McpServerSource::User,
+        mcp_config([
+            ("live_srv", fake_stdio_config("live_srv")),
+            ("cold_srv", fake_stdio_config("cold_srv")),
+        ]),
+    )
+    .await;
+
+    let mut opts = McpScopeOptions::new("proj", &proj);
+    opts.access = axo::ProjectAccess::Trust;
+    let scope = mgr.scope(opts).await.unwrap();
+
+    let (axo, api) = make_test_axo(
+        dir.path(),
+        vec![
+            ScriptedTurn::Reply(reply_text("parent turn")),
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "fork_read",
+                "read",
+                json!({ "path": "tool://cold_srv/" }),
+            )])),
+            ScriptedTurn::Reply(reply_text("fork done")),
+        ],
+        json!({}),
+    )
+    .await;
+
+    let parent = Arc::new(axo.create_session(session_opts(&proj)).await.unwrap());
+    scope.attach(&parent).await.unwrap();
+
+    // 1) Non-pooled `scope.disconnect` must also disconnect attached session's own connection.
+    assert_eq!(
+        mgr.connect(Some(parent.id()), "live_srv")
+            .await
+            .unwrap()
+            .phase,
+        McpServerPhase::Ready
+    );
+    assert_eq!(mgr.process_memory().len(), 1);
+    scope.disconnect("live_srv").await.unwrap();
+    assert_eq!(
+        mgr.server_status(Some(parent.id()), "live_srv")
+            .unwrap()
+            .phase,
+        McpServerPhase::Cached
+    );
+    assert!(
+        mgr.process_memory().is_empty(),
+        "scope.disconnect must close attached session's non-pooled stdio connection"
+    );
+
+    // 2) Fork parent without attaching the fork to McpManager; reading `tool://cold_srv/` on the
+    //    fork must fail closed and must NOT wake `cold_srv` on parent.
+    parent.prompt("hello").await.unwrap();
+    let leaf_id = parent
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| matches!(e.entry, axo::Entry::Message { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let fork = parent.fork(&leaf_id).await.unwrap();
+    fork.session.prompt("try cold_srv").await.unwrap();
+
+    assert_eq!(
+        mgr.server_status(Some(parent.id()), "cold_srv")
+            .unwrap()
+            .phase,
+        McpServerPhase::Cold,
+        "unattached fork must not wake parent's cold MCP server"
+    );
+    let fork_res = tool_result_text(&api.requests().last().unwrap(), "fork_read");
+    assert!(
+        !fork_res.contains("mcp__cold_srv__"),
+        "unattached fork must not list parent's cold MCP tools, got: {fork_res}"
+    );
+
+    fork.session.shutdown().await;
+    parent.shutdown().await;
+    scope.shutdown().await;
     mgr.shutdown().await;
 }

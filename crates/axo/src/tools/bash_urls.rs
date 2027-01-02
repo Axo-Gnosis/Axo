@@ -461,6 +461,7 @@ mod tests {
         let schemes = Schemes::new(
             SchemeContext {
                 session_id: "test".into(),
+                root_session_id: "test".into(),
                 session_dir: dir.path().into(),
                 cwd: dir.path().into(),
             },
@@ -573,6 +574,7 @@ mod tests {
         let schemes = Schemes::new(
             SchemeContext {
                 session_id: "test".into(),
+                root_session_id: "test".into(),
                 session_dir: dir.path().into(),
                 cwd: dir.path().into(),
             },

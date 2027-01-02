@@ -164,6 +164,7 @@ mod tests {
         })));
         let context = SchemeContext {
             session_id: "t".into(),
+            root_session_id: "t".into(),
             session_dir: "/x".into(),
             cwd: "/x".into(),
         };
@@ -234,6 +235,7 @@ mod tests {
         };
         let context = SchemeContext {
             session_id: "t".into(),
+            root_session_id: "t".into(),
             session_dir: "/x".into(),
             cwd: "/x".into(),
         };

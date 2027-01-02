@@ -29,8 +29,12 @@ pub(crate) struct ManagerInner {
     pub(crate) options: McpManagerOptions,
     pub(crate) cache: Option<DiskCatalogCache>,
     pub(crate) http_client: reqwest::Client,
+    /// Serializes config/scope/session reconciliations and attach/detach so concurrent snapshots
+    /// never overwrite newer derived state or revert live session layers.
+    pub(super) reconcile_lock: tokio::sync::Mutex<()>,
     state: Mutex<ManagerState>,
     next_handler_id: AtomicU64,
+    next_scope_id: AtomicU64,
     pub(crate) events: broadcast::Sender<McpEvent>,
     pub(crate) shutdown_token: CancellationToken,
 }
@@ -76,8 +80,10 @@ impl ManagerInner {
             options,
             cache,
             http_client,
+            reconcile_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(ManagerState::new()),
             next_handler_id: AtomicU64::new(1),
+            next_scope_id: AtomicU64::new(1),
             events,
             shutdown_token,
         });
@@ -116,6 +122,10 @@ impl ManagerInner {
         self.next_handler_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(super) fn next_scope_id(&self) -> u64 {
+        self.next_scope_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub(crate) fn emit(&self, event: McpEvent) {
         let _ = self.events.send(event);
     }
@@ -135,7 +145,7 @@ impl ManagerInner {
         let state = self.lock_state();
         if !state.target_exists(target) {
             return Err(match target {
-                TargetRef::Scope(key) => Error::ScopeNotFound(key.to_owned()),
+                TargetRef::Scope { key, .. } => Error::ScopeNotFound(key.to_owned()),
                 TargetRef::Session(sid) => Error::SessionNotAttached(sid.to_owned()),
                 TargetRef::Global => Error::ServerNotFound(server_name.to_owned()),
             });
@@ -162,19 +172,17 @@ impl ManagerInner {
             .collect()
     }
 
-    pub(crate) fn scope_servers(&self, scope_key: &str) -> Vec<McpServerStatus> {
+    pub(crate) fn scope_servers(&self, scope_key: &str, scope_id: u64) -> Vec<McpServerStatus> {
         self.lock_state()
-            .scopes
-            .get(scope_key)
+            .scope_matching(scope_key, Some(scope_id))
             .map(|s| s.records.values().map(ServerRecord::status).collect())
             .unwrap_or_default()
     }
 
-    pub(crate) fn scope_diagnostics(&self, scope_key: &str) -> Vec<McpDiagnostic> {
+    pub(crate) fn scope_diagnostics(&self, scope_key: &str, scope_id: u64) -> Vec<McpDiagnostic> {
         self.lock_state()
-            .scopes
-            .get(scope_key)
-            .map(|s| s.diagnostics.clone())
+            .scope_matching(scope_key, Some(scope_id))
+            .map(state::ProjectScope::all_diagnostics)
             .unwrap_or_default()
     }
 
@@ -218,11 +226,23 @@ impl ManagerInner {
     }
 
     pub(crate) fn session_diagnostics(&self, session_id: &str) -> Vec<String> {
-        self.lock_state()
-            .sessions
-            .get(session_id)
-            .map(|a| a.diagnostics.clone())
-            .unwrap_or_default()
+        let state = self.lock_state();
+        let Some(attached) = state.sessions.get(session_id) else {
+            return Vec::new();
+        };
+        let mut combined: Vec<String> = Vec::new();
+        let discovery = attached
+            .scope_key
+            .as_deref()
+            .and_then(|k| state.scopes.get(k))
+            .map(|s| s.discovery_diagnostics.as_slice())
+            .unwrap_or(attached.discovery_diagnostics.as_slice());
+        for d in discovery.iter().chain(&attached.derived_diagnostics) {
+            if !combined.contains(&d.message) {
+                combined.push(d.message.clone());
+            }
+        }
+        combined
     }
 
     /// Returns `(server_name, catalog)` for every active server in `session_id` with a loaded

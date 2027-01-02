@@ -71,6 +71,8 @@ impl fmt::Display for SchemeUrl {
 #[serde(rename_all = "camelCase")]
 pub struct SchemeContext {
     pub session_id: String,
+    /// The root session owning this session (equals `session_id` for root sessions and forks).
+    pub root_session_id: String,
     pub session_dir: PathBuf,
     pub cwd: PathBuf,
 }
@@ -463,6 +465,7 @@ mod tests {
     fn context() -> SchemeContext {
         SchemeContext {
             session_id: "test".into(),
+            root_session_id: "test".into(),
             session_dir: PathBuf::from("/session"),
             cwd: PathBuf::from("/project"),
         }
